@@ -32,14 +32,13 @@ def allocator = @struct{
     value as any,
   ] void
     self:resize(value,0 as ull);
-    
+
   // must be at end obviously
   let ctx = @arr[0,ull]();
 };
 
 @cinclude "stdlib.h";
 
-def discard =~ fn [id as ast] inline '{ def _ = `id; };
 def c_realloc =~ fn [p as @ptr(uc), n as ull] @ptr(uc)
   @cexpr[@ptr(uc), "realloc(a0, a1)"];
 // compile-time storage from @alloc: the same interface, a resize, with no
@@ -61,22 +60,18 @@ def comptime_allocator = @struct{
 
 @struct{
   def comptime_allocator = comptime_allocator;
-  // runtime export: a function pointer only exists at runtime, so the
-  // allocator is made by the constructor, where (file_yield)() is called
+  def allocator = allocator;
   let c_runtime_allocator = {
     let tmp = allocator();
-    tmp.func =~ _ as @typeof(tmp.func)
-      <|~ fn [
-        _unused as @refT(allocator),
-        mem     as slice(uc),
-        to      as ull,
-      ] slice(uc) {
-        discard _unused;
-        let r = mem;
-        r.ptr = c_realloc(mem.ptr as @ptr(uc), to) as @typeof(r.ptr);
-        r.len = to;
-        r
-      };
+    def realloc = ~ fn [
+      _unused as @refT(allocator),
+      mem     as slice(uc),
+      to      as ull,
+    ] slice(uc) cons typeof(mem) [
+        ptr = c_realloc(mem.ptr as @ptr(uc), to) as @typeof(mem.ptr),
+        len = to,
+    ];
+    tmp.func =~ realloc as @typeof(tmp.func);
     tmp
   };
 }

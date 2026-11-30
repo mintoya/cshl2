@@ -3,10 +3,10 @@
 @using @import @path "if.cshl";
 @using @import @path "types.cshl";
 
-def null = @void()();
+def null =~@comptime@struct{let _  = 0 as uc;}|();
 def ? =~ fn [
   T as type,
-] type { 
+] type {
   def result = @struct{
     let present = (1 != 1) as bool;
     let value   = @zero(T);
@@ -14,7 +14,7 @@ def ? =~ fn [
       def temp = @gensym(temp);
       '{
         def `temp = `self;
-        `@outlineast(if (`temp).present 
+        `@outlineast(if (`temp).present
           ((`temp).value, `otherwise))
       }
     };

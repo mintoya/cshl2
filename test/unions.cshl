@@ -8,7 +8,7 @@ def Num = struct{
   let l = 0 as ull;
   def unused = 5;
 };
-def main =~ fn [] ii {
+fn [] ii {
   let u = union(Num)();
   u:set("l", 0x0102030405060708 as ull);
   def l = u:get("l");
@@ -31,4 +31,4 @@ def main =~ fn [] ii {
     and b.present and (b.value == (7 as uc))
     and (t:get("i").present == false);
   if ok (0 as ii, 1 as ii)
-};
+}

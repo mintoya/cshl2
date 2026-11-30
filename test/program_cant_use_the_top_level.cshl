@@ -1,0 +1,6 @@
+// error: can't use a runtime value from outside it
+// the top level runs before the program's function, but that's a function of
+// its own: what the top level has at runtime isn't its (no implicit closures)
+@using @import @path "lib/meta.cshl";
+let n = 5 as ii;
+fn [] ii ~ n

@@ -1,0 +1,23 @@
+// never: what something gives when it doesn't come back. it has no value
+// of its own: converted to any type, which is the only thing to do with
+// one, it crashes the program. so a never can be an arm of an if next to
+// any other type, as that type:
+//
+//   if bad ((eout e) as T, value)
+@using @import @path "meta.cshl";
+@using @import @path "ops.cshl";
+
+@cinclude "stdlib.h";
+
+// a byte, so there is a value to convert: a struct of nothing gives nothing
+def never = @struct{ let _ = 0 as uc; };
+impl(Convert, never, @struct{
+  def conv =~ fn [a as never, b as type] b {
+    @cexpr[void, "abort()"];
+    @zero(b)
+  };
+});
+
+@struct{
+  def never = never;
+}

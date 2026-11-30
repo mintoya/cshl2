@@ -74,6 +74,15 @@ def overload =~ fn [tr as type, m as any, name as any, old as any] any
       @if[@compiles(`member), (`member)(a, b), old(a, b)]]
   }];
 
+impl[Convert,@typeof(null),@struct{
+  def conv = ~fn [this as @typeof(null),b as type] b {
+    discard [this];
+    if (@compiles(b.null))
+      (b.null, { 
+        @compileError("cant convert null to a non-nullable type") ;b()})
+    
+  };
+}];
 @struct{
   def Eq = Eq;
   def Ord = Ord;

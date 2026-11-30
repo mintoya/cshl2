@@ -17,7 +17,8 @@ def slice =~ fn [T as type] type {
       r
     };
     def of =~ fn [array as  anyref] Self {
-      if @membertype(@typeof(array)) != T 
+      // T's, or compile-time T's (a literal's): those go in the program
+      if (@membertype(@typeof(array)) != T) and (@membertype(@typeof(array)) != @comptime(T))
         @compileError("wrong array type");
       let result = @returntype()();
       result.len = @len(array) as ull;

@@ -1,0 +1,10 @@
+// cons T [name = value, ...]: a T with those fields set. a value written
+// as [...] is a cons of that field's own type
+@using @import @path "lib/meta.cshl";
+def P = struct{ let x = 0 as ii; let y = 0 as ii; };
+def L = struct{ let a = P(); let b = P(); let n = 0 as ii; };
+fn [] ii {
+  let k = 3 as ii;
+  let l =~ cons L [a = [x = 1 as ii, y = 2 as ii], b = [x = k, y = k + (1 as ii)], n = 7 as ii];
+  if (l.a.x == (1 as ii)) and (l.a.y == (2 as ii)) and (l.b.x == (3 as ii)) and (l.b.y == (4 as ii)) and (l.n == (7 as ii)) (0 as ii, 1 as ii)
+}

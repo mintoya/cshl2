@@ -6,7 +6,7 @@
 @using @import @path "lib/error.cshl";
 def oom = error"OutOfMemory";
 def eos = error"EndOfStream";
-def main =~ fn [] ii {
+fn [] ii {
   let eos_name = "EndOfStream";
   let oom_name = "OutOfMemory";
   def ok = (oom == error"OutOfMemory") and (oom != eos)
@@ -14,4 +14,4 @@ def main =~ fn [] ii {
     and same(errorName(eos), slice(uc).of(eos_name))
     and same(errorName(oom), slice(uc).of(oom_name));
   if ok (0 as ii, 1 as ii)
-};
+}

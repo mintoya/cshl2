@@ -1,0 +1,17 @@
+// err? is op on an error union's value, as an error union of what op gives:
+// a value goes through every step, an error past all of them
+@using @import @path "lib/meta.cshl";
+@using @import @path "lib/error.cshl";
+def half =~ fn [n as ii] !ii
+  if (n % (2 as ii)) == (0 as ii) (
+    (!ii).ok(n / (2 as ii)),
+    (!ii).fail error"Odd");
+fn [argc as ii, argv as @ptr(@ptr(uc))] ii {
+  // 12 halved, then + 1, then as a ull: 7
+  def good =~ half(12 as ii) |> err?(_ + (1 as ii)) |> err?(_ as ull);
+  // 7 is odd: the error comes out the end, with neither step run
+  def bad =~ half(7 as ii) |> err?(_ + (1 as ii)) |> err?(_ as ull);
+  if (good.err == (0 as code)) and (good.value == (7 as ull))
+     and (bad.err == error"Odd") and (@typeof(bad) == !ull)
+    (0 as ii, 1 as ii)
+}

@@ -1,0 +1,11 @@
+// compiled only
+// test "name" { ... } adds a test while compiling; runtests() in the
+// program runs each, giving how many failed: here the one that does
+@using @import @path "lib/meta.cshl";
+@using @import @path "lib/test.cshl";
+test "adds" { (1 as ii) + (1 as ii) == (2 as ii) };
+test "fails" { 1 == 2 };
+test "compares" { (3 as ull) > (2 as ull) };
+fn [] ii {
+  if runtests() == (1 as ii) (0 as ii, 1 as ii)
+}

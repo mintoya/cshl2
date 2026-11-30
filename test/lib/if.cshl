@@ -3,5 +3,5 @@
 
 @struct {
   def if =~ fn [a as @ast()] @inlineast()
-    '@if[`@get[a,0] as @bool(),..`@get[a,1]];
+    '@if[`@get[a,0],..`@get[a,1]];
 }

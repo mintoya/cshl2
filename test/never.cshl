@@ -1,0 +1,10 @@
+// compiled only
+// a never, as an arm of an if, is the other arm's type: here an ii. the
+// arm isn't taken, so the program doesn't crash
+@using @import @path "lib/meta.cshl";
+@using @import @path "lib/ops.cshl";
+@using @import @path "lib/never.cshl";
+fn [argc as ii, argv as @ptr(@ptr(uc))] ii {
+  def bad = argc > (5 as ii);
+  if bad ((never()) as ii, (argc - 1) as ii)
+}

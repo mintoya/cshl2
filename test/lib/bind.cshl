@@ -2,9 +2,12 @@
   @if[@ast_stringeq(@get[a, 0], "=") == (0 == 1), @compileError("expected def name = value")];
   '@bind[`(@get[a, 1]), `(@get[a, 2])]
 }]];
+@bind[undef, @fn[[a as @ast()], @inlineast(), {
+  '@unbind[`a]
+}]];
 @bind[let, @fn[[a as @ast()], @inlineast(), {
   @if[@ast_stringeq(@get[a, 0], "=") == (0 == 1), @compileError("expected let name = value")];
-  '@bind[`@get[a, 1],@at@where(`@get[a, 2])]
+  '@bind[`@get[a, 1],@at@where(@as(`@get[a, 2], @any()))]
 }]];
 
 def rp = @fn[[
@@ -20,9 +23,17 @@ def lp = @fn[[
   @bind[_,`b]; {`a}
 }];
 
+def discard =~ @fn[[names as @ast()],@inlineast(),{
+  def discarditem  =~ @fn[[name as @ast()],@ast(),
+    '{def _ = `name}];
+  '{..`@apply(discarditem,names)}
+}];
+
 @struct{
   def def = def;
   def let = let;
+  def undef = undef;
+  def discard = discard;
   `'(def `@id("|>") = rp);
   `'(def `@id("<|") = lp);
 }

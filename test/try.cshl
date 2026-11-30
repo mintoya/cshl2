@@ -13,7 +13,7 @@ def throws =~ fn [] !ii trying{
   throw error"Default";
   0 as ii
 };
-def main =~ fn [] ii {
+fn [] ii {
   def a = quarter(12 as ii):catch{ 0 as ii };
   def b = quarter(6 as ii);
   def c = throws();
@@ -22,4 +22,4 @@ def main =~ fn [] ii {
     (b.err == error"Odd") and 
     (c.err == error"Default")
   ) (0 as ii, 1 as ii)
-};
+}

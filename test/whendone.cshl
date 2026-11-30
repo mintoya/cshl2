@@ -1,6 +1,7 @@
-// @whendone{...} runs once the top level is done, before main is lowered,
-// in the scope it's written in: here it binds what the top level collected,
-// as a runtime list, for main. what main itself adds comes after
+// @whendone{...} runs once everything is compiled, the program included, in
+// the scope it's written in. what it writes to compile-time storage is what
+// the program's copies of it hold: here it gives the table what everything
+// collected, the program's own note too, as a runtime list
 @using @import @path "lib/meta.cshl";
 @using @import @path "lib/slice.cshl";
 @using @import @path "lib/list.cshl";
@@ -8,14 +9,16 @@ def allocators =~ @import @path "lib/allocator.cshl";
 let ct = allocators.comptime_allocator();
 let seen = comptime(list(ull))();
 def note =~ fn [x as any] volatile(comptime(void)) { seen:push(ct, x as ull); };
-// table isn't bound yet: it's looked up when this is lowered, from main
-def count =~ fn [] ull ~ table.len;
+// bound now, filled once everything is done
+def table = @at@alloc[list(ull)];
 @whendone{
-  let table = seen as list(ull);
+  table = seen as list(ull);
 };
 note(10);
 note(20);
-def main =~ fn [] ii {
+fn [] ii {
   note(30);
-  if (count() == (2 as ull)) and (table:[1] == (20 as ull)) (0 as ii, 1 as ii)
-};
+  // the whole list, as the program has it
+  let t = table;
+  if (t.len == (3 as ull)) and (t:[1] == (20 as ull)) and (t:[2] == (30 as ull)) (0 as ii, 1 as ii)
+}

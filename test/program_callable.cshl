@@ -1,0 +1,9 @@
+// a callable is a program too: the top level makes it, and its () runs
+// with it first, then argc and argv if it takes them. what it holds was
+// made at runtime, before
+@using @import @path "lib/meta.cshl";
+let n = 5 as ii;
+def add =~ closure [n] [j as ii] ii ~ n + j;
+def ten = add(5 as ii);
+closure [ten] [argc as ii, argv as @ptr(@ptr(ic))] ii ~
+  if (ten == 10) and (argc == 1) (0 as ii, 1 as ii)

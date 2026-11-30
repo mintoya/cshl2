@@ -10,11 +10,16 @@ def aseq = ~fn [a as ast, b as ast] inline '{
 def sentinel =~ fn (
   Sentinel as comptime(any),
 ) type {
-  def T =~ typeof Sentinel;
+  // what it points at: the sentinel is known while compiling, the items aren't
+  def T =~ @unqualified(typeof Sentinel);
   def RT =~ struct{
     def Sentinel = Sentinel as T;
-    let ptr = (ptr[@arr[0,T]])();
+    let ptr = (ptr[@arr[0,@unqualified(T)]])();
     def from =~ fn [d as @ptr(any)] @this() {
+      // a pointer to T's, or to an array of them: a literal's are
+      // @comptime(T)'s, the same items
+      def E = @if[@isarray(@at d), @membertype(@typeof(@at d)), @typeof(@at d)];
+      if @unqualified(E) != T @compileError("cant convert  this kind of pointer");
       let r = @returntype()();
       aseq(r.ptr,d);
       r

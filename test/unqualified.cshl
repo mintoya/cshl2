@@ -1,0 +1,10 @@
+// @unqualified(T): T without the qualifiers on its own level, and an
+// array's elements' (they're in the value). what it points to keeps its
+// own, and a type that's only ever compile time stays so
+(@unqualified(@comptime(@uchar())) == @uchar())
+  and (@unqualified(@const(@volatile(@uint()))) == @uint())
+  and (@unqualified(@restrict(@ptr(@uchar()))) == @ptr(@uchar()))
+  and (@unqualified(@ptr(@const(@uchar()))) == @ptr(@const(@uchar())))
+  and (@unqualified(@typeof("ab")) == @arr[2, @uchar()])
+  and (@unqualified(@ptr(@arr[2, @comptime(@uchar())])) == @ptr(@arr[2, @comptime(@uchar())]))
+  and @iscomptime(@unqualified(@int()))

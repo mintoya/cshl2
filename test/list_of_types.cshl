@@ -1,0 +1,12 @@
+// a list of types, grown a push at a time. its get gives a place holding a
+// type: the compiler doesn't read one as a type the call made (it can be
+// one past the end, as an empty sub at the end of a slice is)
+@using @import @path "lib/meta.cshl";
+@using @import @path "lib/allocator.cshl";
+@using @import @path "lib/list.cshl";
+let ts = list(type)();
+let ct = comptime_allocator();
+ts:push(ct, ull);
+ts:push(ct, ii);
+ts:push(ct, @struct{ let x = 0 as ii; });
+(ts.len == 3) and (ts:get(0) == ull) and (ts:get(1) == ii) and @isstruct(ts:get(2))

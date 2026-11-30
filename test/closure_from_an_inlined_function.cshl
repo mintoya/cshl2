@@ -1,0 +1,11 @@
+// a closure made in a function that's inlined (it gives @any()): its
+// constructor's fields are made in the runtime code it's inlined into
+@using @import @path "lib/meta.cshl";
+
+def get_closure =~ fn [i as @ptr(ii)] any 
+  closure [i] (j as ii) ii @at(i) + j;
+
+fn [] ii {
+  def cls = get_closure(@where 5 as ii);
+  cls(5) - (10 as ii)
+}
