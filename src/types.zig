@@ -145,7 +145,8 @@ pub const BuiltinTypes = enum(u8) {
     unbind,
     path,
     cinclude,
-    cexpr,
+    cexpr, // (T, str) the C text str as a T, with @void() a statement; str is any compile-time string, so code can build it
+    regname, // (V) the name of the register holding V in the C output, as a compile-time string, for building @cexpr text; a compile-time V is put in a register first. only means something in the function version it was taken in
     c, // () C's global names: @c().name as T reads the C variable `name` as a T (a place, so it can be assigned); @c().name(T, ..args) calls `name(args)` giving a T. emitted by name, so a macro used like a name or a call works; runtime only
     @"+",
     @"-",
