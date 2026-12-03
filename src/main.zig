@@ -1,24 +1,31 @@
 const std = @import("std");
 const Ast = @import("ast.zig");
 const parse = @import("parse.zig");
+const lower = @import("lower.zig");
+const cgen = @import("cgen.zig");
 const clap = @import("clap");
 test "inc" {
     _ = Ast;
     _ = parse;
     _ = @import("types.zig");
     _ = @import("ir.zig");
-    _ = @import("lower.zig");
+    _ = lower;
+    _ = cgen;
 }
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
 
     const params = comptime clap.parseParamsComptime(
-        \\-h, --help  Display this help and exit.
-        \\<file>      The .cshl file to parse.
+        \\-h, --help      Display this help and exit.
+        \\--ast           Print the file's ast instead of running it.
+        \\--emit-c        Print the program as C instead of running it.
+        \\--test <dir>    Run every .cshl file in dir: each prints true, or is a program that exits 0, or fails with the error its first line names.
+        \\--zig <path>    The zig whose `zig cc` compiles the C (default: zig).
+        \\<file>          The .cshl file to run.
         \\
     );
-    const parsers = comptime .{ .file = clap.parsers.string };
+    const parsers = comptime .{ .file = clap.parsers.string, .dir = clap.parsers.string, .path = clap.parsers.string };
     var cdiag: clap.Diagnostic = .{};
     var res = clap.parse(clap.Help, &params, parsers, init.minimal.args, .{
         .diagnostic = &cdiag,
@@ -31,24 +38,148 @@ pub fn main(init: std.process.Init) !void {
 
     if (res.args.help != 0)
         return clap.helpToFile(init.io, .stderr(), clap.Help, &params, .{});
+    const zig = res.args.zig orelse "zig";
+    if (res.args.@"test") |dir| std.process.exit(try runTests(init, arena, dir, zig));
     const path = res.positionals[0] orelse {
         std.debug.print("ccshl: missing <file>; see --help\n", .{});
         std.process.exit(2);
     };
 
-    const file = try arena.create(Ast.FileItem);
-    file.* = try .fromfileAlloc(arena, init.io, try arena.dupeSentinel(u8, path, 0));
+    if (res.args.ast != 0) {
+        const file = try arena.create(Ast.FileItem);
+        file.* = try .fromfileAlloc(arena, init.io, try arena.dupeSentinel(u8, path, 0));
+        var diag: parse.Diagnostic = .{};
+        const tree = parse.parse(arena, file, &diag) catch |err| switch (err) {
+            error.SyntaxError => {
+                report(path, file.bytes(), diag.off, diag.msg);
+                std.process.exit(1);
+            },
+            else => return err,
+        };
+        std.debug.print("{f}\n", .{tree});
+        return;
+    }
 
-    var diag: parse.Diagnostic = .{};
-    const tree = parse.parse(arena, file, &diag) catch |err| switch (err) {
-        error.SyntaxError => {
-            const src = file.bytes();
-            const line = std.mem.count(u8, src[0..diag.off], "\n") + 1;
-            const col = diag.off - (if (std.mem.lastIndexOfScalar(u8, src[0..diag.off], '\n')) |nl| nl + 1 else 0) + 1;
-            std.debug.print("{s}:{d}:{d}: syntax error: {s}\n", .{ path, line, col, diag.msg });
+    const s = try lower.State.create(arena, init.io);
+    const code = compile(s, path) catch |err| switch (err) {
+        error.CompileError => {
+            reportDiag(s, path);
             std.process.exit(1);
         },
         else => return err,
     };
-    std.debug.print("{f}\n", .{tree});
+    if (res.args.@"emit-c" != 0) {
+        var buf: [4096]u8 = undefined;
+        var out = std.Io.File.stdout().writer(init.io, &buf);
+        try out.interface.writeAll(code);
+        try out.interface.flush();
+        return;
+    }
+    const exe = try build(init, arena, code, std.fs.path.stem(path), zig) orelse std.process.exit(1);
+    const run = try std.process.run(arena, init.io, .{ .argv = &.{exe} });
+    var buf: [4096]u8 = undefined;
+    var out = std.Io.File.stdout().writer(init.io, &buf);
+    try out.interface.writeAll(run.stdout);
+    try out.interface.flush();
+    std.debug.print("{s}", .{run.stderr});
+    std.process.exit(switch (run.term) {
+        .exited => |c| c,
+        else => 1,
+    });
+}
+
+/// The file, lowered to C.
+fn compile(s: *lower.State, path: []const u8) ![]const u8 {
+    try s.runRoot(path);
+    var out: std.Io.Writer.Allocating = .init(s.a);
+    cgen.emit(s, &out.writer) catch |e| switch (e) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => |x| return x,
+    };
+    return out.written();
+}
+
+/// Compiles C with `zig cc`; the executable's path, or null (with why printed).
+fn build(init: std.process.Init, a: std.mem.Allocator, code: []const u8, name: []const u8, zig: []const u8) !?[]const u8 {
+    const dir = ".zig-cache/cshl-c";
+    try std.Io.Dir.cwd().createDirPath(init.io, dir);
+    const c_path = try std.fmt.allocPrint(a, "{s}/{s}.c", .{ dir, name });
+    const exe_path = try std.fmt.allocPrint(a, "{s}/{s}.out", .{ dir, name });
+    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = c_path, .data = code });
+    const cc = try std.process.run(a, init.io, .{ .argv = &.{ zig, "cc", "-std=gnu11", "-w", "-o", exe_path, c_path } });
+    if (!cc.term.success()) {
+        std.debug.print("zig cc failed on {s}:\n{s}", .{ c_path, cc.stderr });
+        return null;
+    }
+    return exe_path;
+}
+
+fn reportDiag(s: *lower.State, path: []const u8) void {
+    if (s.diag.at) |at| switch (at.src.*) {
+        .disk => |d| report(d.filename, d.content, at.off, s.diag.msg),
+        .memory => std.debug.print("<macro>: error: {s}\n", .{s.diag.msg}),
+    } else std.debug.print("{s}: error: {s}\n", .{ path, s.diag.msg });
+}
+
+fn report(path: []const u8, src: []const u8, off: u32, msg: []const u8) void {
+    const line = std.mem.count(u8, src[0..off], "\n") + 1;
+    const col = off - (if (std.mem.lastIndexOfScalar(u8, src[0..off], '\n')) |nl| nl + 1 else 0) + 1;
+    std.debug.print("{s}:{d}:{d}: error: {s}\n", .{ path, line, col, msg });
+}
+
+/// Runs each .cshl file in dir; how many failed.
+fn runTests(init: std.process.Init, a: std.mem.Allocator, dir: []const u8, zig: []const u8) !u8 {
+    var d = try std.Io.Dir.cwd().openDir(init.io, dir, .{ .iterate = true });
+    defer d.close(init.io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = d.iterate();
+    while (try it.next(init.io)) |e| if (e.kind == .file and std.mem.endsWith(u8, e.name, ".cshl"))
+        try names.append(a, try a.dupe(u8, e.name));
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lt);
+    var failed: u8 = 0;
+    for (names.items) |name| {
+        const path = try std.fs.path.join(a, &.{ dir, name });
+        const why = try testFile(init, a, path, name, zig);
+        if (why) |w| {
+            failed +|= 1;
+            std.debug.print("FAIL {s}: {s}\n", .{ name, w });
+        } else std.debug.print("ok   {s}\n", .{name});
+    }
+    std.debug.print("{d} of {d} failed\n", .{ failed, names.items.len });
+    return failed;
+}
+
+fn testFile(init: std.process.Init, a: std.mem.Allocator, path: []const u8, name: []const u8, zig: []const u8) !?[]const u8 {
+    const src = try std.Io.Dir.cwd().readFileAlloc(init.io, path, a, .limited(1 << 24));
+    const first = src[0 .. std.mem.indexOfScalar(u8, src, '\n') orelse src.len];
+    const expect_err: ?[]const u8 = if (std.mem.startsWith(u8, first, "// error: ")) first["// error: ".len..] else null;
+    const s = try lower.State.create(a, init.io);
+    const code = compile(s, path) catch |err| switch (err) {
+        error.CompileError => {
+            if (expect_err) |e| {
+                if (std.mem.indexOf(u8, s.diag.msg, e) != null) return null;
+                return try std.fmt.allocPrint(a, "expected the error \"{s}\", got \"{s}\"", .{ e, s.diag.msg });
+            }
+            return try std.fmt.allocPrint(a, "error: {s}", .{s.diag.msg});
+        },
+        else => return err,
+    };
+    if (expect_err) |e| return try std.fmt.allocPrint(a, "expected the error \"{s}\", but it compiled", .{e});
+    const stem = try std.fmt.allocPrint(a, "test_{s}", .{std.fs.path.stem(name)});
+    const exe = try build(init, a, code, stem, zig) orelse return "the C didn't compile";
+    const run = try std.process.run(a, init.io, .{ .argv = &.{exe} });
+    const code_ok = switch (run.term) {
+        .exited => |c| c == 0,
+        else => false,
+    };
+    if (!code_ok) return try std.fmt.allocPrint(a, "exited with {any}; printed {s}", .{ run.term, run.stdout });
+    if (s.main != null) return null;
+    const out = std.mem.trimEnd(u8, run.stdout, "\n");
+    const last = out[if (std.mem.lastIndexOfScalar(u8, out, '\n')) |k| k + 1 else 0..];
+    if (!std.mem.eql(u8, last, "true")) return try std.fmt.allocPrint(a, "printed {s}", .{out});
+    return null;
 }

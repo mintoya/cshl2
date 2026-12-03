@@ -1,0 +1,542 @@
+//! Values: conversion, assignment, operators, and the places inside values.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const List = std.ArrayList;
+const astm = @import("ast.zig");
+const Ast = astm.Ast;
+const SrcRef = astm.SrcRef;
+const types = @import("types.zig");
+const Type = types.Type;
+const TypeIdx = types.TypeIdx;
+const TypeMap = types.TypeMap;
+const Decor = types.Decor;
+const B = types.BuiltinTypes;
+const irm = @import("ir.zig");
+const Reg = irm.IrNode.Reg;
+const cir = irm.c;
+const BigConst = std.math.big.int.Const;
+const BigM = std.math.big.int.Managed;
+const lower = @import("lower.zig");
+const State = lower.State;
+const Val = lower.Val;
+const Version = lower.Version;
+const Scope = lower.Scope;
+const Function = lower.Function;
+const Arg = lower.Arg;
+const Error = lower.Error;
+const ops = @import("ops.zig");
+const builtins = @import("builtins.zig");
+const call = @import("call.zig");
+const quote = @import("quote.zig");
+const fmt = @import("fmt.zig");
+const deref = State.deref;
+const known = State.known;
+const rd = State.rd;
+const readC = State.readC;
+const writeC = State.writeC;
+const fitsC = State.fitsC;
+const readPtr = State.readPtr;
+const regVal = State.regVal;
+const srcOf = State.srcOf;
+const isId = State.isId;
+const isSigned = State.isSigned;
+const isUser = State.isUser;
+const find = State.find;
+const teq = State.teq;
+const builtinNamed = State.builtinNamed;
+const Field = State.Field;
+const CallSt = lower.CallSt;
+const ApplySt = lower.ApplySt;
+const QuoteSt = lower.QuoteSt;
+const BargsSt = lower.BargsSt;
+const FileSt = lower.FileSt;
+const MethodSt = lower.MethodSt;
+
+pub fn cNameVal(self: *State, name: []const u8) Error!Val {
+    const m = try self.mem(16 + @sizeOf([]const u8));
+    m[0] = @intFromEnum(B.c);
+    @as(*align(1) []const u8, @ptrCast(m + 16)).* = name;
+    return .{ .T = self.mk(.builtin), .loc = .{ .mem = m } };
+}
+
+pub fn cName(v: Val) []const u8 {
+    return @as(*align(1) const []const u8, @ptrCast(v.loc.mem + 16)).*;
+}
+
+pub fn cVariable(self: *State, cx: ?*Version, name: []const u8, t: Type, at: ?SrcRef) Error!Val {
+    const ver = cx orelse return self.fail(at, "a C variable only exists at runtime", .{});
+    try self.checkRuntime(t, at);
+    const pt = try self.ptrTo(t);
+    const d = try self.newReg(ver, pt);
+    const text = try std.fmt.allocPrint(self.a, "&({s})", .{name});
+    try self.emit(ver, .{ .c = .{ .d = d, .sring = .{ .len = text.len, .ptr = text.ptr } } });
+    var rt = t;
+    rt.decorators.@"&" = true;
+    return regVal(ver, d, rt, true);
+}
+
+/// v's address. in a struct's block a known value stays known: a field's
+/// default
+pub fn where(self: *State, cx: ?*Version, v: Val, in_struct: bool, at: ?SrcRef) Error!Val {
+    const t = deref(v.T);
+    const pt = try self.ptrTo(t);
+    switch (v.loc) {
+        .mem => |m| {
+            if (cx == null or in_struct or self.isCt(t)) return self.of(pt, usize, @intFromPtr(m));
+            return regVal(cx.?, try self.addrOf(cx, v, at), pt, false);
+        },
+        .reg => {
+            try self.use(cx, v, at);
+            return regVal(cx.?, try self.addrOf(cx, v, at), pt, false);
+        },
+    }
+}
+
+pub fn atPtr(self: *State, cx: ?*Version, p: Val, src: ?SrcRef) Error!Val {
+    const t = deref(p.T);
+    if (!self.isPtr(t)) return self.fail(src, "@at takes a pointer, not a {f}", .{fmt.fmtT(self, t)});
+    var pt = try self.pointee(t);
+    pt.decorators.@"&" = true;
+    switch (p.loc) {
+        .mem => {
+            const addr = readPtr(p);
+            if (addr == 0) return self.fail(src, "@at of a null pointer", .{});
+            return .{ .T = pt, .loc = .{ .mem = @ptrFromInt(addr) } };
+        },
+        .reg => {
+            const r = try self.materialize(cx, p, src);
+            return regVal(cx.?, r, pt, true);
+        },
+    }
+}
+
+pub fn get(self: *State, cx: ?*Version, x: Val, idx: Val, at: ?SrcRef) Error!Val {
+    const t = deref(x.T);
+    if (t.raw == .ast or t.raw == .inlineast) {
+        const a = try self.astOf(x, at);
+        const k = try self.usizeOf(idx, at);
+        // past the end (an atom has no items): nothing
+        if (a != .call or k >= a.call.len) return self.astVal(.{ .nil = State.srcOf(a) orelse (try self.synth(.id, "")).id });
+        return self.astVal(a.call[k]);
+    }
+    const e = self.entry(t) orelse return self.fail(at, "@get takes an array or an ast, not a {f}", .{fmt.fmtT(self, t)});
+    if (e != .arr) return self.fail(at, "@get takes an array or an ast, not a {f}", .{fmt.fmtT(self, t)});
+    const es = try self.size(e.arr.elem);
+    var et = e.arr.elem;
+    if (t.decorators.@"comptime") et.decorators.@"comptime" = true;
+    if (known(idx) and (known(x) or deref(idx.T).raw == .int or true) and known(x)) {
+        const k = try self.usizeOf(idx, at);
+        if (k >= e.arr.len) return self.fail(at, "index {d} is past the end of a {f}", .{ k, fmt.fmtT(self, t) });
+        return self.subVal(cx, x, k * es, et, at);
+    }
+    const ver = cx orelse return self.fail(at, "a runtime value can't be used while compiling", .{});
+    if (self.isCt(et)) return self.fail(at, "compile-time items can't be indexed at runtime", .{});
+    const p = try self.addrOf(cx, x, at);
+    const pe = try self.castReg(ver, p, try self.ptrTo(et));
+    const iv = try convert(self, cx, idx, self.mk(.ulonglong), at);
+    const ir = try self.materialize(cx, iv, at);
+    const d = try self.newReg(ver, try self.ptrTo(et));
+    try self.emit(ver, .{ .math = .{ .op = cir.MathKind_add, .l = pe, .r = ir, .d = d } });
+    var rt = et;
+    rt.decorators.@"&" = x.T.decorators.@"&";
+    return regVal(ver, d, rt, true);
+}
+
+pub fn memberOf(self: *State, cx: ?*Version, v: ?Val, t: Type, m: Field, at: ?SrcRef) Error!Val {
+    const value = Val{ .T = m.T, .loc = .{ .mem = @constCast(m.m.value) } };
+    if (!m.m.field or self.isCt(m.T)) return value;
+    const x = v orelse return copy(self, cx, value, at);
+    _ = t;
+    return self.subVal(cx, x, m.off, m.T, at);
+}
+
+pub fn dot(self: *State, cx: ?*Version, x: Val, name: []const u8, at: ?SrcRef) Error!Val {
+    const t = deref(x.T);
+    if (t.raw == .builtin and !self.isPtr(t) and rd(B, x).* == .c) return cNameVal(self, name);
+    if (t.raw == .type and !self.isPtr(t)) {
+        const tt = try self.typeOf(x, at);
+        const m = (try self.member(tt, name)) orelse return self.fail(at, "{f} has no member {s}", .{ fmt.fmtT(self, tt), name });
+        return memberOf(self, cx, null, tt, m, at);
+    }
+    const m = (try self.member(t, name)) orelse return self.fail(at, "a {f} has no member {s}", .{ fmt.fmtT(self, t), name });
+    return memberOf(self, cx, x, t, m, at);
+}
+
+/// @using x binds x's members here: a value's fields and its type's
+/// namespace. For a type, its fields are x()'s
+pub fn using(self: *State, s: *Scope, cx: ?*Version, v: Val, at: ?SrcRef) Error!void {
+    const t = deref(v.T);
+    const e = self.entry(t) orelse return self.fail(at, "@using takes a struct, not a {f}", .{fmt.fmtT(self, t)});
+    if (e != .@"struct") return self.fail(at, "@using takes a struct, not a {f}", .{fmt.fmtT(self, t)});
+    for (e.@"struct") |m| {
+        const f = (try self.member(t, m.name)).?;
+        try self.bind(s, m.name, try memberOf(self, cx, v, t, f, at), at);
+    }
+}
+
+pub fn construct(self: *State, t: Type, at: ?SrcRef) Error!Val {
+    if (t.raw == .any) return self.fail(at, "@any() can't be constructed", .{});
+    // a struct whose block is running: with the fields it has so far
+    if (!self.isPtr(t)) if (self.building.get(t.raw)) |sc| {
+        _ = try self.setMembers(t.raw, sc, at);
+    };
+    const v = try self.newKnown(deref(t));
+    if (self.entry(t)) |e| if (e == .@"struct") for (e.@"struct") |m| {
+        if (!m.field or self.isCt(m.type)) continue;
+        const f = (try self.member(t, m.name)).?;
+        @memcpy(v.loc.mem[f.off..][0..try self.size(m.type)], m.value[0..try self.size(m.type)]);
+    };
+    return v;
+}
+
+/// a value of its own, with the same contents
+pub fn copy(self: *State, cx: ?*Version, v: Val, at: ?SrcRef) Error!Val {
+    const t = deref(v.T);
+    switch (v.loc) {
+        .mem => |m| {
+            const n = try self.newKnown(t);
+            @memcpy(n.loc.mem[0..try self.size(t)], m[0..try self.size(t)]);
+            return n;
+        },
+        .reg => {
+            try self.use(cx, v, at);
+            const ver = cx.?;
+            const r = try self.materialize(cx, v, at);
+            const d = try self.newReg(ver, t);
+            try self.emit(ver, .{ .mov = .{ .kind = cir.MOV_VV, .l = r, .r = d, .size = try self.size(t) } });
+            return regVal(ver, d, t, false);
+        },
+    }
+}
+
+pub fn retype(self: *State, cx: ?*Version, v: Val, t: Type, at: ?SrcRef) Error!Val {
+    var c = try copy(self, cx, v, at);
+    c.T = t;
+    if (c.loc == .reg) c.loc.reg.ver.regs.items[c.loc.reg.r] = t;
+    return c;
+}
+
+/// v as T
+pub fn convert(self: *State, cx: ?*Version, v: Val, T: Type, at: ?SrcRef) Error!Val {
+    const vt = deref(v.T);
+    if (T.raw == .any and self.levels(T).len == 1) {
+        if (T.decorators.@"&") {
+            var r = v;
+            r.T.decorators.@"&" = true;
+            return r;
+        }
+        return copy(self, cx, v, at);
+    }
+    if (T.raw == .any) {
+        // decorators on @any() must match the value's, outermost first
+        const tl = self.levels(T);
+        const vl = self.levels(vt);
+        if (vl.len < tl.len) return self.fail(at, "a {f} doesn't match {f}", .{ fmt.fmtT(self, vt), fmt.fmtT(self, T) });
+        for (tl, 0..) |l, k| if (l.@"const" != vl[k].@"const" or l.@"volatile" != vl[k].@"volatile")
+            return self.fail(at, "a {f} doesn't match {f}", .{ fmt.fmtT(self, vt), fmt.fmtT(self, T) });
+        if (T.decorators.@"&") {
+            var r = v;
+            r.T.decorators.@"&" = true;
+            return r;
+        }
+        return copy(self, cx, v, at);
+    }
+    // a reference to an ast takes the caller's value itself
+    if (T.decorators.@"&" and T.raw == .ast and self.levels(T).len == 1) {
+        var r = v;
+        r.T.decorators.@"&" = true;
+        return r;
+    }
+    if (T.decorators.@"&") {
+        if (!teq(try self.unq(vt), try self.unq(deref(T))))
+            return self.fail(at, "a {f} can't be a {f}", .{ fmt.fmtT(self, vt), fmt.fmtT(self, T) });
+        var r = v;
+        r.T = T;
+        return r;
+    }
+    if (teq(vt, T)) return copy(self, cx, v, at);
+    const uv = try self.unq(vt);
+    const ut = try self.unq(T);
+    if (teq(uv, ut)) {
+        if (T.decorators.@"comptime" and !known(v)) return self.fail(at, "a runtime value can't be compile time", .{});
+        return retype(self, cx, v, T, at);
+    }
+    // arrays whose items differ only in being compile time
+    if (self.entry(uv)) |ea| if (self.entry(ut)) |eb| if (ea == .arr and eb == .arr and ea.arr.len == eb.arr.len) {
+        var x = ea.arr.elem;
+        var y = eb.arr.elem;
+        x.decorators.@"comptime" = false;
+        y.decorators.@"comptime" = false;
+        if (teq(x, y)) {
+            if (self.isCt(eb.arr.elem) and !known(v)) return self.fail(at, "a runtime value can't be compile time", .{});
+            if (!known(v) or !self.isCt(ea.arr.elem)) return retype(self, cx, v, T, at);
+            return retype(self, cx, v, T, at);
+        }
+    };
+    const vint = uv.raw == .int and !self.isPtr(uv);
+    if (vint and self.isCInt(ut)) {
+        const b = rd(BigConst, v).*;
+        const x = b.toInt(i128) catch return self.fail(at, "{f} doesn't fit in a {f}", .{ b, fmt.fmtT(self, T) });
+        if (!fitsC(ut, x)) return self.fail(at, "{f} doesn't fit in a {f}", .{ b, fmt.fmtT(self, T) });
+        const r = try self.newKnown(T);
+        writeC(ut, r.loc.mem, x);
+        return r;
+    }
+    if (vint and (ut.raw == .bool and !self.isPtr(ut))) return self.fail(at, "an int isn't a bool", .{});
+    if (self.isCInt(uv) and ut.raw == .int and !self.isPtr(ut)) {
+        if (!known(v)) return self.fail(at, "a runtime value can't be an @int()", .{});
+        return self.intVal(try self.bigOf(v, at));
+    }
+    const scalarV = self.isCInt(uv) or self.isPtr(uv) or (uv.raw == .bool and !self.isPtr(uv));
+    const scalarT = self.isCInt(ut) or self.isPtr(ut) or (ut.raw == .bool and !self.isPtr(ut));
+    if (scalarV and scalarT and !(uv.raw == .bool and self.isPtr(ut)) and !(ut.raw == .bool and self.isPtr(uv))) {
+        if (known(v)) {
+            const r = try self.newKnown(T);
+            const x: i128 = if (self.isPtr(uv)) @intCast(readPtr(v)) else readC(uv, v.loc.mem);
+            if (self.isPtr(ut)) {
+                @as(*align(1) usize, @ptrCast(r.loc.mem)).* = @truncate(@as(u128, @bitCast(x)));
+            } else if (ut.raw == .bool) r.loc.mem[0] = @intFromBool(x != 0) else writeC(ut, r.loc.mem, x);
+            return r;
+        }
+        const l = try self.materialize(cx, v, at);
+        const ver = cx.?;
+        return regVal(ver, try self.castReg(ver, l, T), T, false);
+    }
+    if (uv.raw == .Fn and !self.isPtr(uv)) if (self.entry(ut)) |e| if (e == .fnptr)
+        return self.fail(at, "converting a function to a @fnptr happens at runtime: not supported yet", .{});
+    return self.fail(at, "a {f} can't be converted to a {f}", .{ fmt.fmtT(self, vt), fmt.fmtT(self, T) });
+}
+
+pub fn assign(self: *State, cx: ?*Version, dest: Val, src: Val, at: ?SrcRef) Error!Val {
+    const dt = deref(dest.T);
+    if (self.levels(dt)[0].@"const") return self.fail(at, "a const can't be assigned", .{});
+    const s = try convert(self, cx, src, dt, at);
+    const n = try self.size(dt);
+    switch (dest.loc) {
+        .mem => |m| {
+            if (cx) |ver| if (ver.rt_depth > 0)
+                return self.fail(at, "can't write compile-time storage from under a runtime branch", .{});
+            if (!known(s)) return self.fail(at, "a runtime value can't be stored in compile-time storage: make the storage at runtime (let)", .{});
+            @memcpy(m[0..n], s.loc.mem[0..n]);
+        },
+        .reg => |r| {
+            try self.use(cx, dest, at);
+            const l = try self.materialize(cx, s, at);
+            try self.emit(r.ver, .{ .mov = .{ .kind = if (r.ind) cir.MOV_VP else cir.MOV_VV, .l = l, .r = r.r, .size = n } });
+        },
+    }
+    return dest;
+}
+
+pub fn bigBin(self: *State, b: B, x: BigConst, y: BigConst, at: ?SrcRef) Error!Val {
+    var mx = try BigM.init(self.a);
+    try mx.copy(x);
+    var my = try BigM.init(self.a);
+    try my.copy(y);
+    var r = try BigM.init(self.a);
+    switch (b) {
+        .@"+" => try r.add(&mx, &my),
+        .@"-" => try r.sub(&mx, &my),
+        .@"*" => try r.mul(&mx, &my),
+        .@"/", .@"%" => {
+            if (y.eqlZero()) return self.fail(at, "division by zero", .{});
+            var q = try BigM.init(self.a);
+            try q.divTrunc(&r, &mx, &my);
+            if (b == .@"/") return self.intVal(q.toConst());
+        },
+        .band => try r.bitAnd(&mx, &my),
+        .bor => try r.bitOr(&mx, &my),
+        .bxor => try r.bitXor(&mx, &my),
+        .shl, .shr => {
+            const n = y.toInt(usize) catch return self.fail(at, "shift by {f}", .{y});
+            if (b == .shl) try r.shiftLeft(&mx, n) else try r.shiftRight(&mx, n);
+        },
+        .@"<=>" => return self.intOf(@as(i8, switch (x.order(y)) {
+            .lt => -1,
+            .eq => 0,
+            .gt => 1,
+        })),
+        else => {
+            const o = x.order(y);
+            return self.boolVal(switch (b) {
+                .@"==" => o == .eq,
+                .@"!=" => o != .eq,
+                .@"<" => o == .lt,
+                .@">" => o == .gt,
+                .@"<=" => o != .gt,
+                .@">=" => o != .lt,
+                else => return self.fail(at, "{s} doesn't apply to integers", .{@tagName(b)}),
+            });
+        },
+    }
+    return self.intVal(r.toConst());
+}
+
+pub fn mathKind(b: B) cir.mathKind {
+    return switch (b) {
+        .@"+" => cir.MathKind_add,
+        .@"-" => cir.MathKind_sub,
+        .@"*" => cir.MathKind_mul,
+        .@"/" => cir.MathKind_div,
+        .@"%" => cir.MathKind_mod,
+        .band => cir.MathKind_band,
+        .bor => cir.MathKind_bor,
+        .bxor => cir.MathKind_bxor,
+        .shl => cir.MathKind_shl,
+        .shr => cir.MathKind_shr,
+        .@"==" => cir.MathKind_eq,
+        .@"!=" => cir.MathKind_ne,
+        .@"<" => cir.MathKind_lt,
+        .@">" => cir.MathKind_gt,
+        .@"<=" => cir.MathKind_le,
+        .@">=" => cir.MathKind_ge,
+        .@"and" => cir.MathKind_and,
+        .@"or" => cir.MathKind_or,
+        .xor => cir.MathKind_xor,
+        .@"<=>" => cir.MathKind_cmp,
+        else => unreachable,
+    };
+}
+
+pub fn isCmp(b: B) bool {
+    return switch (b) {
+        .@"==", .@"!=", .@"<", .@">", .@"<=", .@">=" => true,
+        else => false,
+    };
+}
+
+pub fn cMath(b: B, t: Type, x: i128, y: i128) ?i128 {
+    const signed = isSigned(t);
+    _ = signed;
+    return switch (b) {
+        .@"+" => x +% y,
+        .@"-" => x -% y,
+        .@"*" => x *% y,
+        .@"/" => if (y == 0) null else @divTrunc(x, y),
+        .@"%" => if (y == 0) null else @rem(x, y),
+        .band => x & y,
+        .bor => x | y,
+        .bxor => x ^ y,
+        .shl => if (y < 0 or y > 127) null else x << @intCast(y),
+        .shr => if (y < 0 or y > 127) null else x >> @intCast(y),
+        .@"==" => @intFromBool(x == y),
+        .@"!=" => @intFromBool(x != y),
+        .@"<" => @intFromBool(x < y),
+        .@">" => @intFromBool(x > y),
+        .@"<=" => @intFromBool(x <= y),
+        .@">=" => @intFromBool(x >= y),
+        .@"<=>" => @as(i128, @intFromBool(x > y)) - @intFromBool(x < y),
+        .@"and" => @intFromBool(x != 0 and y != 0),
+        .@"or" => @intFromBool(x != 0 or y != 0),
+        .xor => @intFromBool((x != 0) != (y != 0)),
+        else => null,
+    };
+}
+
+pub fn binop(self: *State, cx: ?*Version, b: B, a0: Val, b0: Val, at: ?SrcRef) Error!Val {
+    var x = a0;
+    var y = b0;
+    var tx = try self.unq(x.T);
+    var ty = try self.unq(y.T);
+    const xint = tx.raw == .int and !self.isPtr(tx);
+    const yint = ty.raw == .int and !self.isPtr(ty);
+    if (xint and yint) return bigBin(self, b, try self.bigOf(x, at), try self.bigOf(y, at), at);
+    // an int meets a C value: it becomes one
+    if (xint and (self.isCInt(ty) or self.isPtr(ty) or ty.raw == .bool)) {
+        const to = if (self.isPtr(ty)) self.mk(.slonglong) else ty;
+        x = try convert(self, cx, x, to, at);
+        tx = to;
+    }
+    if (yint and (self.isCInt(tx) or self.isPtr(tx) or tx.raw == .bool)) {
+        const to = if (self.isPtr(tx)) self.mk(.slonglong) else tx;
+        y = try convert(self, cx, y, to, at);
+        ty = to;
+    }
+    const both_known = known(x) and known(y);
+    // values that only exist while compiling compare by content
+    if (both_known and (b == .@"==" or b == .@"!=") and (self.isCt(tx) or !(self.isCInt(tx) or self.isPtr(tx) or tx.raw == .bool) or !teq(tx, ty))) {
+        if (!teq(tx, ty) and !(tx.raw == ty.raw and tx.raw.get_comptime() != null)) {
+            if (self.isCInt(tx) and self.isCInt(ty)) return self.fail(at, "a {f} and a {f} don't compare: convert one", .{ fmt.fmtT(self, tx), fmt.fmtT(self, ty) });
+            return self.boolVal(b == .@"!=");
+        }
+        const eq = try eqlVal(self, x, y, tx);
+        return self.boolVal(if (b == .@"==") eq else !eq);
+    }
+    const isBool = tx.raw == .bool and !self.isPtr(tx) and ty.raw == .bool and !self.isPtr(ty);
+    const logic = b == .@"and" or b == .@"or" or b == .xor;
+    if (logic and !isBool) return self.fail(at, "{s} takes bools, not a {f} and a {f}", .{ @tagName(b), fmt.fmtT(self, tx), fmt.fmtT(self, ty) });
+    if (isBool and !logic and b != .@"==" and b != .@"!=") return self.fail(at, "bools don't {s}", .{@tagName(b)});
+    var rt: Type = tx;
+    if (self.isPtr(tx) and self.isCInt(ty) and (b == .@"+" or b == .@"-")) {
+        rt = tx;
+    } else if (self.isCInt(tx) or self.isPtr(tx) or isBool) {
+        if (!teq(tx, ty)) return self.fail(at, "a {f} and a {f} don't mix: convert one", .{ fmt.fmtT(self, tx), fmt.fmtT(self, ty) });
+    } else return self.fail(at, "{s} doesn't apply to a {f}{s}", .{ @tagName(b), fmt.fmtT(self, tx), if (both_known) "" else ": only scalars compare there" });
+    if (isCmp(b) or logic) rt = self.mk(.bool);
+    if (b == .@"<=>") rt = self.mk(.sint);
+    if (both_known) {
+        const r = try self.newKnown(rt);
+        if (self.isPtr(tx)) {
+            const px: i128 = @intCast(readPtr(x));
+            if (self.isPtr(ty)) {
+                const py: i128 = @intCast(readPtr(y));
+                const z = cMath(b, self.mk(.ulonglong), px, py) orelse return self.fail(at, "{s} doesn't apply to pointers", .{@tagName(b)});
+                if (rt.raw == .bool and !self.isPtr(rt)) r.loc.mem[0] = @intCast(z) else writeC(rt, r.loc.mem, z);
+                return r;
+            }
+            const step: i128 = @intCast(try self.size(try self.pointee(tx)));
+            const off = readC(ty, y.loc.mem) * step;
+            const z = if (b == .@"+") px + off else px - off;
+            @as(*align(1) usize, @ptrCast(r.loc.mem)).* = @intCast(z);
+            return r;
+        }
+        const z = cMath(b, tx, readC(tx, x.loc.mem), readC(ty, y.loc.mem)) orelse return self.fail(at, "division by zero", .{});
+        writeC(rt, r.loc.mem, z);
+        return r;
+    }
+    const ver = cx orelse return self.fail(at, "a runtime value can't be used while compiling", .{});
+    const l = try self.materialize(cx, x, at);
+    const r = try self.materialize(cx, y, at);
+    const d = try self.newReg(ver, rt);
+    try self.emit(ver, .{ .math = .{ .op = mathKind(b), .l = l, .r = r, .d = d } });
+    return regVal(ver, d, rt, false);
+}
+
+pub fn eqlVal(self: *State, x: Val, y: Val, t: Type) Error!bool {
+    return switch (t.raw) {
+        .int => rd(BigConst, x).*.eql(rd(BigConst, y).*),
+        .ast, .inlineast => eqlAst(rd(Ast, x).*, rd(Ast, y).*),
+        .type => teq(rd(Type, x).*, rd(Type, y).*),
+        .builtin => rd(B, x).* == rd(B, y).*,
+        .Fn => rd(u32, x).* == rd(u32, y).*,
+        .void => true,
+        else => blk: {
+            if (self.entry(t)) |e| if (e == .@"struct") {
+                for (e.@"struct") |m| {
+                    if (!m.field or self.isCt(m.type)) continue;
+                    const f = (try self.member(t, m.name)).?;
+                    const fx = Val{ .T = m.type, .loc = .{ .mem = x.loc.mem + f.off } };
+                    const fy = Val{ .T = m.type, .loc = .{ .mem = y.loc.mem + f.off } };
+                    if (!try eqlVal(self, fx, fy, try self.unq(m.type))) break :blk false;
+                }
+                break :blk true;
+            };
+            const n = try self.size(t);
+            break :blk std.mem.eql(u8, x.loc.mem[0..n], y.loc.mem[0..n]);
+        },
+    };
+}
+
+pub fn eqlAst(x: Ast, y: Ast) bool {
+    if (std.meta.activeTag(x) != std.meta.activeTag(y)) return false;
+    return switch (x) {
+        .nil => true,
+        .str, .num, .id => |r| std.mem.eql(u8, r.gets(), switch (y) {
+            .str, .num, .id => |q| q.gets(),
+            else => unreachable,
+        }),
+        .call => |items| items.len == y.call.len and for (items, y.call) |p, q| {
+            if (!eqlAst(p, q)) break false;
+        } else true,
+    };
+}

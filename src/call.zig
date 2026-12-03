@@ -1,0 +1,415 @@
+//! Calls: binding parameters, then a macro, an inlined body, a cached
+//! compile-time run, or a runtime version of the function, specialized on
+//! its compile-time arguments and its runtime arguments' types.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const List = std.ArrayList;
+const astm = @import("ast.zig");
+const Ast = astm.Ast;
+const SrcRef = astm.SrcRef;
+const types = @import("types.zig");
+const Type = types.Type;
+const TypeIdx = types.TypeIdx;
+const TypeMap = types.TypeMap;
+const Decor = types.Decor;
+const B = types.BuiltinTypes;
+const irm = @import("ir.zig");
+const Reg = irm.IrNode.Reg;
+const cir = irm.c;
+const BigConst = std.math.big.int.Const;
+const BigM = std.math.big.int.Managed;
+const lower = @import("lower.zig");
+const State = lower.State;
+const Val = lower.Val;
+const Version = lower.Version;
+const Scope = lower.Scope;
+const Function = lower.Function;
+const Arg = lower.Arg;
+const Error = lower.Error;
+const ops = @import("ops.zig");
+const builtins = @import("builtins.zig");
+const call = @import("call.zig");
+const quote = @import("quote.zig");
+const fmt = @import("fmt.zig");
+const deref = State.deref;
+const known = State.known;
+const rd = State.rd;
+const readC = State.readC;
+const writeC = State.writeC;
+const fitsC = State.fitsC;
+const readPtr = State.readPtr;
+const regVal = State.regVal;
+const srcOf = State.srcOf;
+const isId = State.isId;
+const isSigned = State.isSigned;
+const isUser = State.isUser;
+const find = State.find;
+const teq = State.teq;
+const builtinNamed = State.builtinNamed;
+const Field = State.Field;
+const CallSt = lower.CallSt;
+const ApplySt = lower.ApplySt;
+const QuoteSt = lower.QuoteSt;
+const BargsSt = lower.BargsSt;
+const FileSt = lower.FileSt;
+const MethodSt = lower.MethodSt;
+
+/// a parameter that isn't a C argument: compile time, or void
+fn noArg(self: *State, pt: Type, v: Val) bool {
+    const t = deref(v.T);
+    return self.isCt(pt) or (pt.raw == .any and self.isCt(v.T)) or (t.raw == .void and !self.isPtr(t));
+}
+
+pub fn startCall(self: *State, i: usize, func: *Function, args: []const Arg, outline: bool) Error!void {
+    const f = self.fr(i);
+    const callee = try self.newScope(func.scope, .func, func.scope.dir);
+    const st = try self.new(CallSt, .{
+        .func = func,
+        .args = args,
+        .callee = callee,
+        .caller = f.scope,
+        .ccx = f.cx,
+        .outline = outline,
+    });
+    self.vals.items.len = f.base;
+    self.become(i, .call, .{ .call = st });
+}
+
+pub fn isBareAst(self: *State, t: Type) bool {
+    return self.plainIs(t, .ast);
+}
+
+pub fn keyOf(self: *State, st: *CallSt) Error![]const u8 {
+    var k: List(u8) = .empty;
+    for (st.pvals.items, st.ptypes.items) |v, pt| {
+        if (self.isCt(pt) or (pt.raw == .any and self.isCt(v.T))) {
+            try keyVal(self, &k, v);
+        } else {
+            const t = if (pt.raw == .any) deref(v.T) else pt;
+            try k.appendSlice(self.a, "t");
+            try k.appendSlice(self.a, std.mem.asBytes(&t));
+            try k.appendSlice(self.a, std.mem.asBytes(&pt.decorators));
+        }
+    }
+    return k.items;
+}
+
+pub fn keyVal(self: *State, k: *List(u8), v: Val) Error!void {
+    const t = deref(v.T);
+    try k.appendSlice(self.a, std.mem.asBytes(&t));
+    if (!known(v)) return;
+    switch (t.raw) {
+        .int => {
+            var w: std.Io.Writer.Allocating = .init(self.a);
+            rd(BigConst, v).*.format(&w.writer) catch return error.OutOfMemory;
+            try k.appendSlice(self.a, w.written());
+        },
+        .ast, .inlineast => {
+            var w: std.Io.Writer.Allocating = .init(self.a);
+            rd(Ast, v).*.format(&w.writer) catch return error.OutOfMemory;
+            try k.appendSlice(self.a, w.written());
+        },
+        else => try k.appendSlice(self.a, v.loc.mem[0..try self.size(t)]),
+    }
+    try k.append(self.a, 0);
+}
+
+pub fn stCall(self: *State, i: usize) Error!void {
+    const f = self.fr(i);
+    const st = f.p.call;
+    const func = st.func;
+    const at = srcOf(f.node);
+    switch (f.step) {
+        0 => {
+            if (st.pi == func.params.len) {
+                if (st.args.len != func.params.len and st.sig != null) return sigFail(self, st, at);
+                if (st.args.len != func.params.len)
+                    return self.fail(at, "this function takes {d} argument{s}, not {d}", .{ func.params.len, if (func.params.len == 1) "" else "s", st.args.len });
+                f.step = 3;
+                return self.pushEval(func.ret, st.callee, null);
+            }
+            if (st.pi >= st.args.len and st.sig != null) return sigFail(self, st, at);
+            if (st.pi >= st.args.len)
+                return self.fail(at, "this function takes {d} argument{s}, not {d}", .{ func.params.len, if (func.params.len == 1) "" else "s", st.args.len });
+            f.step = 1;
+            return self.pushEval(func.params[st.pi].call[2], st.callee, null);
+        },
+        1 => {
+            const T = try self.typeOf(self.pop(), srcOf(func.params[st.pi]));
+            const name = func.params[st.pi].call[1].id.gets();
+            const arg = st.args[st.pi];
+            if (isBareAst(self, T)) {
+                const v = switch (arg) {
+                    .ast => |x| try self.astVal(x),
+                    .val => |v| blk: {
+                        _ = try self.astOf(v, at);
+                        break :blk v;
+                    },
+                };
+                try param(self, st, name, T, v, at);
+                f.step = 0;
+                return;
+            }
+            switch (arg) {
+                .val => |v| {
+                    try param(self, st, name, T, try ops.convert(self, st.ccx, v, T, at), at);
+                    f.step = 0;
+                },
+                .ast => |x| {
+                    try st.ptypes.append(self.a, T);
+                    f.step = 2;
+                    return self.pushEval(x, st.caller, st.ccx);
+                },
+            }
+        },
+        2 => {
+            const v = self.pop();
+            const T = st.ptypes.pop().?;
+            const name = func.params[st.pi].call[1].id.gets();
+            try param(self, st, name, T, try ops.convert(self, st.ccx, v, T, srcOf(st.args[st.pi].ast)), at);
+            f.step = 0;
+        },
+        3 => {
+            const R = try self.typeOf(self.pop(), srcOf(func.ret));
+            st.R = R;
+            st.callee.ret = R;
+            if (st.program) {
+                if (self.isCt(R) or deref(R).raw == .any or self.plainIs(R, .inlineast)) return self.fail(at, "the program's function runs at runtime", .{});
+                if (!teq(deref(R), self.mk(.sint))) return self.fail(at, "the program's function gives an @sint(), the exit code, not a {f}", .{fmt.fmtT(self, R)});
+                const pts = st.ptypes.items[@intFromBool(self.main_self)..];
+                if (pts.len == 2) {
+                    const argc = pts[0];
+                    const argv = pts[1];
+                    if (!teq(try self.unq(argc), self.mk(.sint))) return self.fail(at, "the program's argc is an @sint()", .{});
+                    const lv = self.levels(argv);
+                    if (lv.len != 3 or argv.decorators.@"&" or (argv.raw != .schar and argv.raw != .uchar))
+                        return self.fail(at, "the program's argv is a pointer to pointers to chars", .{});
+                }
+            }
+            if (st.sig != null and (self.isCt(R) or deref(R).raw == .any or self.plainIs(R, .inlineast))) return sigFail(self, st, at);
+            const ret_raw = deref(R).raw;
+            if (self.plainIs(R, .inlineast)) {
+                st.mode = .macro;
+                st.callee.ret = null;
+                f.step = 4;
+                return self.pushEval(func.body, st.callee, null);
+            }
+            if (st.outline) return self.fail(at, "@outlineast takes a macro call", .{});
+            if (ret_raw == .any and !self.isPtr(R)) {
+                st.mode = .inl;
+                st.callee.ret = null;
+                f.step = 4;
+                return self.pushEval(func.body, st.callee, st.ccx);
+            }
+            if (self.isCt(R) or (ret_raw == .void and !self.isPtr(R) and st.ccx == null)) {
+                st.mode = .ct;
+                for (st.pvals.items) |v| if (!known(v)) return self.fail(at, "this function runs while compiling: its arguments have to be known", .{});
+                const vol = self.levels(R)[0].@"volatile" or (ret_raw == .void and !R.decorators.@"comptime");
+                if (!vol) {
+                    st.key = try keyOf(self, st);
+                    if (func.cache.get(st.key)) |hit| return self.finish(i, try ops.copy(self, null, hit, at));
+                }
+                st.made = self.types.entries.items.len;
+                f.step = 4;
+                return self.pushEval(func.body, st.callee, null);
+            }
+            if (st.ccx == null) {
+                st.mode = .interp;
+                f.step = 4;
+                return self.pushEval(func.body, st.callee, null);
+            }
+            // a runtime function: this version of it, called
+            try self.checkRuntime(R, at);
+            if (st.sig) |sig| {
+                const ts = self.entry(sig).?.fnptr;
+                if (!teq(try self.unq(R), try self.unq(ts[ts.len - 1]))) return sigFail(self, st, at);
+                for (st.ptypes.items, ts[0 .. ts.len - 1]) |pt, t| if (self.isCt(pt) or pt.decorators.@"&" or !teq(try self.unq(pt), try self.unq(t)))
+                    return sigFail(self, st, at);
+            }
+            st.mode = .ver;
+            st.key = try keyOf(self, st);
+            if (func.versions.get(st.key)) |ver| {
+                st.ver = ver;
+                if (st.sig != null) return emitFnptr(self, i);
+                return emitCall(self, i);
+            }
+            var cargs: List(Type) = .empty;
+            for (st.ptypes.items, st.pvals.items) |pt, v| {
+                if (noArg(self, pt, v)) continue;
+                const t = deref(v.T);
+                if (pt.decorators.@"&") try cargs.append(self.a, try self.ptrTo(t)) else try cargs.append(self.a, t);
+            }
+            const ver = try self.newVersion(func, cargs.items, R);
+            try func.versions.put(self.a, st.key, ver);
+            st.ver = ver;
+            const vs = try self.newScope(func.scope, .func, func.scope.dir);
+            vs.ret = R;
+            var argi: u8 = 0;
+            for (func.params, st.ptypes.items, st.pvals.items) |p, pt, v| {
+                const name = p.call[1].id.gets();
+                if (noArg(self, pt, v)) {
+                    try self.bind(vs, name, v, at);
+                    continue;
+                }
+                const t = deref(v.T);
+                const ref = pt.decorators.@"&";
+                const d = try self.newReg(ver, if (ref) try self.ptrTo(t) else t);
+                try self.emit(ver, .{ .arg = .{ .idx = argi, .d = d } });
+                argi += 1;
+                var bt = t;
+                bt.decorators.@"&" = ref;
+                try self.bind(vs, name, regVal(ver, d, bt, ref), at);
+            }
+            st.vscope = vs;
+            f.step = 4;
+            return self.pushEval(func.body, vs, ver);
+        },
+        4 => {
+            const v = self.pop();
+            switch (st.mode) {
+                .macro => {
+                    const x = try self.astOf(v, at);
+                    if (st.outline) return self.finish(i, try self.astVal(x));
+                    f.tag = .eval;
+                    f.node = x;
+                    f.scope = st.caller;
+                    f.cx = st.ccx;
+                    f.step = 0;
+                    f.p = .none;
+                },
+                .inl => return self.finish(i, v),
+                .ct => {
+                    const r = try ops.convert(self, null, v, st.R, at);
+                    if (st.key.len != 0 or !self.levels(st.R)[0].@"volatile") {
+                        if (st.key.len != 0) try func.cache.put(self.a, st.key, r);
+                    }
+                    if (deref(r.T).raw == .type and !self.isPtr(r.T)) {
+                        const t = rd(Type, r).*;
+                        const n = @intFromEnum(t.raw);
+                        if (isUser(t.raw) and n - (@intFromEnum(TypeIdx.Fn) + 1) >= st.made and !self.wherefrom.contains(t.raw))
+                            try self.wherefrom.put(self.a, t.raw, func.id);
+                    }
+                    return self.finish(i, try ops.copy(self, null, r, at));
+                },
+                .interp => return self.finish(i, try ops.convert(self, null, v, st.R, at)),
+                .ver => {
+                    const ver = st.ver.?;
+                    if (deref(st.R).raw == .void and !self.isPtr(st.R)) {
+                        try self.emit(ver, .{ .ret = cir.Reg_term });
+                    } else {
+                        const r = try ops.convert(self, ver, v, st.R, at);
+                        try self.emit(ver, .{ .ret = try self.materialize(ver, r, at) });
+                    }
+                    ver.done = true;
+                    if (st.sig != null) return emitFnptr(self, i);
+                    return emitCall(self, i);
+                },
+            }
+        },
+        else => unreachable,
+    }
+}
+
+pub fn param(self: *State, st: *CallSt, name: []const u8, T0: Type, v: Val, at: ?SrcRef) Error!void {
+    var T = T0;
+    if (T.decorators.@"&" and T.raw == .ast and self.levels(T).len == 1) T = v.T;
+    try st.ptypes.append(self.a, T);
+    try st.pvals.append(self.a, v);
+    try self.bind(st.callee, name, v, at);
+    st.pi += 1;
+}
+
+/// a function as a function pointer: its version for the pointer's signature
+pub fn startSigCall(self: *State, i: usize, func: *Function, T: Type) Error!void {
+    const ts = self.entry(T).?.fnptr;
+    const args = try self.a.alloc(Arg, ts.len - 1);
+    for (ts[0 .. ts.len - 1], 0..) |t, k| args[k] = .{ .val = try self.newKnown(t) };
+    try startCall(self, i, func, args, false);
+    self.fr(i).p.call.sig = T;
+}
+fn sigFail(self: *State, st: *CallSt, at: ?SrcRef) Error {
+    return self.fail(at, "this function doesn't have the signature of a {f}", .{fmt.fmtT(self, st.sig.?)});
+}
+/// the version as a function pointer, in the caller
+pub fn emitFnptr(self: *State, i: usize) Error!void {
+    const f = self.fr(i);
+    const st = f.p.call;
+    const cx = st.ccx.?;
+    const d = try self.newReg(cx, st.sig.?);
+    try self.emit(cx, .{ .@"fn" = .{ .fnid = st.ver.?.id, .d = d } });
+    return self.finish(i, regVal(cx, d, st.sig.?, false));
+}
+
+pub fn emitCall(self: *State, i: usize) Error!void {
+    const f = self.fr(i);
+    const st = f.p.call;
+    const at = srcOf(f.node);
+    const ver = st.ver.?;
+    const cx = st.ccx.?;
+    var args: List(Reg) = .empty;
+    for (st.ptypes.items, st.pvals.items) |pt, v| {
+        if (noArg(self, pt, v)) continue;
+        if (pt.decorators.@"&") try args.append(self.a, try self.addrOf(cx, v, at)) else try args.append(self.a, try self.materialize(cx, v, at));
+    }
+    try args.append(self.a, cir.Reg_term);
+    const fp = try self.newReg(cx, try self.fnptrOf(ver.args, ver.ret));
+    try self.emit(cx, .{ .@"fn" = .{ .fnid = ver.id, .d = fp } });
+    const d = try self.newReg(cx, st.R);
+    try self.emit(cx, .{ .call = .{ .@"fn" = fp, .d = d, .args = args.items.ptr } });
+    if (deref(st.R).raw == .void and !self.isPtr(st.R)) return self.finish(i, try self.voidVal());
+    return self.finish(i, regVal(cx, d, st.R, false));
+}
+
+/// The program's function, called after the top level with argc and argv
+/// if it takes them. A callable is a program too: the top level gives it
+/// (init returns it), and its () runs with it first.
+pub fn programFn(self: *State, v: Val) Error!Val {
+    const t = deref(v.T);
+    const callable = t.raw != .Fn;
+    const fv: Val = if (callable) blk: {
+        const m = (try self.member(t, "()")).?;
+        break :blk .{ .T = m.m.type, .loc = .{ .mem = @constCast(m.m.value) } };
+    } else v;
+    const func = self.functions.items[rd(u32, fv).*];
+    const at = func.loc;
+    const off: usize = @intFromBool(callable);
+    const n = func.params.len - @min(off, func.params.len);
+    if (n != 0 and n != 2)
+        return self.fail(at, "the program's function takes nothing, or argc and argv", .{});
+    // called from a function of its own, after the top level
+    const caller = try self.newVersion(null, &.{}, self.mk(.sint));
+    const args = try self.a.alloc(Arg, off + n);
+    var cargs: List(Type) = .empty;
+    if (callable) {
+        try self.checkRuntime(t, at);
+        const r = try self.newReg(caller, t);
+        try self.emit(caller, .{ .arg = .{ .idx = 0, .d = r } });
+        args[0] = .{ .val = regVal(caller, r, t, false) };
+        try cargs.append(self.a, t);
+        self.main_self = true;
+    }
+    if (n == 2) {
+        self.main_args = true;
+        const argc = try self.newReg(caller, self.mk(.sint));
+        try self.emit(caller, .{ .arg = .{ .idx = @intCast(off), .d = argc } });
+        const pchar = try self.ptrTo(try self.ptrTo(self.mk(.schar)));
+        const argv = try self.newReg(caller, pchar);
+        try self.emit(caller, .{ .arg = .{ .idx = @intCast(off + 1), .d = argv } });
+        args[off] = .{ .val = regVal(caller, argc, self.mk(.sint), false) };
+        args[off + 1] = .{ .val = regVal(caller, argv, pchar, false) };
+        try cargs.append(self.a, self.mk(.sint));
+        try cargs.append(self.a, pchar);
+    }
+    caller.args = cargs.items;
+    try self.push(.{ .tag = .eval, .node = .{ .call = &.{} }, .scope = self.root, .cx = caller, .base = 0 });
+    try startCall(self, self.frames.items.len - 1, func, args, false);
+    self.fr(self.frames.items.len - 1).p.call.program = true;
+    try self.run(0);
+    const r = self.pop();
+    if (!teq(deref(r.T), self.mk(.sint))) return self.fail(at, "the program's function gives an @sint(), the exit code, not a {f}", .{fmt.fmtT(self, r.T)});
+    if (known(r)) return self.fail(at, "the program's function runs at runtime", .{});
+    try self.emit(caller, .{ .ret = try self.materialize(caller, r, at) });
+    caller.done = true;
+    self.main = caller;
+    return v;
+}

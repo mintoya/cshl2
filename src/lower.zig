@@ -1,123 +1,1562 @@
+//! The machine: evaluates cshl. Every value is a handle (Val) that's either
+//! known (bytes the compiler owns) or runtime (a register of the function
+//! version being lowered). Operations on known values run here; operations on
+//! a runtime value emit IR into its version. Compile-time code runs on an
+//! explicit frame stack, never the compiler's own.
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const List = std.ArrayList;
-const SGList = @import("sglist.zig").SgList;
-const Ir = @import("ir.zig").Ir;
-const Ast = @import("ast.zig").Ast;
-const SrcRef = @import("ast.zig").SrcRef;
+const astm = @import("ast.zig");
+const Ast = astm.Ast;
+const SrcRef = astm.SrcRef;
+const FileItem = astm.FileItem;
+const parse = @import("parse.zig");
+const types = @import("types.zig");
+const Type = types.Type;
+const TypeIdx = types.TypeIdx;
+const TypeMap = types.TypeMap;
+const Decor = types.Decor;
+const B = types.BuiltinTypes;
+const ops = @import("ops.zig");
+const builtins = @import("builtins.zig");
+const call = @import("call.zig");
+const quote = @import("quote.zig");
+const fmt = @import("fmt.zig");
+const irm = @import("ir.zig");
+const IrNode = irm.IrNode;
+const Reg = IrNode.Reg;
+const cir = irm.c;
+const BigConst = std.math.big.int.Const;
+const BigM = std.math.big.int.Managed;
 
-const Types = @import("types.zig");
-const Type = Types.Type;
-const TypeIdx = Types.TypeIdx;
-const TypeMap = Types.TypeMap;
-const Value = Types.Value;
-const Function = struct {
-    text: Ast,
-    versions: List(struct {
-        ir: List(Ir) = .empty,
-        scope: *Scope,
-    }) = .empty,
+pub const Error = error{ CompileError, OutOfMemory };
+
+pub const Diag = struct {
+    msg: []const u8 = "",
+    at: ?SrcRef = null,
+};
+
+/// A value: known bytes, or a register of a runtime function version. `ind`
+/// registers hold a pointer to the value.
+pub const Val = struct {
+    T: Type,
+    loc: Loc,
+    pub const Loc = union(enum) {
+        mem: [*]u8,
+        reg: RReg,
+    };
+};
+pub const RReg = struct { ver: *Version, r: Reg, ind: bool };
+
+pub const Function = struct {
+    id: u32,
+    params: []const Ast,
+    ret: Ast,
+    body: Ast,
     scope: *Scope,
+    loc: ?SrcRef,
+    cache: std.StringHashMapUnmanaged(Val) = .empty,
+    versions: std.StringHashMapUnmanaged(*Version) = .empty,
 };
-const Scope = struct {
-    const Self = @This();
-    names: std.StringHashMapUnmanaged(struct {
-        parent: ?*const Self,
-        idx: u32,
-    }),
-    children: List(struct { Type, ?*u8 }),
-    kind: union(enum(u8)) {
-        default: u32, // {...} // should carry over loop nestedness
-        loop: u32, // @loop {...}
-        function: []const Type, // @fn[...,T,{...}]
-        structure: TypeIdx, // @struct {...}
-        //   speculative?
-    },
+
+/// A runtime function: its IR and the type of each register.
+pub const Version = struct {
+    id: u32,
+    func: ?*Function,
+    args: []const Type,
+    ret: Type,
+    ir: List(IrNode) = .empty,
+    regs: List(Type) = .empty,
+    done: bool = false,
+    loops: u32 = 0,
+    rt_depth: u32 = 0,
 };
+
+pub const Scope = struct {
+    parent: ?*Scope,
+    names: std.StringArrayHashMapUnmanaged(?Val) = .empty,
+    kind: Kind,
+    this: ?TypeIdx = null,
+    ret: ?Type = null,
+    dir: []const u8,
+    pub const Kind = enum { root, file, block, func, structure };
+};
+
+pub const Arg = union(enum) { ast: Ast, val: Val };
+
+pub const Tag = enum { eval, bargs, call, block, ifs, loop, quote, strct, file, compiles, apply, method, ccall, root_done };
+
+pub const CallSt = struct {
+    func: *Function,
+    args: []const Arg,
+    callee: *Scope,
+    caller: *Scope,
+    ccx: ?*Version,
+    pi: usize = 0,
+    ptypes: List(Type) = .empty,
+    pvals: List(Val) = .empty,
+    R: Type = undefined,
+    mode: enum { macro, inl, ct, interp, ver } = .inl,
+    /// made into this function pointer type, not called
+    sig: ?Type = null,
+    /// the root file's program: C main's signature
+    program: bool = false,
+    outline: bool = false,
+    key: []const u8 = "",
+    ver: ?*Version = null,
+    vscope: ?*Scope = null,
+    made: usize = 0,
+};
+pub const BlockSt = struct {
+    items: []const Ast,
+    i: usize = 0,
+    defers: List(Ast) = .empty,
+    di: usize = 0,
+    in_defers: bool = false,
+    yielded: ?Val = null,
+    unwinding: bool = false,
+    serial: u32 = 0,
+};
+pub const IfSt = struct { args: []const Ast, cond: Reg = 0, res: ?Val = null, then_void: bool = false };
+pub const LoopSt = struct { serial: u32, res: ?Val = null };
+pub const QuoteSt = struct {
+    root: Ast,
+    jobs: List(*const Ast) = .empty,
+    results: std.AutoHashMapUnmanaged(*const Ast, Ast) = .empty,
+    k: usize = 0,
+};
+pub const StructSt = struct { idx: TypeIdx, items: []const Ast, i: usize = 0, construct: bool = false, using_into: ?*Scope = null };
+/// a struct's block, kept when a field is made at runtime: x() runs it again
+pub const StructSrc = struct { items: []const Ast, scope: *Scope };
+pub const FileSt = struct { path: []const u8, items: []const Ast, i: usize = 0 };
+pub const CompSt = struct { ir_len: usize, regs_len: usize, rt_depth: u32, loops: u32 };
+pub const ApplySt = struct { f: Val, items: []const Ast, out: List(Ast) = .empty, k: usize = 1 };
+pub const BargsSt = struct { b: B, args: []const Ast, syntax: u32 = 0, k: usize = 0 };
+pub const MethodSt = struct { name: []const u8, args: []const Ast };
+pub const CcallSt = struct { name: []const u8, args: []const Ast, k: usize = 0, fp: ?Val = null };
+
+pub const P = union(enum) {
+    none,
+    call: *CallSt,
+    blk: *BlockSt,
+    ifs: *IfSt,
+    loop: *LoopSt,
+    quote: *QuoteSt,
+    strct: *StructSt,
+    file: *FileSt,
+    comp: *CompSt,
+    apply: *ApplySt,
+    bargs: *BargsSt,
+    method: *MethodSt,
+    ccall: *CcallSt,
+};
+
+pub const Frame = struct {
+    tag: Tag,
+    node: Ast,
+    scope: *Scope,
+    cx: ?*Version,
+    step: u32 = 0,
+    base: u32,
+    p: P = .none,
+};
+
+pub const FileEntry = union(enum) { busy, done: Val };
+
 pub const State = struct {
-    typemap: TypeMap = .empty,
+    a: Allocator,
+    io: std.Io,
+    types: TypeMap = .empty,
+    decors: types.DecorMap = .empty,
+    interned: std.StringHashMapUnmanaged(TypeIdx) = .empty,
+    functions: List(*Function) = .empty,
+    versions: List(*Version) = .empty,
     rom: List(u8) = .empty,
-    functions: List(Function) = .empty,
-    scopes: SGList(Scope, 5, 32) = .empty,
-    place: *Scope,
-    decors: Types.DecorMap = .empty,
-    pub fn init() @This() {}
-    pub fn compile(self: *@This(), alloc: std.mem.Allocator, text: Ast) !u32 {
-        return switch (text) {
-            .str => |s| self.compileString(alloc, s),
-            .num => |n| self.compileInt(alloc, n),
-            else => error.UnImplemented,
+    frames: List(Frame) = .empty,
+    vals: List(Val) = .empty,
+    root: *Scope = undefined,
+    files: std.StringHashMapUnmanaged(FileEntry) = .empty,
+    includes: List([]const u8) = .empty,
+    wherefrom: std.AutoHashMapUnmanaged(TypeIdx, u32) = .empty,
+    /// structs whose blocks are running, and their scopes
+    building: std.AutoHashMapUnmanaged(TypeIdx, *Scope) = .empty,
+    /// structs with fields made at runtime
+    rt_structs: std.AutoHashMapUnmanaged(TypeIdx, StructSrc) = .empty,
+    whendone: List(struct { node: Ast, scope: *Scope }) = .empty,
+    diag: Diag = .{},
+    serial: u32 = 0,
+    init: *Version = undefined,
+    plain_decor: types.DecorIdx = 0,
+    unwind: ?u32 = null,
+    /// what the root file gives
+    program: ?Val = null,
+    /// the program's function, if it gives one
+    main: ?*Version = null,
+    main_args: bool = false,
+    /// the program is a callable: init gives it, and main passes it on
+    main_self: bool = false,
+
+    pub fn create(a: Allocator, io: std.Io) Error!*State {
+        const s = try a.create(State);
+        s.* = .{ .a = a, .io = io };
+        s.plain_decor = try s.decors.getOrSet(a, &.{.{}});
+        s.root = try s.newScope(null, .root, ".");
+        const opnames = [_]struct { []const u8, B }{
+            .{ "+", .@"+" },     .{ "-", .@"-" },       .{ "*", .@"*" },   .{ "/", .@"/" },
+            .{ "%", .@"%" },     .{ "==", .@"==" },     .{ "!=", .@"!=" }, .{ "<", .@"<" },
+            .{ ">", .@">" },     .{ "<=", .@"<=" },     .{ ">=", .@">=" }, .{ "<=>", .@"<=>" },
+            .{ "and", .@"and" }, .{ "or", .@"or" },     .{ "xor", .xor },  .{ "band", .band },
+            .{ "bor", .bor },    .{ "bxor", .bxor },    .{ "shl", .shl },  .{ "shr", .shr },
+            .{ "as", .as },      .{ "=", .@"=" },       .{ ".", .@"." },   .{ ":", .@":" },
+            .{ "{}", .@"{}" },   .{ "[]", .unfold },
+        };
+        for (opnames) |o| try s.root.names.put(a, o[0], try s.builtinVal(o[1]));
+        s.init = try s.newVersion(null, &.{}, s.mk(.void));
+        return s;
+    }
+
+    // ------------------------------------------------------------ errors
+
+    pub fn fail(self: *State, at: ?SrcRef, comptime f: []const u8, args: anytype) Error {
+        self.diag = .{ .msg = std.fmt.allocPrint(self.a, f, args) catch "out of memory", .at = at };
+        return error.CompileError;
+    }
+    pub fn failN(self: *State, node: Ast, comptime f: []const u8, args: anytype) Error {
+        return self.fail(srcOf(node), f, args);
+    }
+    pub fn srcOf(node: Ast) ?SrcRef {
+        return switch (node) {
+            .nil, .str, .num, .id => |r| r,
+            .call => |items| for (items) |it| {
+                if (srcOf(it)) |r| break r;
+            } else null,
         };
     }
-    pub fn pushRom(self: *@This(), alloc: std.mem.Allocator, bytes: []const u8) !u32 {
-        _ = self;
-        _ = alloc;
-        _ = bytes;
-        return error.UnImplemented;
+    pub fn here(self: *State, i: usize) ?SrcRef {
+        return srcOf(self.frames.items[i].node);
     }
-    pub fn newValue(self: *@This(), alloc: std.mem.Allocator, t: Type) !u32 {
-        _ = self;
-        _ = alloc;
-        _ = t;
-        return error.UnImplemented;
+
+    // ------------------------------------------------------------ types
+
+    pub fn mk(self: *State, raw: TypeIdx) Type {
+        return .{ .raw = raw, .decorators = .{ .@"comptime" = false, .@"&" = false, .decor = self.plain_decor } };
     }
-    pub fn compileString(self: *@This(), alloc: std.mem.Allocator, ref: SrcRef) !u32 {
-        const raw = ref.gets();
-        var bytes: List(u8) = try .initCapacity(alloc, raw.len);
-        errdefer bytes.deinit(alloc);
+    pub fn levels(self: *State, t: Type) []const Decor {
+        return self.decors.asSlice(t.decorators.decor);
+    }
+    pub fn withLevels(self: *State, t: Type, lv: []const Decor) Error!Type {
+        var r = t;
+        r.decorators.decor = try self.decors.getOrSet(self.a, lv);
+        return r;
+    }
+    pub fn isPtr(self: *State, t: Type) bool {
+        return self.levels(t).len > 1;
+    }
+    pub fn pointee(self: *State, t: Type) Error!Type {
+        const lv = self.levels(t);
+        var r = try self.withLevels(t, lv[1..]);
+        r.decorators.@"&" = false;
+        r.decorators.@"comptime" = false;
+        return r;
+    }
+    pub fn ptrTo(self: *State, t: Type) Error!Type {
+        const lv = self.levels(t);
+        const n = try self.a.alloc(Decor, lv.len + 1);
+        n[0] = .{ .@"*" = .default };
+        @memcpy(n[1..], lv);
+        var r = try self.withLevels(t, n);
+        r.decorators.@"&" = false;
+        r.decorators.@"comptime" = false;
+        return r;
+    }
+    pub fn deref(t: Type) Type {
+        var r = t;
+        r.decorators.@"&" = false;
+        return r;
+    }
+    /// without what only says how a value is held: &, comptime, and the
+    /// const/volatile of its own level
+    pub fn unq(self: *State, t: Type) Error!Type {
+        var r = deref(t);
+        r.decorators.@"comptime" = false;
+        const lv = self.levels(t);
+        if (lv[0].@"const" or lv[0].@"volatile") {
+            const n = try self.a.dupe(Decor, lv);
+            n[0].@"const" = false;
+            n[0].@"volatile" = false;
+            r = try self.withLevels(r, n);
+        }
+        return r;
+    }
+    pub fn teq(a: Type, b: Type) bool {
+        return a.raw == b.raw and a.decorators.@"comptime" == b.decorators.@"comptime" and
+            a.decorators.@"&" == b.decorators.@"&" and a.decorators.decor == b.decorators.decor;
+    }
+    pub fn plainIs(self: *State, t: Type, raw: TypeIdx) bool {
+        return teq(t, self.mk(raw));
+    }
+    /// only ever known while compiling
+    pub fn isCt(self: *State, t: Type) bool {
+        if (t.decorators.@"comptime") return true;
+        if (t.raw.get_comptime() != null) return true;
+        if (self.isPtr(t)) return false;
+        return false;
+    }
+    pub fn isUser(t: TypeIdx) bool {
+        return @intFromEnum(t) > @intFromEnum(TypeIdx.Fn);
+    }
+    pub fn entry(self: *State, t: Type) ?TypeMap.Entry {
+        if (self.isPtr(t) or !isUser(t.raw)) return null;
+        return self.types.get(t.raw);
+    }
+    pub fn isStructT(self: *State, t: Type) bool {
+        const e = self.entry(t) orelse return false;
+        return e == .@"struct";
+    }
+    pub fn isArrT(self: *State, t: Type) bool {
+        const e = self.entry(t) orelse return false;
+        return e == .arr;
+    }
+    pub fn isCInt(self: *State, t: Type) bool {
+        return !self.isPtr(t) and t.raw.get_cint() != null;
+    }
+    pub fn isSigned(t: Type) bool {
+        return switch (t.raw) {
+            .schar, .sshort, .sint, .slong, .slonglong => true,
+            else => false,
+        };
+    }
+    pub fn layout(self: *State, t: Type) Error!types.Layout {
+        if (self.isPtr(t)) return .of(*anyopaque);
+        if (t.raw == .bool) return .{ .size = 1, .alignment = 1 };
+        return t.layout(&self.decors, &self.types) catch
+            self.fail(null, "{f} has no layout", .{fmt.fmtT(self, t)});
+    }
+    pub fn size(self: *State, t: Type) Error!usize {
+        if (self.isCt(t) and t.raw.get_comptime() == null) {
+            var u = t;
+            u.decorators.@"comptime" = false;
+            return (try self.layout(u)).size;
+        }
+        return (try self.layout(t)).size;
+    }
+    pub fn intern(self: *State, e: TypeMap.Entry) Error!TypeIdx {
+        var key: List(u8) = .empty;
+        switch (e) {
+            .arr => |x| {
+                try key.appendSlice(self.a, "a");
+                try key.appendSlice(self.a, std.mem.asBytes(&x.len));
+                try key.appendSlice(self.a, std.mem.asBytes(&x.elem));
+            },
+            .fnptr => |ts| {
+                try key.appendSlice(self.a, "f");
+                for (ts) |t| try key.appendSlice(self.a, std.mem.asBytes(&t));
+            },
+            .@"opaque" => |n| {
+                try key.appendSlice(self.a, "o");
+                try key.appendSlice(self.a, n);
+            },
+            .@"struct" => unreachable,
+        }
+        if (self.interned.get(key.items)) |t| return t;
+        const t = try self.types.add(self.a, &self.decors, e);
+        try self.interned.put(self.a, key.items, t);
+        return t;
+    }
+    pub fn arrOf(self: *State, n: u64, elem: Type) Error!Type {
+        return self.mk(try self.intern(.{ .arr = .{ .len = n, .elem = elem } }));
+    }
+    pub fn fnptrOf(self: *State, args: []const Type, ret: Type) Error!Type {
+        const ts = try self.a.alloc(Type, args.len + 1);
+        @memcpy(ts[0..args.len], args);
+        ts[args.len] = ret;
+        return self.mk(try self.intern(.{ .fnptr = ts }));
+    }
+
+    pub const Field = struct { off: usize, T: Type, m: *const TypeMap.StructMember, index: usize };
+    pub fn member(self: *State, t: Type, name: []const u8) Error!?Field {
+        const e = self.entry(t) orelse return null;
+        if (e != .@"struct") return null;
+        var off: usize = 0;
+        for (e.@"struct", 0..) |*m, k| {
+            const counts = m.field and !self.isCt(m.type);
+            var l: types.Layout = .{ .size = 0, .alignment = 1 };
+            if (counts) {
+                l = try self.layout(m.type);
+                off = std.mem.alignForward(usize, off, l.alignment);
+            }
+            if (std.mem.eql(u8, m.name, name)) return .{ .off = off, .T = m.type, .m = m, .index = k };
+            if (counts) off += l.size;
+        }
+        return null;
+    }
+    pub fn memberAt(self: *State, t: Type, k: usize) Error!?Field {
+        const e = self.entry(t) orelse return null;
+        if (e != .@"struct" or k >= e.@"struct".len) return null;
+        return self.member(t, e.@"struct"[k].name);
+    }
+
+    // ------------------------------------------------------------ values
+
+    pub fn mem(self: *State, n: usize) Error![*]u8 {
+        const m = try self.a.alignedAlloc(u8, .@"16", @max(n, 1));
+        @memset(m, 0);
+        return m.ptr;
+    }
+    pub fn rd(comptime X: type, v: Val) *X {
+        return @ptrCast(@alignCast(v.loc.mem));
+    }
+    pub fn known(v: Val) bool {
+        return v.loc == .mem;
+    }
+    pub fn newKnown(self: *State, t: Type) Error!Val {
+        return .{ .T = t, .loc = .{ .mem = try self.mem(try self.size(t)) } };
+    }
+    pub fn of(self: *State, t: Type, comptime X: type, x: X) Error!Val {
+        const v = try self.newKnown(t);
+        rd(X, v).* = x;
+        return v;
+    }
+    pub fn voidVal(self: *State) Error!Val {
+        return self.newKnown(self.mk(.void));
+    }
+    pub fn typeVal(self: *State, t: Type) Error!Val {
+        return self.of(self.mk(.type), Type, t);
+    }
+    pub fn boolVal(self: *State, b: bool) Error!Val {
+        return self.of(self.mk(.bool), u8, @intFromBool(b));
+    }
+    pub fn builtinVal(self: *State, b: B) Error!Val {
+        return self.of(self.mk(.builtin), B, b);
+    }
+    pub fn astVal(self: *State, x: Ast) Error!Val {
+        return self.of(self.mk(.ast), Ast, x);
+    }
+    pub fn intVal(self: *State, x: BigConst) Error!Val {
+        return self.of(self.mk(.int), BigConst, x);
+    }
+    pub fn intOf(self: *State, x: anytype) Error!Val {
+        var m = try BigM.init(self.a);
+        try m.set(x);
+        return self.intVal(m.toConst());
+    }
+    pub fn fnVal(self: *State, id: u32) Error!Val {
+        return self.of(self.mk(.Fn), u32, id);
+    }
+    pub fn strType(self: *State, n: usize) Error!Type {
+        var e = self.mk(.uchar);
+        e.decorators.@"comptime" = true;
+        return self.arrOf(n, e);
+    }
+    pub fn strVal(self: *State, s: []const u8) Error!Val {
+        const v = try self.newKnown(try self.strType(s.len));
+        @memcpy(v.loc.mem[0..s.len], s);
+        return v;
+    }
+    /// the bytes of a string: an array of chars, known
+    pub fn strOf(self: *State, v: Val, at: ?SrcRef) Error![]const u8 {
+        const t = deref(v.T);
+        const e = self.entry(t);
+        if (e == null or e.? != .arr or (e.?.arr.elem.raw != .uchar and e.?.arr.elem.raw != .schar) or self.isPtr(e.?.arr.elem))
+            return self.fail(at, "expected a string, got a {f}", .{fmt.fmtT(self, t)});
+        if (!known(v)) return self.fail(at, "a string here has to be known while compiling", .{});
+        return v.loc.mem[0..e.?.arr.len];
+    }
+    pub fn typeOf(self: *State, v: Val, at: ?SrcRef) Error!Type {
+        if (!self.plainIs(deref(v.T), .type) and deref(v.T).raw != .type)
+            return self.fail(at, "expected a type, got a {f}", .{fmt.fmtT(self, v.T)});
+        if (!known(v)) return self.fail(at, "a type has to be known while compiling", .{});
+        return rd(Type, v).*;
+    }
+    pub fn astOf(self: *State, v: Val, at: ?SrcRef) Error!Ast {
+        const r = deref(v.T).raw;
+        if (r != .ast and r != .inlineast) return self.fail(at, "expected an ast, got a {f}", .{fmt.fmtT(self, v.T)});
+        return rd(Ast, v).*;
+    }
+    pub fn boolOf(self: *State, v: Val, at: ?SrcRef) Error!?bool {
+        if (deref(v.T).raw != .bool or self.isPtr(v.T)) return self.fail(at, "expected a bool, got a {f}", .{fmt.fmtT(self, v.T)});
+        if (!known(v)) return null;
+        return rd(u8, v).* != 0;
+    }
+    pub fn bigOf(self: *State, v: Val, at: ?SrcRef) Error!BigConst {
+        const t = deref(v.T);
+        if (t.raw == .int and !self.isPtr(t)) return rd(BigConst, v).*;
+        if (self.isCInt(t) and known(v)) {
+            var m = try BigM.init(self.a);
+            try m.set(readC(t, v.loc.mem));
+            return m.toConst();
+        }
+        return self.fail(at, "expected a known integer, got a {f}", .{fmt.fmtT(self, t)});
+    }
+    pub fn usizeOf(self: *State, v: Val, at: ?SrcRef) Error!usize {
+        const b = try self.bigOf(v, at);
+        return b.toInt(usize) catch self.fail(at, "{f} is out of range", .{b});
+    }
+
+    pub fn readC(t: Type, p: [*]const u8) i128 {
+        return switch (t.raw) {
+            .schar => @as(*const i8, @ptrCast(p)).*,
+            .uchar => @as(*const u8, @ptrCast(p)).*,
+            .sshort => @as(*align(1) const c_short, @ptrCast(p)).*,
+            .ushort => @as(*align(1) const c_ushort, @ptrCast(p)).*,
+            .sint => @as(*align(1) const c_int, @ptrCast(p)).*,
+            .uint => @as(*align(1) const c_uint, @ptrCast(p)).*,
+            .slong => @as(*align(1) const c_long, @ptrCast(p)).*,
+            .ulong => @as(*align(1) const c_ulong, @ptrCast(p)).*,
+            .slonglong => @as(*align(1) const c_longlong, @ptrCast(p)).*,
+            .ulonglong => @as(*align(1) const c_ulonglong, @ptrCast(p)).*,
+            .bool => @as(*const u8, @ptrCast(p)).*,
+            else => unreachable,
+        };
+    }
+    pub fn writeC(t: Type, p: [*]u8, x: i128) void {
+        const u: u128 = @bitCast(x);
+        switch (t.raw) {
+            .schar, .uchar, .bool => p[0] = @truncate(u),
+            .sshort, .ushort => @as(*align(1) u16, @ptrCast(p)).* = @truncate(u),
+            .sint, .uint => @as(*align(1) u32, @ptrCast(p)).* = @truncate(u),
+            .slong, .ulong => @as(*align(1) @Int(.unsigned, @bitSizeOf(c_long)), @ptrCast(p)).* = @truncate(u),
+            .slonglong, .ulonglong => @as(*align(1) u64, @ptrCast(p)).* = @truncate(u),
+            else => unreachable,
+        }
+    }
+    pub fn fitsC(t: Type, x: i128) bool {
+        const bits: u16 = switch (t.raw) {
+            .schar, .uchar => 8,
+            .sshort, .ushort => @bitSizeOf(c_short),
+            .sint, .uint => @bitSizeOf(c_int),
+            .slong, .ulong => @bitSizeOf(c_long),
+            .slonglong, .ulonglong => 64,
+            else => unreachable,
+        };
+        if (isSigned(t)) {
+            const lim = @as(i128, 1) << @intCast(bits - 1);
+            return x >= -lim and x < lim;
+        }
+        return x >= 0 and x < (@as(i128, 1) << @intCast(bits));
+    }
+    pub fn readPtr(v: Val) usize {
+        return @as(*align(1) const usize, @ptrCast(v.loc.mem)).*;
+    }
+
+    // ------------------------------------------------------------ IR
+
+    pub fn newVersion(self: *State, f: ?*Function, args: []const Type, ret: Type) Error!*Version {
+        const v = try self.a.create(Version);
+        v.* = .{ .id = @intCast(self.versions.items.len), .func = f, .args = args, .ret = ret };
+        try self.versions.append(self.a, v);
+        return v;
+    }
+    pub fn newReg(self: *State, ver: *Version, t: Type) Error!Reg {
+        try ver.regs.append(self.a, deref(t));
+        return @intCast(ver.regs.items.len - 1);
+    }
+    pub fn emit(self: *State, ver: *Version, n: IrNode) Error!void {
+        try ver.ir.append(self.a, n);
+    }
+    pub fn regVal(ver: *Version, r: Reg, t: Type, ind: bool) Val {
+        return .{ .T = t, .loc = .{ .reg = .{ .ver = ver, .r = r, .ind = ind } } };
+    }
+    /// a runtime value may only be used in the version it belongs to
+    pub fn use(self: *State, cx: ?*Version, v: Val, at: ?SrcRef) Error!void {
+        if (v.loc != .reg) return;
+        const x = cx orelse return self.fail(at, "a runtime value can't be used while compiling", .{});
+        if (v.loc.reg.ver != x) return self.fail(at, "can't use a runtime value from outside it", .{});
+    }
+    pub fn romOf(self: *State, bytes: []const u8) Error!u64 {
+        const off = std.mem.alignForward(usize, self.rom.items.len, 16);
+        try self.rom.appendNTimes(self.a, 0, off - self.rom.items.len);
+        try self.rom.appendSlice(self.a, bytes);
+        return off;
+    }
+    pub fn checkRuntime(self: *State, t: Type, at: ?SrcRef) Error!void {
+        if (t.raw == .any) return self.fail(at, "@any() isn't a runtime type", .{});
+        if (self.isCt(t)) return self.fail(at, "a {f} is only known while compiling: it can't be at runtime", .{fmt.fmtT(self, t)});
+    }
+    /// a register holding v's value
+    pub fn materialize(self: *State, cx: ?*Version, v: Val, at: ?SrcRef) Error!Reg {
+        const ver = cx orelse return self.fail(at, "a runtime value can't be used while compiling", .{});
+        const t = deref(v.T);
+        switch (v.loc) {
+            .reg => |r| {
+                try self.use(cx, v, at);
+                if (!r.ind) return r.r;
+                const d = try self.newReg(ver, t);
+                try self.emit(ver, .{ .mov = .{ .kind = cir.MOV_PV, .l = r.r, .r = d, .size = try self.size(t) } });
+                return d;
+            },
+            .mem => |m| {
+                // a known compile-time value is a constant at runtime
+                var rt = t;
+                if (rt.raw.get_comptime() == null) rt.decorators.@"comptime" = false;
+                try self.checkRuntime(rt, at);
+                if (self.isPtr(t) and readPtr(v) != 0)
+                    return self.fail(at, "a compile-time address can't be used at runtime", .{});
+                const n = try self.size(rt);
+                const d = try self.newReg(ver, rt);
+                if (n != 0) try self.emit(ver, .{ .rom = .{ .d = d, .off = try self.romOf(m[0..n]) } });
+                return d;
+            },
+        }
+    }
+    /// a register holding v's address
+    pub fn addrOf(self: *State, cx: ?*Version, v: Val, at: ?SrcRef) Error!Reg {
+        const ver = cx orelse return self.fail(at, "a runtime value can't be used while compiling", .{});
+        if (v.loc == .reg and v.loc.reg.ind) {
+            try self.use(cx, v, at);
+            return v.loc.reg.r;
+        }
+        const r = try self.materialize(cx, v, at);
+        const d = try self.newReg(ver, try self.ptrTo(deref(v.T)));
+        try self.emit(ver, .{ .ldp = .{ .l = r, .d = d } });
+        return d;
+    }
+    pub fn castReg(self: *State, ver: *Version, r: Reg, t: Type) Error!Reg {
+        const d = try self.newReg(ver, t);
+        try self.emit(ver, .{ .cast = .{ .l = r, .d = d } });
+        return d;
+    }
+    pub fn constReg(self: *State, ver: *Version, t: Type, x: i128) Error!Reg {
+        const v = try self.newKnown(t);
+        writeC(t, v.loc.mem, x);
+        return self.materialize(ver, v, null);
+    }
+    /// the T at byte off inside v
+    pub fn subVal(self: *State, cx: ?*Version, v: Val, off: usize, t: Type, at: ?SrcRef) Error!Val {
+        var ft = t;
+        ft.decorators.@"&" = v.T.decorators.@"&";
+        if (known(v)) return .{ .T = ft, .loc = .{ .mem = v.loc.mem + off } };
+        const ver = cx orelse return self.fail(at, "a runtime value can't be used while compiling", .{});
+        const p = try self.addrOf(cx, v, at);
+        const pt = try self.ptrTo(deref(t));
+        if (off == 0) return regVal(ver, try self.castReg(ver, p, pt), ft, true);
+        const bp = try self.castReg(ver, p, try self.ptrTo(self.mk(.uchar)));
+        const o = try self.constReg(ver, self.mk(.ulonglong), @intCast(off));
+        const s = try self.newReg(ver, try self.ptrTo(self.mk(.uchar)));
+        try self.emit(ver, .{ .math = .{ .op = cir.MathKind_add, .l = bp, .r = o, .d = s } });
+        return regVal(ver, try self.castReg(ver, s, pt), ft, true);
+    }
+
+    // ------------------------------------------------------------ scopes
+
+    pub fn newScope(self: *State, parent: ?*Scope, kind: Scope.Kind, dir: []const u8) Error!*Scope {
+        const s = try self.a.create(Scope);
+        s.* = .{ .parent = parent, .kind = kind, .dir = dir };
+        return s;
+    }
+    pub fn child(self: *State, s: *Scope, kind: Scope.Kind) Error!*Scope {
+        return self.newScope(s, kind, s.dir);
+    }
+    pub fn find(s: *Scope, name: []const u8) ??Val {
+        var it: ?*Scope = s;
+        while (it) |sc| : (it = sc.parent) if (sc.names.get(name)) |v| return v;
+        return null;
+    }
+    pub fn lookup(self: *State, s: *Scope, name: []const u8, at: ?SrcRef) Error!Val {
+        if (name.len > 1 and name[0] == '@') return self.builtinVal(builtinNamed(name[1..]) orelse
+            return self.fail(at, "{s} isn't a builtin", .{name}));
+        const v = find(s, name) orelse return self.fail(at, "`{s}` isn't bound", .{name});
+        return v orelse self.fail(at, "`{s}` isn't bound", .{name});
+    }
+    pub fn bind(self: *State, s: *Scope, name: []const u8, v: Val, at: ?SrcRef) Error!void {
+        if (s.names.get(name)) |old| if (old != null)
+            return self.fail(at, "`{s}` is already bound in this scope", .{name});
+        try s.names.put(self.a, name, v);
+    }
+    pub fn builtinNamed(name: []const u8) ?B {
+        inline for (@typeInfo(B).@"enum".field_names) |n| if (std.mem.eql(u8, n, name)) return @field(B, n);
+        return null;
+    }
+
+    // ------------------------------------------------------------ frames
+
+    pub fn fr(self: *State, i: usize) *Frame {
+        return &self.frames.items[i];
+    }
+    pub fn push(self: *State, f: Frame) Error!void {
+        var x = f;
+        x.base = @intCast(self.vals.items.len);
+        try self.frames.append(self.a, x);
+    }
+    pub fn pushEval(self: *State, node: Ast, scope: *Scope, cx: ?*Version) Error!void {
+        try self.push(.{ .tag = .eval, .node = node, .scope = scope, .cx = cx, .base = 0 });
+    }
+    pub fn finish(self: *State, i: usize, v: Val) Error!void {
+        std.debug.assert(i == self.frames.items.len - 1);
+        self.vals.items.len = self.fr(i).base;
+        self.frames.items.len = i;
+        try self.vals.append(self.a, v);
+    }
+    pub fn pop(self: *State) Val {
+        return self.vals.pop().?;
+    }
+    pub fn become(self: *State, i: usize, tag: Tag, p: P) void {
+        const f = self.fr(i);
+        f.tag = tag;
+        f.p = p;
+        f.step = 0;
+    }
+    pub fn new(self: *State, comptime X: type, x: X) Error!*X {
+        const p = try self.a.create(X);
+        p.* = x;
+        return p;
+    }
+
+    /// Runs frames until the stack is back to depth.
+    pub fn run(self: *State, depth: usize) Error!void {
+        while (self.frames.items.len > depth) {
+            if (self.unwind) |serial| {
+                try self.unwindStep(depth, serial);
+                continue;
+            }
+            self.step() catch |e| switch (e) {
+                error.CompileError => try self.recover(depth),
+                else => return e,
+            };
+        }
+    }
+    pub fn recover(self: *State, depth: usize) Error!void {
+        var i = self.frames.items.len;
+        while (i > depth) {
+            i -= 1;
+            const f = self.fr(i);
+            if (f.tag == .call and f.p.call.mode == .ver and f.p.call.vscope != null and !f.p.call.ver.?.done)
+                _ = f.p.call.func.versions.remove(f.p.call.key);
+            if (f.tag == .strct) _ = self.building.remove(f.p.strct.idx);
+            if (f.tag == .compiles) {
+                const st = f.p.comp;
+                if (f.cx) |ver| {
+                    ver.ir.items.len = st.ir_len;
+                    ver.regs.items.len = st.regs_len;
+                    ver.rt_depth = st.rt_depth;
+                    ver.loops = st.loops;
+                }
+                self.frames.items.len = i + 1;
+                self.unwind = null;
+                return self.finish(i, try self.boolVal(false));
+            }
+        }
+        self.frames.items.len = depth;
+        return error.CompileError;
+    }
+    pub fn unwindStep(self: *State, depth: usize, serial: u32) Error!void {
+        const i = self.frames.items.len - 1;
+        if (i < depth) return self.fail(null, "@repeat isn't inside the loop it names", .{});
+        const f = self.fr(i);
+        switch (f.tag) {
+            .loop => if (f.p.loop.serial == serial) {
+                self.unwind = null;
+                self.vals.items.len = f.base;
+                f.step = 0;
+                return;
+            },
+            .block => {
+                const st = f.p.blk;
+                if (!st.in_defers and st.defers.items.len != 0) {
+                    st.in_defers = true;
+                    st.unwinding = true;
+                    st.di = st.defers.items.len;
+                    if (st.yielded == null) st.yielded = try self.voidVal();
+                    self.vals.items.len = f.base;
+                    // the defers run with the unwind paused
+                    self.unwind = null;
+                    f.step = 2;
+                    st.serial = serial;
+                    return;
+                }
+            },
+            .call => if (f.p.call.mode != .inl and f.p.call.mode != .macro) {
+                return self.fail(null, "@repeat isn't inside the loop it names", .{});
+            },
+            else => {},
+        }
+        self.vals.items.len = f.base;
+        self.frames.items.len = i;
+    }
+
+    pub fn step(self: *State) Error!void {
+        const i = self.frames.items.len - 1;
+        switch (self.fr(i).tag) {
+            .eval => try self.stEval(i),
+            .bargs => try self.stBargs(i),
+            .call => try call.stCall(self, i),
+            .block => try self.stBlock(i),
+            .ifs => try self.stIf(i),
+            .loop => try self.stLoop(i),
+            .quote => try quote.stQuote(self, i),
+            .strct => try self.stStruct(i),
+            .file => try self.stFile(i),
+            .compiles => try self.stCompiles(i),
+            .apply => try self.stApply(i),
+            .method => try self.stMethod(i),
+            .ccall => try self.stCcall(i),
+            .root_done => unreachable,
+        }
+    }
+
+    // ------------------------------------------------------------ eval
+
+    pub fn isId(x: Ast, s: []const u8) bool {
+        return x == .id and std.mem.eql(u8, x.id.gets(), s);
+    }
+
+    pub fn stEval(self: *State, i: usize) Error!void {
+        const f = self.fr(i);
+        const at = srcOf(f.node);
+        switch (f.step) {
+            0 => switch (f.node) {
+                .nil => return self.finish(i, try self.voidVal()),
+                .num => |r| return self.finish(i, try self.intFromText(r.gets(), at)),
+                .str => |r| return self.finish(i, try self.strVal(try unescape(self.a, r.gets()))),
+                .id => |r| return self.finish(i, try self.lookup(f.scope, r.gets(), at)),
+                .call => |items| {
+                    const head = items[0];
+                    if (head == .id) {
+                        const name = head.id.gets();
+                        if (std.mem.eql(u8, name, "'")) {
+                            if (items.len != 2) return self.failN(f.node, "' takes one argument", .{});
+                            const st = try self.new(QuoteSt, .{ .root = items[1] });
+                            quote.collect(self.a, &st.root, &st.jobs) catch return error.OutOfMemory;
+                            self.become(i, .quote, .{ .quote = st });
+                            return;
+                        }
+                        if (std.mem.eql(u8, name, "`")) {
+                            if (items.len != 2) return self.failN(f.node, "` takes one argument", .{});
+                            f.step = 2;
+                            return self.pushEval(items[1], f.scope, f.cx);
+                        }
+                        if (std.mem.eql(u8, name, "\\") or std.mem.eql(u8, name, ".."))
+                            return self.failN(f.node, "{s} only means something inside a quote", .{name});
+                        if (name.len > 1 and name[0] == '@') {
+                            const b = builtinNamed(name[1..]) orelse return self.failN(head, "{s} isn't a builtin", .{name});
+                            return self.startBuiltin(i, b, items[1..]);
+                        }
+                    }
+                    if (head == .call and head.call.len == 3 and head.call[0] == .id) {
+                        const hv = find(f.scope, head.call[0].id.gets());
+                        if (hv != null and hv.? != null and deref(hv.?.?.T).raw == .builtin and rd(B, hv.?.?).* == .@":") {
+                            const m = head.call[2];
+                            var name: []const u8 = undefined;
+                            var args = items[1..];
+                            if (m == .id) {
+                                name = m.id.gets();
+                            } else if (m == .call and m.call.len >= 1 and isId(m.call[0], "[]") and items.len == 1) {
+                                name = "[]";
+                                args = m.call[1..];
+                            } else return self.failN(m, "expected a member name after :", .{});
+                            const st = try self.new(MethodSt, .{ .name = name, .args = args });
+                            const x = head.call[1];
+                            self.become(i, .method, .{ .method = st });
+                            self.fr(i).step = 1;
+                            return self.pushEval(x, self.fr(i).scope, self.fr(i).cx);
+                        }
+                    }
+                    f.step = 1;
+                    return self.pushEval(head, f.scope, f.cx);
+                },
+            },
+            1 => {
+                const callee = self.pop();
+                const items = f.node.call;
+                const args = try self.a.alloc(Arg, items.len - 1);
+                for (items[1..], 0..) |x, k| args[k] = .{ .ast = x };
+                return self.callValue(i, callee, args);
+            },
+            2 => {
+                const v = self.pop();
+                const x = try self.astOf(v, at);
+                f.step = 0;
+                f.node = x;
+            },
+            else => unreachable,
+        }
+    }
+
+    pub fn intFromText(self: *State, text: []const u8, at: ?SrcRef) Error!Val {
+        var neg = false;
+        var t = text;
+        if (t.len > 0 and t[0] == '-') {
+            neg = true;
+            t = t[1..];
+        }
+        const base: u8, const digits = if (std.mem.startsWith(u8, t, "0x"))
+            .{ 16, t[2..] }
+        else if (std.mem.startsWith(u8, t, "0b"))
+            .{ 2, t[2..] }
+        else
+            .{ 10, t };
+        var n = try BigM.init(self.a);
+        n.setString(base, digits) catch return self.fail(at, "`{s}` isn't a number", .{text});
+        if (neg) n.negate();
+        return self.intVal(n.toConst());
+    }
+    pub fn unescape(a: Allocator, raw: []const u8) Error![]const u8 {
+        var bytes: List(u8) = .empty;
         var i: usize = 0;
         while (i < raw.len) {
-            if (raw[i] != '\\') {
-                bytes.appendAssumeCapacity(raw[i]);
+            if (raw[i] != '\\' or i + 1 >= raw.len) {
+                try bytes.append(a, raw[i]);
                 i += 1;
                 continue;
             }
             switch (raw[i + 1]) {
-                '"',
-                '\\',
-                => |c| bytes.appendAssumeCapacity(c),
-                'n' => bytes.appendAssumeCapacity('\n'),
-                'r' => bytes.appendAssumeCapacity('\r'),
-                't' => bytes.appendAssumeCapacity('\t'),
-                '0' => bytes.appendAssumeCapacity(0),
+                '"', '\\' => |ch| try bytes.append(a, ch),
+                'n' => try bytes.append(a, '\n'),
+                'r' => try bytes.append(a, '\r'),
+                't' => try bytes.append(a, '\t'),
+                '0' => try bytes.append(a, 0),
                 'x' => {
-                    // \x{hex hex ...}: one byte per group; the parser checked the shape
-                    const close = std.mem.indexOfScalarPos(u8, raw, i, '}').?;
+                    const close = std.mem.indexOfScalarPos(u8, raw, i, '}') orelse raw.len;
                     var groups = std.mem.tokenizeAny(u8, raw[i + 3 .. close], " \t");
-                    while (groups.next()) |g| bytes.appendAssumeCapacity(try std.fmt.parseInt(u8, g, 16));
+                    while (groups.next()) |g| try bytes.append(a, std.fmt.parseInt(u8, g, 16) catch 0);
                     i = close + 1;
                     continue;
                 },
-                else => unreachable,
+                else => try bytes.append(a, raw[i + 1]),
             }
             i += 2;
         }
-        const arr = try self.typemap.add(alloc, &self.decors, .{ .arr = .{
-            .len = bytes.items.len,
-            .elem = .{
-                .raw = .uchar,
-                .decorators = .{
-                    .@"comptime" = true,
-                    .@"&" = false,
-                    .decor = try self.decors.getOrSet(alloc, &[_]Types.Decor{.{}}),
-                },
+        return bytes.items;
+    }
+
+    /// calls what v is: a builtin, a function, a type (constructing one), a
+    /// callable (a struct with a `()` member) or a C name
+    pub fn callValue(self: *State, i: usize, callee: Val, args: []const Arg) Error!void {
+        const f = self.fr(i);
+        const at = srcOf(f.node);
+        const t = deref(callee.T);
+        if (!self.isPtr(t)) switch (t.raw) {
+            .builtin => {
+                const b = rd(B, callee).*;
+                if (b == .c) {
+                    const name = ops.cName(callee);
+                    if (name.len == 0) return self.fail(at, "@c() is used as @c().name", .{});
+                    const asts = try self.argAsts(args, at);
+                    self.become(i, .ccall, .{ .ccall = try self.new(CcallSt, .{ .name = name, .args = asts }) });
+                    return;
+                }
+                return self.startBuiltin(i, b, try self.argAsts(args, at));
             },
-        } });
-        _ = arr;
-        return error.UnImplemeented;
+            .Fn => {
+                if (!known(callee)) return self.fail(at, "a function has to be known while compiling", .{});
+                return call.startCall(self, i, self.functions.items[rd(u32, callee).*], args, false);
+            },
+            .type => {
+                const T = try self.typeOf(callee, at);
+                if (args.len != 0) return self.fail(at, "constructing a {f} takes no arguments", .{fmt.fmtT(self, T)});
+                if (!self.isPtr(T)) if (self.rt_structs.get(T.raw)) |src| if (!self.building.contains(T.raw)) {
+                    // its runtime fields are made here: its block runs again
+                    const sc = try self.child(src.scope, .structure);
+                    sc.this = T.raw;
+                    f.scope = sc;
+                    self.become(i, .strct, .{ .strct = try self.new(StructSt, .{ .idx = T.raw, .items = src.items, .construct = true }) });
+                    return;
+                };
+                return self.finish(i, try ops.construct(self, T, at));
+            },
+            else => if (self.entry(t) != null and self.entry(t).? == .fnptr) {
+                const asts = try self.argAsts(args, at);
+                self.become(i, .ccall, .{ .ccall = try self.new(CcallSt, .{ .name = "", .args = asts, .fp = callee }) });
+                return;
+            } else if (self.isStructT(t)) {
+                if (try self.member(t, "()")) |m| {
+                    const fv = Val{ .T = m.m.type, .loc = .{ .mem = @constCast(m.m.value) } };
+                    if (deref(fv.T).raw != .Fn) return self.fail(at, "`()` isn't a function", .{});
+                    const all = try self.a.alloc(Arg, args.len + 1);
+                    all[0] = .{ .val = callee };
+                    @memcpy(all[1..], args);
+                    return call.startCall(self, i, self.functions.items[rd(u32, fv).*], all, false);
+                }
+            },
+        };
+        return self.fail(at, "a {f} can't be called", .{fmt.fmtT(self, t)});
     }
-    pub fn compileInt(self: *@This(), alloc: std.mem.Allocator, ref: SrcRef) !u32 {
-        const text = ref.gets();
-        const base: u8, const digits = if (std.mem.startsWith(u8, text, "0x"))
-            .{ 16, text[2..] }
-        else if (std.mem.startsWith(u8, text, "0b"))
-            .{ 2, text[2..] }
-        else
-            .{ 10, text };
-        var n: std.math.big.int.Managed = try .init(alloc);
-        errdefer n.deinit();
-        try n.setString(base, digits);
-        const mem = try alloc.create(std.math.big.int.Const);
-        mem.* = n.toConst();
-        return self.push(alloc, try self.plain(alloc, .int, true), @ptrCast(mem));
+    pub fn argAsts(self: *State, args: []const Arg, at: ?SrcRef) Error![]const Ast {
+        const r = try self.a.alloc(Ast, args.len);
+        for (args, 0..) |x, k| r[k] = switch (x) {
+            .ast => |y| y,
+            .val => return self.fail(at, "a builtin can't take a value here", .{}),
+        };
+        return r;
     }
+
+    // ------------------------------------------------------------ builtins
+
+    pub fn startBuiltin(self: *State, i: usize, b: B, args: []const Ast) Error!void {
+        const f = self.fr(i);
+        const at = srcOf(f.node);
+        switch (b) {
+            .@"fn" => {
+                if (args.len != 3) return self.fail(at, "@fn takes [params], a return type and a body", .{});
+                const ps = args[0];
+                if (ps != .call or !isId(ps.call[0], "[]")) return self.fail(at, "@fn's parameters are a [] list", .{});
+                for (ps.call[1..]) |p| if (p != .call or p.call.len != 3 or !isId(p.call[0], "as") or p.call[1] != .id)
+                    return self.failN(p, "a parameter is `name as T`", .{});
+                const func = try self.new(Function, .{
+                    .id = @intCast(self.functions.items.len),
+                    .params = ps.call[1..],
+                    .ret = args[1],
+                    .body = args[2],
+                    .scope = f.scope,
+                    .loc = at,
+                });
+                try self.functions.append(self.a, func);
+                return self.finish(i, try self.fnVal(func.id));
+            },
+            .@"{}" => return self.startBlock(i, args, true),
+            .@"struct" => {
+                if (args.len != 1) return self.fail(at, "@struct takes a block", .{});
+                const blk = args[0];
+                const items: []const Ast = if (blk == .call and isId(blk.call[0], "{}")) blk.call[1..] else &.{blk};
+                const idx = try self.types.add(self.a, &self.decors, .{ .@"struct" = &.{} });
+                const sc = try self.child(f.scope, .structure);
+                sc.this = idx;
+                try self.building.put(self.a, idx, sc);
+                const parent = f.scope;
+                f.scope = sc;
+                self.become(i, .strct, .{ .strct = try self.new(StructSt, .{ .idx = idx, .items = items }) });
+                try self.rt_structs.put(self.a, idx, .{ .items = items, .scope = parent });
+            },
+            .@"if" => {
+                if (args.len < 2 or args.len > 3) return self.fail(at, "@if takes a condition and one or two branches", .{});
+                self.become(i, .ifs, .{ .ifs = try self.new(IfSt, .{ .args = args }) });
+            },
+            .loop => {
+                if (args.len != 1) return self.fail(at, "@loop takes a body", .{});
+                self.serial += 1;
+                self.become(i, .loop, .{ .loop = try self.new(LoopSt, .{ .serial = self.serial }) });
+            },
+            .thisloop => {
+                if (f.cx) |ver| {
+                    if (ver.loops == 0) return self.fail(at, "@thisloop() isn't in a loop", .{});
+                    return self.finish(i, try self.intOf(ver.loops));
+                }
+                var k = i;
+                while (k > 0) {
+                    k -= 1;
+                    const g = self.fr(k);
+                    if (g.tag == .loop and g.cx == null) return self.finish(i, try self.intOf(g.p.loop.serial));
+                    if (g.tag == .call and (g.p.call.mode == .ct or g.p.call.mode == .interp) and g.step >= 4) break;
+                }
+                return self.fail(at, "@thisloop() isn't in a loop", .{});
+            },
+            .@"defer" => {
+                if (args.len != 1) return self.fail(at, "@defer takes what to run", .{});
+                const blk = self.blockOf(i) orelse return self.fail(at, "@defer isn't in a block", .{});
+                try blk.defers.append(self.a, args[0]);
+                return self.finish(i, try self.voidVal());
+            },
+            .yield => {
+                var k = i;
+                while (k > 0) {
+                    k -= 1;
+                    const g = self.fr(k);
+                    if (g.tag == .block and g.p.blk.in_defers) return self.finish(i, g.p.blk.yielded.?);
+                }
+                return self.fail(at, "@yield() is only in deferred code", .{});
+            },
+            .whendone => {
+                if (args.len != 1) return self.fail(at, "@whendone takes a block", .{});
+                if (f.cx != null and f.cx != self.init) return self.fail(at, "@whendone is for the top level and compile-time code", .{});
+                try self.whendone.append(self.a, .{ .node = args[0], .scope = f.scope });
+                return self.finish(i, try self.voidVal());
+            },
+            .compiles => {
+                if (args.len != 1) return self.fail(at, "@compiles takes one expression", .{});
+                const st = try self.new(CompSt, .{
+                    .ir_len = if (f.cx) |v| v.ir.items.len else 0,
+                    .regs_len = if (f.cx) |v| v.regs.items.len else 0,
+                    .rt_depth = if (f.cx) |v| v.rt_depth else 0,
+                    .loops = if (f.cx) |v| v.loops else 0,
+                });
+                self.become(i, .compiles, .{ .comp = st });
+            },
+            .outlineast => {
+                if (args.len != 1 or args[0] != .call) return self.fail(at, "@outlineast takes a macro call", .{});
+                const st = try self.new(MethodSt, .{ .name = "", .args = args[0].call[1..] });
+                self.become(i, .method, .{ .method = st });
+                self.fr(i).step = 10;
+                return self.pushEval(args[0].call[0], self.fr(i).scope, self.fr(i).cx);
+            },
+            .fnptr => {
+                if (args.len != 2 or args[0] != .call or !isId(args[0].call[0], "[]"))
+                    return self.fail(at, "@fnptr takes [argument types] and a result type", .{});
+                const flat = try self.a.alloc(Ast, args[0].call.len);
+                @memcpy(flat[0 .. flat.len - 1], args[0].call[1..]);
+                flat[flat.len - 1] = args[1];
+                self.become(i, .bargs, .{ .bargs = try self.new(BargsSt, .{ .b = b, .args = flat }) });
+            },
+            else => {
+                const syntax: u32 = switch (b) {
+                    .gensym, .unbind, .bind => 1,
+                    .@".", .@":", .offsetof => 2,
+                    else => 0,
+                };
+                self.become(i, .bargs, .{ .bargs = try self.new(BargsSt, .{ .b = b, .args = args, .syntax = syntax }) });
+            },
+        }
+    }
+    pub fn blockOf(self: *State, i: usize) ?*BlockSt {
+        var k = i;
+        while (k > 0) {
+            k -= 1;
+            const g = self.fr(k);
+            if (g.tag == .block and !g.p.blk.in_defers) return g.p.blk;
+            if (g.tag == .call and g.step >= 4) return null;
+        }
+        return null;
+    }
+
+    pub fn stBargs(self: *State, i: usize) Error!void {
+        const f = self.fr(i);
+        const st = f.p.bargs;
+        if (st.k < st.args.len) {
+            const k = st.k;
+            st.k += 1;
+            if (st.syntax & (@as(u32, 1) << @intCast(k)) != 0) {
+                try self.vals.append(self.a, try self.astVal(st.args[k]));
+                return;
+            }
+            return self.pushEval(st.args[k], f.scope, f.cx);
+        }
+        const vs = try self.a.dupe(Val, self.vals.items[f.base..]);
+        return builtins.apply(self, i, st.b, vs);
+    }
+
+
+
+    pub fn parseFile(self: *State, path: []const u8, at: ?SrcRef) Error![]const Ast {
+        const file = try self.a.create(FileItem);
+        file.* = FileItem.fromfileAlloc(self.a, self.io, try self.a.dupeSentinel(u8, path, 0)) catch
+            return self.fail(at, "can't read {s}", .{path});
+        var d: parse.Diagnostic = .{};
+        const tree = parse.parse(self.a, file, &d) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return self.fail(.{ .src = file, .off = d.off, .len = d.len }, "syntax error: {s}", .{d.msg}),
+        };
+        return tree.call[1..];
+    }
+
+    /// an ast atom with this text
+    pub fn synth(self: *State, comptime tag: std.meta.Tag(Ast), text: []const u8) Error!Ast {
+        const fi = try self.a.create(FileItem);
+        var l: List(u8) = .empty;
+        try l.appendSlice(self.a, text);
+        fi.* = .{ .memory = l };
+        return @unionInit(Ast, @tagName(tag), SrcRef{ .src = fi, .off = 0, .len = @intCast(text.len) });
+    }
+    pub fn astText(self: *State, x: Ast) Error![]const u8 {
+        return switch (x) {
+            .id, .num => |r| r.gets(),
+            .str => |r| try unescape(self.a, r.gets()),
+            .nil => "",
+            .call => blk: {
+                var w: std.Io.Writer.Allocating = .init(self.a);
+                x.format(&w.writer) catch return error.OutOfMemory;
+                break :blk w.written();
+            },
+        };
+    }
+
+    // C names: a builtin `c` value carries the name after its tag
+
+    // ------------------------------------------------------------ places
+
+
+    // ------------------------------------------------------------ values
+
+
+
+
+
+
+
+    // ------------------------------------------------------------ blocks
+
+    pub fn startBlock(self: *State, i: usize, items: []const Ast, scoped: bool) Error!void {
+        const f = self.fr(i);
+        if (scoped) f.scope = try self.child(f.scope, .block);
+        self.become(i, .block, .{ .blk = try self.new(BlockSt, .{ .items = items }) });
+    }
+    pub fn stBlock(self: *State, i: usize) Error!void {
+        const f = self.fr(i);
+        const st = f.p.blk;
+        switch (f.step) {
+            0 => {
+                if (st.i < st.items.len) {
+                    self.vals.items.len = f.base;
+                    const k = st.i;
+                    st.i += 1;
+                    return self.pushEval(st.items[k], f.scope, f.cx);
+                }
+                const v = if (self.vals.items.len > f.base) self.pop() else try self.voidVal();
+                if (st.defers.items.len == 0) return self.finish(i, v);
+                st.yielded = v;
+                st.in_defers = true;
+                st.di = st.defers.items.len;
+                self.vals.items.len = f.base;
+                f.step = 2;
+            },
+            2 => {
+                self.vals.items.len = f.base;
+                if (st.di > 0) {
+                    st.di -= 1;
+                    return self.pushEval(st.defers.items[st.di], f.scope, f.cx);
+                }
+                if (st.unwinding) {
+                    st.defers.items.len = 0;
+                    self.unwind = st.serial;
+                    return;
+                }
+                return self.finish(i, st.yielded.?);
+            },
+            else => unreachable,
+        }
+    }
+
+    // ------------------------------------------------------------ if, loop
+
+    pub fn stIf(self: *State, i: usize) Error!void {
+        const f = self.fr(i);
+        const st = f.p.ifs;
+        const at = srcOf(f.node);
+        switch (f.step) {
+            0 => {
+                f.step = 1;
+                return self.pushEval(st.args[0], f.scope, f.cx);
+            },
+            1 => {
+                const c = self.pop();
+                const b = try self.boolOf(c, at);
+                if (b) |k| {
+                    if (!k and st.args.len == 2) return self.finish(i, try self.voidVal());
+                    const branch = st.args[if (k) 1 else 2];
+                    f.tag = .eval;
+                    f.node = branch;
+                    f.step = 0;
+                    f.p = .none;
+                    return;
+                }
+                const ver = f.cx orelse return self.fail(at, "a runtime value can't be used while compiling", .{});
+                const r = try self.materialize(f.cx, c, at);
+                try self.emit(ver, .{ .@"if" = r });
+                ver.rt_depth += 1;
+                f.step = 2;
+                return self.pushEval(st.args[1], f.scope, f.cx);
+            },
+            2 => {
+                const ver = f.cx.?;
+                const v = self.pop();
+                if (deref(v.T).raw == .void and !self.isPtr(v.T)) st.then_void = true else {
+                    const t = try self.unq(v.T);
+                    try self.checkRuntime(t, at);
+                    const d = try self.newReg(ver, t);
+                    st.res = regVal(ver, d, t, false);
+                    _ = try self.assignReg(ver, d, try ops.convert(self, f.cx, v, t, at), at);
+                }
+                try self.emit(ver, .@"else");
+                f.step = 3;
+                if (st.args.len == 2) return self.vals.append(self.a, try self.voidVal());
+                return self.pushEval(st.args[2], f.scope, f.cx);
+            },
+            3 => {
+                const ver = f.cx.?;
+                const v = self.pop();
+                if (st.res) |res| {
+                    if (deref(v.T).raw == .void and !self.isPtr(v.T)) {
+                        st.res = null;
+                    } else {
+                        _ = try self.assignReg(ver, res.loc.reg.r, try ops.convert(self, f.cx, v, res.T, at), at);
+                    }
+                }
+                try self.emit(ver, .endif);
+                ver.rt_depth -= 1;
+                return self.finish(i, st.res orelse try self.voidVal());
+            },
+            else => unreachable,
+        }
+    }
+    pub fn assignReg(self: *State, ver: *Version, d: Reg, v: Val, at: ?SrcRef) Error!void {
+        const l = try self.materialize(ver, v, at);
+        try self.emit(ver, .{ .mov = .{ .kind = cir.MOV_VV, .l = l, .r = d, .size = try self.size(deref(v.T)) } });
+    }
+
+    pub fn stLoop(self: *State, i: usize) Error!void {
+        const f = self.fr(i);
+        const st = f.p.loop;
+        const at = srcOf(f.node);
+        const body = f.node.call[1];
+        switch (f.step) {
+            0 => {
+                if (f.cx) |ver| {
+                    try self.emit(ver, .loop);
+                    ver.loops += 1;
+                    ver.rt_depth += 1;
+                }
+                f.step = 1;
+                return self.pushEval(body, f.scope, f.cx);
+            },
+            1 => {
+                const v = self.pop();
+                const ver = f.cx orelse return self.finish(i, v);
+                var res: ?Val = null;
+                if (!(deref(v.T).raw == .void and !self.isPtr(v.T))) {
+                    const t = try self.unq(v.T);
+                    try self.checkRuntime(t, at);
+                    const d = try self.newReg(ver, t);
+                    try self.assignReg(ver, d, v, at);
+                    res = regVal(ver, d, t, false);
+                }
+                try self.emit(ver, .endloop);
+                ver.loops -= 1;
+                ver.rt_depth -= 1;
+                _ = st;
+                return self.finish(i, res orelse try self.voidVal());
+            },
+            else => unreachable,
+        }
+    }
+
+    // ------------------------------------------------------------ quote
+
+
+    // ------------------------------------------------------------ struct, file
+
+    pub fn stStruct(self: *State, i: usize) Error!void {
+        const f = self.fr(i);
+        const st = f.p.strct;
+        const at = srcOf(f.node);
+        if (st.i < st.items.len) {
+            self.vals.items.len = f.base;
+            const k = st.i;
+            st.i += 1;
+            return self.pushEval(st.items[k], f.scope, f.cx);
+        }
+        if (st.construct) {
+            const v = try self.constructed(f.cx, st.idx, f.scope, at);
+            if (st.using_into) |into| {
+                try ops.using(self, into, f.cx, v, at);
+                return self.finish(i, try self.voidVal());
+            }
+            return self.finish(i, v);
+        }
+        const rt = try self.setMembers(st.idx, f.scope, at);
+        _ = self.building.remove(st.idx);
+        if (!rt) _ = self.rt_structs.remove(st.idx);
+        return self.finish(i, try self.typeVal(self.mk(st.idx)));
+    }
+    /// the struct's members: what its block bound, references as fields
+    /// whether a field is made at runtime
+    pub fn setMembers(self: *State, idx: TypeIdx, scope: *Scope, at: ?SrcRef) Error!bool {
+        var ms: List(TypeMap.StructMember) = .empty;
+        var rt = false;
+        var it = scope.names.iterator();
+        while (it.next()) |e| {
+            const v = e.value_ptr.* orelse continue;
+            var t = deref(v.T);
+            const field = v.T.decorators.@"&";
+            if (!known(v)) {
+                if (!field) return self.fail(at, "`{s}` is a runtime value: only a field can be made at runtime", .{e.key_ptr.*});
+                try self.checkRuntime(t, at);
+                rt = true;
+                try ms.append(self.a, .{ .type = t, .value = try self.mem(try self.size(t)), .name = e.key_ptr.*, .field = true });
+                continue;
+            }
+            if (field and t.raw == .any) return self.fail(at, "a field can't be @any()", .{});
+            if (field and !self.isPtr(t) and self.building.contains(t.raw)) return self.fail(at, "that struct is still being defined", .{});
+            if (field and (t.raw.get_comptime() != null)) t.decorators.@"comptime" = true;
+            const n = try self.size(t);
+            const bytes = try self.mem(n);
+            @memcpy(bytes[0..n], v.loc.mem[0..n]);
+            try ms.append(self.a, .{ .type = t, .value = bytes, .name = e.key_ptr.*, .field = field });
+        }
+        try self.types.set(self.a, &self.decors, idx, .{ .@"struct" = ms.items });
+        return rt;
+    }
+    /// a value of the struct from its block, run again: its fields are what
+    /// the block bound them to this time
+    pub fn constructed(self: *State, cx: ?*Version, idx: TypeIdx, scope: *Scope, at: ?SrcRef) Error!Val {
+        const t = self.mk(idx);
+        const k = try ops.construct(self, t, at);
+        const ms = self.entry(t).?.@"struct";
+        var rt = false;
+        for (ms) |m| {
+            if (!m.field or self.isCt(m.type)) continue;
+            const b = (scope.names.get(m.name) orelse continue) orelse continue;
+            if (!known(b)) {
+                rt = true;
+                continue;
+            }
+            const fl = (try self.member(t, m.name)).?;
+            const n = try self.size(m.type);
+            @memcpy(k.loc.mem[fl.off..][0..n], b.loc.mem[0..n]);
+        }
+        if (!rt) return k;
+        const r = try ops.copy(self, cx, regVal(cx orelse return self.fail(at, "a runtime value can't be used while compiling", .{}), try self.materialize(cx, k, at), t, false), at);
+        for (ms) |m| {
+            if (!m.field or self.isCt(m.type)) continue;
+            const b = (scope.names.get(m.name) orelse continue) orelse continue;
+            if (known(b)) continue;
+            const fl = (try self.member(t, m.name)).?;
+            _ = try ops.assign(self, cx, try self.subVal(cx, r, fl.off, m.type, at), b, at);
+        }
+        return r;
+    }
+    pub fn stFile(self: *State, i: usize) Error!void {
+        const f = self.fr(i);
+        const st = f.p.file;
+        if (st.i < st.items.len) {
+            self.vals.items.len = f.base;
+            const k = st.i;
+            st.i += 1;
+            return self.pushEval(st.items[k], f.scope, f.cx);
+        }
+        const v = if (self.vals.items.len > f.base) self.pop() else try self.voidVal();
+        try self.files.put(self.a, st.path, .{ .done = v });
+        return self.finish(i, v);
+    }
+    pub fn stCompiles(self: *State, i: usize) Error!void {
+        const f = self.fr(i);
+        switch (f.step) {
+            0 => {
+                f.step = 1;
+                return self.pushEval(f.node.call[1], try self.child(f.scope, .block), f.cx);
+            },
+            else => {
+                const st = f.p.comp;
+                if (f.cx) |ver| {
+                    ver.ir.items.len = st.ir_len;
+                    ver.regs.items.len = st.regs_len;
+                }
+                return self.finish(i, try self.boolVal(true));
+            },
+        }
+    }
+    pub fn stApply(self: *State, i: usize) Error!void {
+        const f = self.fr(i);
+        const st = f.p.apply;
+        const at = srcOf(f.node);
+        if (f.step == 1) try st.out.append(self.a, try self.astOf(self.pop(), at));
+        if (st.k < st.items.len) {
+            const k = st.k;
+            st.k += 1;
+            f.step = 1;
+            const args = try self.a.alloc(Arg, 1);
+            args[0] = .{ .val = try self.astVal(st.items[k]) };
+            try self.push(.{ .tag = .eval, .node = f.node, .scope = f.scope, .cx = f.cx, .base = 0 });
+            const j = self.frames.items.len - 1;
+            return self.callValue(j, st.f, args);
+        }
+        return self.finish(i, try self.astVal(.{ .call = st.out.items }));
+    }
+    pub fn stMethod(self: *State, i: usize) Error!void {
+        const f = self.fr(i);
+        const st = f.p.method;
+        const at = srcOf(f.node);
+        const recv = self.pop();
+        if (f.step == 10) {
+            // @outlineast: the macro's expansion, unevaluated
+            if (deref(recv.T).raw != .Fn) return self.fail(at, "@outlineast takes a macro call", .{});
+            const args = try self.a.alloc(Arg, st.args.len);
+            for (st.args, 0..) |x, k| args[k] = .{ .ast = x };
+            return call.startCall(self, i, self.functions.items[rd(u32, recv).*], args, true);
+        }
+        const t = deref(recv.T);
+        const m = (try self.member(t, st.name)) orelse return self.fail(at, "a {f} has no member {s}", .{ fmt.fmtT(self, t), st.name });
+        const fv = Val{ .T = m.m.type, .loc = .{ .mem = @constCast(m.m.value) } };
+        const args = try self.a.alloc(Arg, st.args.len + 1);
+        args[0] = .{ .val = recv };
+        for (st.args, 0..) |x, k| args[k + 1] = .{ .ast = x };
+        if (deref(fv.T).raw != .Fn) return self.fail(at, "{s} isn't a function", .{st.name});
+        return call.startCall(self, i, self.functions.items[rd(u32, fv).*], args, false);
+    }
+    pub fn stCcall(self: *State, i: usize) Error!void {
+        const f = self.fr(i);
+        const st = f.p.ccall;
+        const at = srcOf(f.node);
+        if (st.k < st.args.len) {
+            const k = st.k;
+            st.k += 1;
+            return self.pushEval(st.args[k], f.scope, f.cx);
+        }
+        const vs = self.vals.items[f.base..];
+        if (st.fp) |fp| return self.callFnptr(i, fp, vs, at);
+        if (vs.len == 0) return self.fail(at, "a C call is @c().name(T, ..args)", .{});
+        const t = try self.typeOf(vs[0], at);
+        const ver = f.cx orelse return self.fail(at, "C functions can't run at compile time", .{});
+        if (t.raw != .void) try self.checkRuntime(t, at);
+        var text: List(u8) = .empty;
+        try text.appendSlice(self.a, st.name);
+        try text.append(self.a, '(');
+        for (vs[1..], 0..) |v, k| {
+            if (k != 0) try text.appendSlice(self.a, ", ");
+            const r = try self.materialize(f.cx, v, at);
+            try text.print(self.a, "r{d}", .{r});
+        }
+        try text.append(self.a, ')');
+        const d = try self.newReg(ver, t);
+        try self.emit(ver, .{ .c = .{ .d = d, .sring = .{ .len = text.items.len, .ptr = text.items.ptr } } });
+        return self.finish(i, if (t.raw == .void and !self.isPtr(t)) try self.voidVal() else regVal(ver, d, t, false));
+    }
+
+    pub fn callFnptr(self: *State, i: usize, fp: Val, vs: []const Val, at: ?SrcRef) Error!void {
+        const f = self.fr(i);
+        const ts = self.entry(deref(fp.T)).?.fnptr;
+        const ver = f.cx orelse return self.fail(at, "a function pointer only exists at runtime", .{});
+        if (vs.len != ts.len - 1) return self.fail(at, "this function pointer takes {d} arguments, not {d}", .{ ts.len - 1, vs.len });
+        var args: List(Reg) = .empty;
+        for (vs, ts[0 .. ts.len - 1]) |v, t| {
+            const c = try ops.convert(self, f.cx, v, t, at);
+            if (t.raw == .void and !self.isPtr(t)) continue;
+            try args.append(self.a, try self.materialize(f.cx, c, at));
+        }
+        try args.append(self.a, cir.Reg_term);
+        const R = ts[ts.len - 1];
+        const d = try self.newReg(ver, R);
+        try self.emit(ver, .{ .call = .{ .@"fn" = try self.materialize(f.cx, fp, at), .d = d, .args = args.items.ptr } });
+        return self.finish(i, if (R.raw == .void and !self.isPtr(R)) try self.voidVal() else regVal(ver, d, R, false));
+    }
+
+    // ------------------------------------------------------------ calls
+
+
+
+    // ------------------------------------------------------------ the program
+
+    /// Evaluates the root file: its top level is the program's start, and
+    /// what it gives is the program.
+    pub fn runRoot(self: *State, path: []const u8) Error!void {
+        const items = try self.parseFile(path, null);
+        const scope = try self.newScope(self.root, .file, std.fs.path.dirname(path) orelse ".");
+        try self.push(.{ .tag = .file, .node = .{ .call = &.{} }, .scope = scope, .cx = self.init, .base = 0, .p = .{ .file = try self.new(FileSt, .{ .path = path, .items = items }) } });
+        try self.files.put(self.a, path, .busy);
+        try self.run(0);
+        var v = self.pop();
+        for (self.whendone.items) |w| {
+            try self.pushEval(w.node, w.scope, null);
+            try self.run(0);
+            _ = self.pop();
+        }
+        const t = deref(v.T);
+        if (t.raw == .Fn and !self.isPtr(t)) {
+            v = try call.programFn(self, v);
+        } else if (self.isStructT(t) and (try self.member(t, "()")) != null) {
+            v = try call.programFn(self, v);
+            self.init.ret = try self.unq(t);
+            try self.emit(self.init, .{ .ret = try self.materialize(self.init, v, null) });
+        } else if (!known(v)) {
+            const ver = self.init;
+            if (!(self.isCInt(t) or self.isPtr(t) or t.raw == .bool))
+                return self.fail(null, "the program gives a {f}, which can't be printed", .{fmt.fmtT(self, t)});
+            ver.ret = try self.unq(t);
+            try self.emit(ver, .{ .ret = try self.materialize(ver, v, null) });
+        }
+        if (self.init.ir.items.len == 0 or self.init.ir.items[self.init.ir.items.len - 1] != .ret)
+            try self.emit(self.init, .{ .ret = cir.Reg_term });
+        self.init.done = true;
+        self.program = v;
+    }
+
+    // ------------------------------------------------------------ printing
+
 };

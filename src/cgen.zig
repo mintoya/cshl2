@@ -1,0 +1,287 @@
+//! The lowered program as C: each runtime function version is a C function,
+//! each register a local, the ROM a byte array.
+const std = @import("std");
+const List = std.ArrayList;
+const Writer = std.Io.Writer;
+const types = @import("types.zig");
+const Type = types.Type;
+const irm = @import("ir.zig");
+const cir = irm.c;
+const lower = @import("lower.zig");
+const State = lower.State;
+const Version = lower.Version;
+const Val = lower.Val;
+const fmt = @import("fmt.zig");
+
+pub const Error = lower.Error || Writer.Error;
+
+const Gen = struct {
+    s: *State,
+    decls: Writer.Allocating,
+    names: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
+    n: u32 = 0,
+
+    fn key(t: Type) u64 {
+        var x = t;
+        x.decorators.@"&" = false;
+        x.decorators.@"comptime" = false;
+        return @as(u64, @intFromEnum(x.raw)) << 32 | @as(u32, @bitCast(x.decorators));
+    }
+
+    /// t's C spelling, as a declaration's type; typedefs it needs go first
+    fn ctype(g: *Gen, t0: Type) Error![]const u8 {
+        const s = g.s;
+        var t = t0;
+        t.decorators.@"&" = false;
+        t.decorators.@"comptime" = false;
+        if (g.names.get(key(t))) |n| return n;
+        const a = s.a;
+        const lv = s.levels(t);
+        const q = lv[0];
+        const quals: []const u8 = if (q.@"const" and q.@"volatile") "const volatile " else if (q.@"const") "const " else if (q.@"volatile") "volatile " else "";
+        var name: []const u8 = undefined;
+        if (lv.len > 1) {
+            const pointee = try s.withLevels(t, lv[1..]);
+            const pn = try g.ctype(pointee);
+            const id = g.n;
+            g.n += 1;
+            try g.decls.writer.print("typedef {s} *{s}t{d};\n", .{ pn, if (q.@"*" == .restrict) "restrict " else "", id });
+            name = try std.fmt.allocPrint(a, "t{d}{s}", .{ id, if (q.@"const") " const" else if (q.@"volatile") " volatile" else "" });
+        } else if (State.isUser(t.raw)) {
+            switch (s.types.get(t.raw)) {
+                .@"opaque" => |n| name = try std.fmt.allocPrint(a, "{s}{s}", .{ quals, n }),
+                .arr => |x| {
+                    var e = x.elem;
+                    e.decorators.@"comptime" = false;
+                    const en = try g.ctype(e);
+                    const id = g.n;
+                    g.n += 1;
+                    try g.decls.writer.print("typedef struct {{ {s} v[{d}]; }} t{d};\n", .{ en, x.len, id });
+                    name = try std.fmt.allocPrint(a, "{s}t{d}", .{ quals, id });
+                },
+                .fnptr => |ts| {
+                    var ps: List(u8) = .empty;
+                    for (ts[0 .. ts.len - 1]) |p| {
+                        if (p.raw == .void and !s.isPtr(p)) continue;
+                        if (ps.items.len != 0) try ps.appendSlice(a, ", ");
+                        try ps.appendSlice(a, try g.ctype(p));
+                    }
+                    if (ps.items.len == 0) try ps.appendSlice(a, "void");
+                    const rn = try g.ctype(ts[ts.len - 1]);
+                    const id = g.n;
+                    g.n += 1;
+                    try g.decls.writer.print("typedef {s} (*t{d})({s});\n", .{ rn, id, ps.items });
+                    name = try std.fmt.allocPrint(a, "{s}t{d}", .{ quals, id });
+                },
+                .@"struct" => |ms| {
+                    const id = g.n;
+                    g.n += 1;
+                    try g.decls.writer.print("typedef struct t{d} t{d};\n", .{ id, id });
+                    const bare = try std.fmt.allocPrint(a, "t{d}", .{id});
+                    name = try std.fmt.allocPrint(a, "{s}{s}", .{ quals, bare });
+                    try g.names.put(a, key(t), name);
+                    var fields: List(u8) = .empty;
+                    for (ms, 0..) |m, k| {
+                        if (!m.field or s.isCt(m.type)) continue;
+                        if ((try s.size(m.type)) == 0) continue;
+                        try fields.print(a, " {s} f{d};", .{ try g.ctype(m.type), k });
+                    }
+                    try g.decls.writer.print("struct {s} {{{s} }};\n", .{ bare, fields.items });
+                    return name;
+                },
+            }
+        } else {
+            const base: []const u8 = switch (t.raw) {
+                .void => "void",
+                .bool => "_Bool",
+                .schar => "signed char",
+                .uchar => "unsigned char",
+                .sshort => "short",
+                .ushort => "unsigned short",
+                .sint => "int",
+                .uint => "unsigned",
+                .slong => "long",
+                .ulong => "unsigned long",
+                .slonglong => "long long",
+                .ulonglong => "unsigned long long",
+                else => return s.fail(null, "a {f} is only known while compiling: it can't be in C", .{fmt.fmtT(s, t)}),
+            };
+            name = try std.fmt.allocPrint(a, "{s}{s}", .{ quals, base });
+        }
+        try g.names.put(a, key(t), name);
+        return name;
+    }
+
+    fn isVoid(g: *Gen, t: Type) bool {
+        return t.raw == .void and !g.s.isPtr(t);
+    }
+
+    fn signature(g: *Gen, v: *Version, name: []const u8) Error![]const u8 {
+        var ps: List(u8) = .empty;
+        const a = g.s.a;
+        for (v.args, 0..) |t, k| {
+            if (k != 0) try ps.appendSlice(a, ", ");
+            try ps.print(a, "{s} a{d}", .{ try g.ctype(t), k });
+        }
+        if (v.args.len == 0) try ps.appendSlice(a, "void");
+        return std.fmt.allocPrint(a, "{s} {s}({s})", .{ try g.ctype(v.ret), name, ps.items });
+    }
+
+    fn body(g: *Gen, v: *Version, w: *Writer) Error!void {
+        const s = g.s;
+        for (v.regs.items, 0..) |t, k| {
+            if (g.isVoid(t)) continue;
+            try w.print("  {s} r{d};\n", .{ try g.ctype(t), k });
+        }
+        var loops: List(u32) = .empty;
+        var nloops: u32 = 0;
+        var depth: usize = 1;
+        for (v.ir.items) |n| {
+            switch (n) {
+                .endif, .endloop => depth -= 1,
+                .@"else" => depth -= 1,
+                else => {},
+            }
+            for (0..depth) |_| try w.writeAll("  ");
+            switch (n) {
+                .mov => |m| if (m.size != 0) {
+                    const dst: []const u8 = if (m.kind == cir.MOV_VP or m.kind == cir.MOV_PP) "" else "&";
+                    const src: []const u8 = if (m.kind == cir.MOV_PV or m.kind == cir.MOV_PP) "" else "&";
+                    try w.print("memcpy({s}r{d}, {s}r{d}, {d});\n", .{ dst, m.r, src, m.l, m.size });
+                } else try w.writeAll(";\n"),
+                .rom => |r| try w.print("memcpy(&r{d}, cshl_rom + {d}, sizeof r{d});\n", .{ r.d, r.off, r.d }),
+                .math => |m| {
+                    const op: []const u8 = switch (m.op) {
+                        cir.MathKind_add => "+",
+                        cir.MathKind_sub => "-",
+                        cir.MathKind_mul => "*",
+                        cir.MathKind_div => "/",
+                        cir.MathKind_mod => "%",
+                        cir.MathKind_band => "&",
+                        cir.MathKind_bor => "|",
+                        cir.MathKind_bxor => "^",
+                        cir.MathKind_shl => "<<",
+                        cir.MathKind_shr => ">>",
+                        cir.MathKind_eq => "==",
+                        cir.MathKind_ne => "!=",
+                        cir.MathKind_lt => "<",
+                        cir.MathKind_gt => ">",
+                        cir.MathKind_le => "<=",
+                        cir.MathKind_ge => ">=",
+                        cir.MathKind_and => "&&",
+                        cir.MathKind_or => "||",
+                        cir.MathKind_xor => "!=",
+                        else => "",
+                    };
+                    if (m.op == cir.MathKind_cmp)
+                        try w.print("r{d} = (r{d} > r{d}) - (r{d} < r{d});\n", .{ m.d, m.l, m.r, m.l, m.r })
+                    else
+                        try w.print("r{d} = r{d} {s} r{d};\n", .{ m.d, m.l, op, m.r });
+                },
+                .cast => |c| try w.print("r{d} = ({s})r{d};\n", .{ c.d, try g.ctype(v.regs.items[c.d]), c.l }),
+                .@"fn" => |f| try w.print("r{d} = f{d};\n", .{ f.d, f.fnid }),
+                .call => |c| {
+                    if (!g.isVoid(v.regs.items[c.d])) try w.print("r{d} = ", .{c.d});
+                    try w.print("r{d}(", .{c.@"fn"});
+                    var k: usize = 0;
+                    while (c.args[k] != cir.Reg_term) : (k += 1) try w.print("{s}r{d}", .{ if (k == 0) "" else ", ", c.args[k] });
+                    try w.writeAll(");\n");
+                },
+                .arg => |x| try w.print("r{d} = a{d};\n", .{ x.d, x.idx }),
+                .ret => |r| if (r == cir.Reg_term) try w.writeAll("return;\n") else try w.print("return r{d};\n", .{r}),
+                .ldp => |x| try w.print("r{d} = &r{d};\n", .{ x.d, x.l }),
+                .@"if" => |r| {
+                    try w.print("if (r{d}) {{\n", .{r});
+                    depth += 1;
+                },
+                .@"else" => {
+                    try w.writeAll("} else {\n");
+                    depth += 1;
+                },
+                .endif => try w.writeAll("}\n"),
+                .loop => {
+                    try w.print("for (;;) {{ L{d}:;\n", .{nloops});
+                    try loops.append(s.a, nloops);
+                    nloops += 1;
+                    depth += 1;
+                },
+                .repeat => |up| try w.print("goto L{d};\n", .{loops.items[loops.items.len - 1 - up]}),
+                .endloop => {
+                    try w.writeAll("break; }\n");
+                    _ = loops.pop();
+                },
+                .c => |x| {
+                    const text = x.sring.ptr[0..x.sring.len];
+                    if (g.isVoid(v.regs.items[x.d])) try w.print("{s};\n", .{text}) else try w.print("r{d} = ({s});\n", .{ x.d, text });
+                },
+            }
+        }
+    }
+};
+
+/// the C text of a known value to print, as the program prints it
+fn printKnown(s: *State, v: Val, w: *Writer) Error!void {
+    var t: Writer.Allocating = .init(s.a);
+    try t.writer.print("{f}", .{fmt.fmtV(s, v)});
+    try w.writeAll("  puts(\"");
+    for (t.written()) |ch| switch (ch) {
+        '"' => try w.writeAll("\\\""),
+        '\\' => try w.writeAll("\\\\"),
+        '\n' => try w.writeAll("\\n"),
+        else => if (ch < 32 or ch > 126) try w.print("\\{o:0>3}", .{ch}) else try w.writeByte(ch),
+    };
+    try w.writeAll("\");\n");
+}
+
+pub fn emit(s: *State, w: *Writer) Error!void {
+    var g: Gen = .{ .s = s, .decls = .init(s.a) };
+    var funcs: Writer.Allocating = .init(s.a);
+    const fw = &funcs.writer;
+    var protos: Writer.Allocating = .init(s.a);
+    for (s.versions.items) |v| {
+        if (!v.done or v == s.init) continue;
+        const sig = try g.signature(v, try std.fmt.allocPrint(s.a, "f{d}", .{v.id}));
+        try protos.writer.print("static {s};\n", .{sig});
+        try fw.print("static {s} {{\n", .{sig});
+        try g.body(v, fw);
+        try fw.writeAll("}\n");
+    }
+    try fw.print("static {s} {{\n", .{try g.signature(s.init, "cshl_init")});
+    try g.body(s.init, fw);
+    try fw.writeAll("}\n");
+
+    try fw.writeAll("int main(int argc, char **argv) {\n  (void)argc; (void)argv;\n");
+    const p = s.program.?;
+    const pt = State.deref(p.T);
+    if (s.main) |m| {
+        if (s.main_self) {
+            try fw.print("  return f{d}(cshl_init(){s});\n}}\n", .{ m.id, if (s.main_args) ", argc, (void *)argv" else "" });
+        } else try fw.print("  cshl_init();\n  return f{d}({s});\n}}\n", .{ m.id, if (s.main_args) "argc, (void *)argv" else "" });
+    } else if (State.known(p)) {
+        try fw.writeAll("  cshl_init();\n");
+        try printKnown(s, p, fw);
+        try fw.writeAll("  return 0;\n}\n");
+    } else {
+        try fw.print("  {s} v = cshl_init();\n", .{try g.ctype(s.init.ret)});
+        if (pt.raw == .bool and !s.isPtr(pt)) {
+            try fw.writeAll("  puts(v ? \"true\" : \"false\");\n");
+        } else if (s.isPtr(pt)) {
+            try fw.writeAll("  printf(\"%p\\n\", (void *)v);\n");
+        } else if (State.isSigned(pt)) {
+            try fw.writeAll("  printf(\"%lld\\n\", (long long)v);\n");
+        } else try fw.writeAll("  printf(\"%llu\\n\", (unsigned long long)v);\n");
+        try fw.writeAll("  return 0;\n}\n");
+    }
+
+    try w.writeAll("#include <string.h>\n#include <stdio.h>\n");
+    for (s.includes.items) |inc| {
+        if (inc.len > 0 and (inc[0] == '<' or inc[0] == '"')) try w.print("#include {s}\n", .{inc}) else try w.print("#include <{s}>\n", .{inc});
+    }
+    try w.print("static const unsigned char cshl_rom[{d}] __attribute__((aligned(16))) = {{", .{@max(s.rom.items.len, 1)});
+    for (s.rom.items, 0..) |b, k| try w.print("{s}{d}", .{ if (k == 0) "" else ",", b });
+    if (s.rom.items.len == 0) try w.writeAll("0");
+    try w.writeAll("};\n");
+    try w.writeAll(g.decls.written());
+    try w.writeAll(protos.written());
+    try w.writeAll(funcs.written());
+}
