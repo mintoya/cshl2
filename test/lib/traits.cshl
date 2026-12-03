@@ -1,0 +1,108 @@
+// traits, written in the language: trait Name =~ fn [T as any] type struct{
+// requires; provides } makes Name[T] the place for T's impl. It can be assigned
+// once; after that it gives the impl with the trait's defaults (provides).
+// signature~(A, B) R makes a requirement: a call is tried, and @typeof checks
+// what it gives. Impls are checked against requires once everything is done.
+@using @import @path "bind.cshl";
+@using @import @path "fn.cshl";
+@using @import @path "types.cshl";
+
+// signature~(A, B) R: a predicate on functions: whether f takes an A and a B
+// and gives an R, tried as a call (@typeof doesn't run it)
+def signature =~ fn [a as ast] inline {
+  def inner = @get[a, 1];
+  def zero =~ fn [t as ast] ast '(@zero(`t));
+  def tried = '(f(..`@apply(zero, @get[inner, 0])));
+  '@fn[[f as @any()], @comptime(@bool()),
+    @if[@compiles(@typeof(`tried)), @typeof(`tried) == `@get[inner, 1], 1 != 1]]
+};
+
+// a and b joined, in compile-time storage
+def trait_join =~ fn [a as any, b as any] any {
+  def s = @at(@alloc[@arr[@len(a) + @len(b), uc]]);
+  let i = 0;
+  @loop @if[i < @len(a), { @get[s, i] = @get[a, i]; i = i + 1; @repeat() }];
+  i = 0;
+  @loop @if[i < @len(b), { @get[s, @len(a) + i] = @get[b, i]; i = i + 1; @repeat() }];
+  s
+};
+
+// where T is among the first n keys, or n
+def trait_find =~ fn [keys as @ptr(@arr[64, @type()]), n as int, T as type] @volatile(int) {
+  let i = 0;
+  let r = n;
+  @loop @if[i < n, { @if[@get[@at(keys), i] == T, r = i]; i = i + 1; @repeat() }];
+  r
+};
+
+// the impl I with the defaults from P it doesn't have itself
+def trait_merge =~ fn [I as type, P as type] type {
+  let defs = '([]);
+  let k = 0;
+  @loop @if[@compiles(@fieldname(P, k)), {
+    def n = @fieldname(P, k);
+    @if[@compiles(` '(I.(`@id(n)))) == (1 != 1),
+      defs = '([..`defs, def `@id(n) = @fieldval(P, `k)])];
+    k = k + 1;
+    @repeat()
+  }];
+  ` '@struct{ @using I; ..`defs }
+};
+
+// every impl assigned has what the trait requires, with its signature
+def trait_check =~ fn [keys as @ptr(@arr[64, @type()]), impls as @ptr(@arr[64, @type()]), n as int, desc as any, name as any] @volatile(@comptime(@void())) {
+  let i = 0;
+  @loop @if[i < n, {
+    def T = @get[@at(keys), i];
+    def I = @get[@at(impls), i];
+    @if[I != @zero(type), {
+      def R = desc(T).requires;
+      let k = 0;
+      @loop @if[@compiles(@fieldname(R, k)), {
+        def m = @fieldname(R, k);
+        @if[@compiles(` '(I.(`@id(m)))) == (1 != 1),
+          @compileerror(trait_join(trait_join(@ast_string(name), " needs "), m))];
+        @if[@fieldval(R, k)(` '(I.(`@id(m)))) == (1 != 1),
+          @compileerror(trait_join(trait_join(trait_join(@ast_string(name), "'s "), m), " doesn't have the signature the trait requires"))];
+        k = k + 1;
+        @repeat()
+      }];
+    }];
+    i = i + 1;
+    @repeat()
+  }];
+};
+
+// trait Name = fn [T as any] type struct{ requires; provides }: Name[T] is
+// where T's impl goes, assignable until it's assigned; after that it's the
+// impl with the trait's defaults
+def trait =~ fn [a as ast] inline {
+  def name = @get[a, 1];
+  def keys = @gensym(keys);
+  def impls = @gensym(impls);
+  def count = @gensym(count);
+  def desc = @gensym(desc);
+  '@unfold[
+    @bind[`desc, `@get[a, 2]],
+    @bind[`keys, @at@alloc[@arr[64, @type()]]],
+    @bind[`impls, @at@alloc[@arr[64, @type()]]],
+    @bind[`count, @at@where(0)],
+    @bind[`name, @fn[[T as @type()], @refT(@any()), {
+      def k = trait_find(@where `keys, `count, T);
+      @if[k == `count, { @get[`keys, k] = T; `count = `count + 1; }];
+      @if[@get[`impls, k] == @zero(@type()),
+        @get[`impls, k],
+        trait_merge(@get[`impls, k], (`desc)(T).provides) as @refT(@const(@type()))]
+    }]],
+    @whendone{ trait_check(@where `keys, @where `impls, `count, `desc, '`name) }
+  ]
+};
+
+@struct{
+  def signature = signature;
+  def trait = trait;
+  def trait_find = trait_find;
+  def trait_merge = trait_merge;
+  def trait_check = trait_check;
+  def trait_join = trait_join;
+}

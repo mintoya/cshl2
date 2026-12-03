@@ -1,0 +1,11 @@
+// error: doesn't have the signature the trait requires
+@using @import @path "lib/bind.cshl";
+@using @import @path "lib/fn.cshl";
+@using @import @path "lib/types.cshl";
+@using @import @path "lib/traits.cshl";
+trait Equality =~ fn [T as any] type @struct{
+  def requires =~ @struct{ def eq =~ signature~(T,T)bool; };
+  def provides =~ @struct{};
+};
+Equality[bool] = @struct{ def eq =~ fn [a as bool] bool a; };
+1 == 1

@@ -1,0 +1,11 @@
+// error: Equality needs eq
+@using @import @path "lib/bind.cshl";
+@using @import @path "lib/fn.cshl";
+@using @import @path "lib/types.cshl";
+@using @import @path "lib/traits.cshl";
+trait Equality =~ fn [T as any] type @struct{
+  def requires =~ @struct{ def eq =~ signature~(T,T)bool; };
+  def provides =~ @struct{};
+};
+Equality[bool] = @struct{ def same =~ fn [a as bool, b as bool] bool a == b; };
+1 == 1

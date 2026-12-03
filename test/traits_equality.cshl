@@ -1,0 +1,22 @@
+@using @import @path "lib/bind.cshl";
+@using @import @path "lib/fn.cshl";
+@using @import @path "lib/types.cshl";
+@using @import @path "lib/traits.cshl";
+
+trait Equality =~ fn [T as any] type @struct{
+  def requires =~ @struct{
+    def eq =~ signature~(T,T)bool;
+  };
+  def provides =~ @struct{
+    def ne =~ fn [a as T, b as T] bool ~ Equality[T].eq(a, b) == (1 != 1);
+  };
+};
+
+Equality[bool] = @struct{
+  def eq =~ fn [self as bool, other as bool] bool
+    self == other;
+};
+
+let x = (1 == 1);
+(Equality[bool].eq(x, 1 == 1)) and Equality[bool].ne(x, 1 != 1)
+  and (Equality[bool].eq(x, 1 != 1) == (1 != 1))
