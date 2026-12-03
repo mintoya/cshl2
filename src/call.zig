@@ -83,6 +83,7 @@ fn noArg(self: *State, pt: Type, v: Val) bool {
 pub fn startCall(self: *State, i: usize, func: *Function, args: []const Arg, outline: bool) Error!void {
     const f = self.fr(i);
     const callee = try self.newScope(func.scope, .func, func.scope.dir);
+    callee.seen = func.seq;
     const st = try self.new(CallSt, .{
         .func = func,
         .args = args,
@@ -265,6 +266,7 @@ pub fn stCall(self: *State, i: usize) Error!void {
             try func.versions.put(self.a, st.key, ver);
             st.ver = ver;
             const vs = try self.newScope(func.scope, .func, func.scope.dir);
+            vs.seen = func.seq;
             vs.ret = R;
             var argi: u8 = 0;
             for (func.params, st.ptypes.items, st.pvals.items) |p, pt, v| {

@@ -55,6 +55,8 @@ pub const Function = struct {
     body: Ast,
     scope: *Scope,
     loc: ?SrcRef,
+    /// when it was made: an @unbind after this doesn't hide a name from it
+    seq: u64 = 0,
     cache: std.StringHashMapUnmanaged(Val) = .empty,
     versions: std.StringHashMapUnmanaged(*Version) = .empty,
 };
@@ -79,6 +81,10 @@ pub const Scope = struct {
     this: ?TypeIdx = null,
     ret: ?Type = null,
     dir: []const u8,
+    /// a function's scope: when the function was made
+    seen: ?u64 = null,
+    /// names @unbind hid here, when, and what they were
+    hidden: std.StringHashMapUnmanaged(struct { seq: u64, val: Val }) = .empty,
     pub const Kind = enum { root, file, block, func, structure };
 };
 
@@ -186,6 +192,8 @@ pub const State = struct {
     whendone: List(struct { node: Ast, scope: *Scope }) = .empty,
     diag: Diag = .{},
     serial: u32 = 0,
+    /// orders functions being made and names being unbound
+    seq: u64 = 0,
     init: *Version = undefined,
     plain_decor: types.DecorIdx = 0,
     unwind: ?u32 = null,
@@ -671,9 +679,19 @@ pub const State = struct {
     pub fn child(self: *State, s: *Scope, kind: Scope.Kind) Error!*Scope {
         return self.newScope(s, kind, s.dir);
     }
+    /// what name is bound to from s. a name hidden by @unbind is hidden from
+    /// functions made after the @unbind, not from the ones made before it
     pub fn find(s: *Scope, name: []const u8) ??Val {
+        var seen: ?u64 = null;
         var it: ?*Scope = s;
-        while (it) |sc| : (it = sc.parent) if (sc.names.get(name)) |v| return v;
+        while (it) |sc| : (it = sc.parent) {
+            if (sc.names.get(name)) |v| {
+                if (v != null) return v;
+                if (seen) |t| if (sc.hidden.get(name)) |h| if (h.seq > t) return h.val;
+                return @as(?Val, null);
+            }
+            if (seen == null) seen = sc.seen;
+        }
         return null;
     }
     pub fn lookup(self: *State, s: *Scope, name: []const u8, at: ?SrcRef) Error!Val {
@@ -1023,7 +1041,9 @@ pub const State = struct {
                     .body = args[2],
                     .scope = f.scope,
                     .loc = at,
+                    .seq = self.seq + 1,
                 });
+                self.seq += 1;
                 try self.functions.append(self.a, func);
                 return self.finish(i, try self.fnVal(func.id));
             },
