@@ -62,7 +62,8 @@ fn underTypeof(self: *State, i: usize) bool {
         k -= 1;
         const g = self.fr(k);
         if (g.tag == .compiles and g.p.comp.typeof) return true;
-        if (g.tag == .call and g.step == 4 and g.p.call.mode != .inl) return false;
+        // a body that has to run, or a signature being worked out
+        if (g.tag == .call and !(g.step == 4 and g.p.call.mode == .inl)) return false;
         if (g.tag == .strct or g.tag == .file or g.tag == .apply or g.tag == .quote) return false;
     }
     return false;
