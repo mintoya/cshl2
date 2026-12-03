@@ -64,7 +64,7 @@
     def T = @get[in,0];
     def assign_dot =~ fn [expr as ast] ast {
       if @ast_stringeq(@get[expr,0],"=") ({},
-        @compileError("expected set statement"));
+        @compileerror("expected set statement"));
       def is_block = (@len[@get[expr,2]] > 1) and @ast_stringeq[@get[@get[expr,2],0],"[]"];
       if is_block (
         '{( (`@id("."))[`res,`@get[expr,1]]) =~cons @typeof( (`@id("."))[`res,`@get[expr,1]]) `@get[expr,2]} ,

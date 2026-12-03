@@ -1,12 +1,12 @@
 @bind[def, @fn[[a as @ast()], @inlineast(), {
-  @if[@ast_stringeq(@get[a, 0], "=") == (0 == 1), @compileError("expected def name = value")];
+  @if[@ast_stringeq(@get[a, 0], "=") == (0 == 1), @compileerror("expected def name = value")];
   '@bind[`(@get[a, 1]), `(@get[a, 2])]
 }]];
 def undef = @fn[[a as @ast()], @inlineast(), {
   '@unbind[`a]
 }];
 def let = @fn[[a as @ast()], @inlineast(), {
-  @if[@ast_stringeq(@get[a, 0], "=") == (0 == 1), @compileError("expected let name = value")];
+  @if[@ast_stringeq(@get[a, 0], "=") == (0 == 1), @compileerror("expected let name = value")];
   '@bind[`@get[a, 1],@at@where(`@get[a, 2])]
 }];
 def discard = @fn[[names as @ast()],@inlineast(),{

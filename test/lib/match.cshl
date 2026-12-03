@@ -1,16 +1,16 @@
 @using @import @path "bind.cshl";
 
 def match = @fn[[a as @ast()], @inlineast(), {
-  @if[@len(a) != 2, @compileError("expected match x [arms]")];
+  @if[@len(a) != 2, @compileerror("expected match x [arms]")];
   def list = @get[a, 1];
-  @if[@ast_stringeq(@get[list, 0], "[]") == (0 == 1), @compileError("expected a [] list of arms")];
+  @if[@ast_stringeq(@get[list, 0], "[]") == (0 == 1), @compileerror("expected a [] list of arms")];
   def src = @gensym(src);
 
-  let fallback = '@compileError("match needs an else arm");
+  let fallback = '@compileerror("match needs an else arm");
   let i = 1;
   @loop @if[i < @len(list), {
     def arm = @get[list, i];
-    @if[@ast_stringeq(@get[arm, 0], "|>") == (0 == 1), @compileError("expected v |> result in a match arm")];
+    @if[@ast_stringeq(@get[arm, 0], "|>") == (0 == 1), @compileerror("expected v |> result in a match arm")];
     @if[@ast_stringeq(@get[arm, 1], "else"), fallback = @get[arm, 2]];
     i = i + 1;
     @repeat()

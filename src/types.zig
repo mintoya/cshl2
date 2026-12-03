@@ -146,6 +146,7 @@ pub const BuiltinTypes = enum(u8) {
     path,
     cinclude,
     cexpr,
+    c, // () C's global names: @c().name as T reads the C variable `name` as a T (a place, so it can be assigned); @c().name(T, ..args) calls `name(args)` giving a T. emitted by name, so a macro used like a name or a call works; runtime only
     @"+",
     @"-",
     @"*",
