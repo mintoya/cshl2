@@ -1,0 +1,6 @@
+// error: that type isn't one of this sum's
+@using @import @path "lib/bind.cshl";
+@using @import @path "lib/fn.cshl";
+@using @import @path "lib/types.cshl";
+@using @import @path "lib/sum.cshl";
+(ii or ul).of(5 as uc)

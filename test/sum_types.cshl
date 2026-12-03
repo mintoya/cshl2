@@ -1,0 +1,14 @@
+// a sum's members are a set: order and repeats don't make another type
+@using @import @path "lib/bind.cshl";
+@using @import @path "lib/fn.cshl";
+@using @import @path "lib/types.cshl";
+@using @import @path "lib/sum.cshl";
+((ii or ul) == (ul or ii))
+  and ((ii or ii) == ii)
+  and (((ii or ul) or uc) == (ii or (ul or uc)))
+  and (?(?(ii)) == ?(ii))
+  and (?(ii) != ii)
+  and (?(ii or ul) == (?(ii) or ?(ul)))
+  and (@wherefrom(ii or ul) == sum)
+  and ((uc or ui or ul or ull or us or ii) == (ii or us or ull or ul or ui or uc))
+  and ((ii or ul or ii or uc or ul) == (uc or ii or ul))

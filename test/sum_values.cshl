@@ -1,0 +1,14 @@
+// a sum holds one of its members at a time; or is still or for bools
+@using @import @path "lib/bind.cshl";
+@using @import @path "lib/fn.cshl";
+@using @import @path "lib/types.cshl";
+@using @import @path "lib/sum.cshl";
+def S = ii or ull;
+let x = S.of(5 as ii);
+def held = x:is(ii) and (x:is(ull) == (1 != 1)) and (x:get(ii) == (5 as ii));
+x = S.of(7 as ull);
+let maybe = ?(ii).of(null);
+let yes = 1 == 1;
+held and x:is(ull) and (x:get(ull) == (7 as ull))
+  and maybe:is(null_t) and (yes or (1 != 1))
+  and (@sizeof(S) == (2 * @sizeof(ull)))
