@@ -23,6 +23,7 @@ pub const TypeIdx = enum(u32) {
     ulonglong,
     //
     builtin,
+    Fn,
     _,
     pub const cintTypes = enum(u8) {
         schar,
@@ -43,6 +44,7 @@ pub const TypeIdx = enum(u32) {
         inlineast,
         any,
         int,
+        Fn,
     };
     pub fn get_cint(this: Self) ?cintTypes {
         const fields = @typeInfo(cintTypes).@"enum".field_names;
@@ -89,6 +91,7 @@ pub const BuiltinTypes = enum(u8) {
     restrict, // (T) restrict verison of type T
     @"struct", // (B) creates namespace for  B, whatever is boudn to a referance becomes a runtime sized member of result type, otherwise, it's a compile time member, see @bind and bind.cshl
     this, // () within a struct, refers to the  type being created
+    Fn, // () type of all functions, signature cannot be determined until it's called
     opaqueType, // (str) type of a c type with the name str
     @"fn", // ([..params],R,body) a function; params are `name as T`. if R is comptime it's cached and doesnt run if the args match, if R is volatile , it always runs, useful for things like compile time maps of type to something else
     returntype, //()  type of currrent function's result, not allowed  for a function that retuns any (as that is circular dependancy)
@@ -113,7 +116,7 @@ pub const BuiltinTypes = enum(u8) {
     apply,
     gensym, // (id) generates ast that is an identifer based on id and something else
     id, // (str) generatie ast identifer of the string
-    compileError, // (str) generate compiel error who's content is str
+    compileerror, // (str) generate compiel error who's content is str
     compiles, // (B) check if what's passed in
     log,
     typeof,
@@ -126,14 +129,15 @@ pub const BuiltinTypes = enum(u8) {
     fieldtype,
     //
     isptr,
-    isarray, // (T or value) whether it is an @arr[N, T] (not a pointer to one)
-    isstruct, // (T or value) whether it is a @struct (not a pointer to one)
-    isfnptr, // (T or value) whether it is a @fnptr (not a pointer to one)
+    isarray, // (T) whether it is an @arr[N, T] (not a pointer to one)
+    isstruct, // (T) whether it is a @struct (not a pointer to one)
+    isfnptr, // (T) whether it is a @fnptr (not a pointer to one)
     isreferance,
     isconst,
     isvolatile,
     isrestrict,
     iscomptime,
+    wherefrom, // (T) function that emitted this struct type, only works for cached versions
     //
     import,
     using,
@@ -202,7 +206,6 @@ test "Decor len and toSlice" {
     try std.testing.expectEqual(@as(usize, 3), d[0].toSlice().len);
     try std.testing.expect(d[1].toSlice()[0].@"volatile");
 }
-pub const DecorIdx = u30;
 pub const DecorMap = struct {
     map: std.ArrayHashMapUnmanaged(
         []const Decor,
@@ -283,6 +286,7 @@ pub const Layout = struct {
         return .{ .size = @sizeOf(t), .alignment = @alignOf(t) };
     }
 };
+pub const DecorIdx = u30;
 pub const Type = struct {
     raw: TypeIdx,
     decorators: packed struct {
@@ -313,10 +317,10 @@ pub const Type = struct {
             .builtin => .of(BuiltinTypes),
             .type => .of(Type),
             .inlineast, .ast => .of(@import("ast.zig").Ast),
+            .Fn => .of(FunctionHandle),
             .any => return error.NoLayout,
             _ => switch (types.get(self.raw)) {
                 .fnptr, .@"struct", .arr, .@"opaque" => try types.cachedLayout(self.raw),
-                .@"fn" => .of(FunctionHandle),
             },
         };
     }
@@ -335,7 +339,6 @@ pub const TypeMap = struct {
     };
     pub const Entry = union(enum) {
         @"struct": []const StructMember,
-        @"fn": []const Type,
         fnptr: []const Type,
         arr: struct { len: u64, elem: Type },
         /// a C type known only by its name
@@ -348,7 +351,6 @@ pub const TypeMap = struct {
     pub fn deinit(self: *Self, alloc: std.mem.Allocator) void {
         for (self.entries.items) |e| switch (e[0]) {
             .@"struct" => |members| alloc.free(members),
-            .@"fn" => |members| alloc.free(members),
             .fnptr => |members| alloc.free(members),
             .@"opaque" => |name| alloc.free(name),
             .arr => {},
@@ -377,7 +379,6 @@ pub const TypeMap = struct {
     fn owned(alloc: std.mem.Allocator, entry: Entry) !Entry {
         return switch (entry) {
             .@"struct" => |members| .{ .@"struct" = try alloc.dupe(StructMember, members) },
-            .@"fn" => |members| .{ .@"fn" = try alloc.dupe(Type, members) },
             .fnptr => |members| .{ .fnptr = try alloc.dupe(Type, members) },
             .@"opaque" => |name| .{ .@"opaque" = try alloc.dupe(u8, name) },
             .arr => entry,
@@ -385,7 +386,6 @@ pub const TypeMap = struct {
     }
     fn entryLayout(entry: Entry, decors: *const DecorMap, types: *const TypeMap) Type.LayoutError!Layout {
         return switch (entry) {
-            .@"fn" => .of(FunctionHandle),
             .fnptr => .of(*fn () callconv(.c) void),
             .@"struct" => |members| structLayout(members, decors, types),
             .@"opaque" => error.NoLayout,
@@ -436,10 +436,6 @@ test "layout" {
     known_int.decorators.@"comptime" = true;
 
     // a function is the compiler's representation of one; a function pointer is an address
-    const f = try t.add(std.testing.allocator, &m, .{ .@"fn" = &.{ int, int } });
-    const function: Type = .{ .raw = f, .decorators = .{ .@"comptime" = false, .@"&" = false, .decor = @intCast(plain) } };
-    try std.testing.expectEqual(@sizeOf(FunctionHandle), (try function.layout(&m, &t)).size);
-    try std.testing.expect(t.get(f) == .@"fn");
     const p = try t.add(std.testing.allocator, &m, .{ .fnptr = &.{ int, int } });
     const fnptr: Type = .{ .raw = p, .decorators = .{ .@"comptime" = false, .@"&" = false, .decor = @intCast(plain) } };
     try std.testing.expectEqual(@sizeOf(*const fn () callconv(.c) void), (try fnptr.layout(&m, &t)).size);
@@ -458,7 +454,6 @@ test "layout" {
     const l = (try st.layout(&m, &t));
     try std.testing.expectEqual(@sizeOf(Expected), l.size);
     try std.testing.expectEqual(@alignOf(Expected), l.alignment);
-    try std.testing.expectEqual(f, @as(TypeIdx, @fromBackingInt(@intCast(@backingInt(TypeIdx.builtin) + 1))));
 }
 
 pub const Value = struct { T: Type, mem: [*]u8 };
