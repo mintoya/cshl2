@@ -243,10 +243,6 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             for (vs) |v| std.debug.print("{f}\n", .{fmt.fmtV(self, v)});
             return self.finish(i, try self.voidVal());
         },
-        .typeof => {
-            try want(self, vs, 1, b, at);
-            return self.finish(i, try self.typeVal(deref(vs[0].T)));
-        },
         .sizeof, .alignof => {
             try want(self, vs, 1, b, at);
             const t = if (deref(vs[0].T).raw == .type) try self.typeOf(vs[0], at) else deref(vs[0].T);

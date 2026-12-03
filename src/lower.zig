@@ -129,7 +129,8 @@ pub const StructSt = struct { idx: TypeIdx, items: []const Ast, i: usize = 0, co
 /// a struct's block, kept when a field is made at runtime: x() runs it again
 pub const StructSrc = struct { items: []const Ast, scope: *Scope };
 pub const FileSt = struct { path: []const u8, items: []const Ast, i: usize = 0 };
-pub const CompSt = struct { ir_len: usize, regs_len: usize, rt_depth: u32, loops: u32 };
+/// @compiles, and @typeof: what's evaluated leaves no runtime code
+pub const CompSt = struct { ir_len: usize, regs_len: usize, rt_depth: u32, loops: u32, arg: Ast, typeof: bool = false };
 pub const ApplySt = struct { f: Val, items: []const Ast, out: List(Ast) = .empty, k: usize = 1 };
 pub const BargsSt = struct { b: B, args: []const Ast, syntax: u32 = 0, k: usize = 0 };
 pub const MethodSt = struct { name: []const u8, args: []const Ast };
@@ -723,7 +724,7 @@ pub const State = struct {
             if (f.tag == .call and f.p.call.mode == .ver and f.p.call.vscope != null and !f.p.call.ver.?.done)
                 _ = f.p.call.func.versions.remove(f.p.call.key);
             if (f.tag == .strct) _ = self.building.remove(f.p.strct.idx);
-            if (f.tag == .compiles) {
+            if (f.tag == .compiles and !f.p.comp.typeof) {
                 const st = f.p.comp;
                 if (f.cx) |ver| {
                     ver.ir.items.len = st.ir_len;
@@ -1061,13 +1062,15 @@ pub const State = struct {
                 try self.whendone.append(self.a, .{ .node = args[0], .scope = f.scope });
                 return self.finish(i, try self.voidVal());
             },
-            .compiles => {
-                if (args.len != 1) return self.fail(at, "@compiles takes one expression", .{});
+            .compiles, .typeof => {
+                if (args.len != 1) return self.fail(at, "@{s} takes one expression", .{@tagName(b)});
                 const st = try self.new(CompSt, .{
                     .ir_len = if (f.cx) |v| v.ir.items.len else 0,
                     .regs_len = if (f.cx) |v| v.regs.items.len else 0,
                     .rt_depth = if (f.cx) |v| v.rt_depth else 0,
                     .loops = if (f.cx) |v| v.loops else 0,
+                    .arg = args[0],
+                    .typeof = b == .typeof,
                 });
                 self.become(i, .compiles, .{ .comp = st });
             },
@@ -1420,14 +1423,16 @@ pub const State = struct {
         switch (f.step) {
             0 => {
                 f.step = 1;
-                return self.pushEval(f.node.call[1], try self.child(f.scope, .block), f.cx);
+                return self.pushEval(f.p.comp.arg, try self.child(f.scope, .block), f.cx);
             },
             else => {
                 const st = f.p.comp;
+                const v = self.pop();
                 if (f.cx) |ver| {
                     ver.ir.items.len = st.ir_len;
                     ver.regs.items.len = st.regs_len;
                 }
+                if (st.typeof) return self.finish(i, try self.typeVal(deref(v.T)));
                 return self.finish(i, try self.boolVal(true));
             },
         }
