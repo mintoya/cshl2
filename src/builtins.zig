@@ -246,10 +246,7 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
         .sizeof, .alignof => {
             try want(self, vs, 1, b, at);
             const t = if (deref(vs[0].T).raw == .type) try self.typeOf(vs[0], at) else deref(vs[0].T);
-            // a compile-time-only value has storage too: its size is the layout's
-            var u = t;
-            u.decorators.@"comptime" = false;
-            const l = try self.layout(u);
+            const l = try self.layout(t);
             return self.finish(i, try self.intOf(if (b == .sizeof) l.size else l.alignment));
         },
         .offsetof => {
