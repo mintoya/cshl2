@@ -54,6 +54,20 @@ const BargsSt = lower.BargsSt;
 const FileSt = lower.FileSt;
 const MethodSt = lower.MethodSt;
 
+/// whether the call at i is part of an expression @typeof is looking at, and
+/// not of a body that has to run for it (a macro's, a compile-time one's)
+fn underTypeof(self: *State, i: usize) bool {
+    var k = i;
+    while (k > 0) {
+        k -= 1;
+        const g = self.fr(k);
+        if (g.tag == .compiles and g.p.comp.typeof) return true;
+        if (g.tag == .call and g.step == 4 and g.p.call.mode != .inl) return false;
+        if (g.tag == .strct or g.tag == .file or g.tag == .apply or g.tag == .quote) return false;
+    }
+    return false;
+}
+
 /// a parameter known while compiling: an @any() one by what it was given
 fn ctParam(self: *State, pt: Type, v: Val) bool {
     if (pt.raw == .any) return self.isCt(v.T);
@@ -206,13 +220,15 @@ pub fn stCall(self: *State, i: usize) Error!void {
                 f.step = 4;
                 return self.pushEval(func.body, st.callee, st.ccx);
             }
+            // in @typeof, a function's type is its result type: it doesn't run
+            if (st.sig == null and !st.program and underTypeof(self, i)) return self.finish(i, try self.newKnown(R));
             if (self.isCt(R) or (ret_raw == .void and !self.isPtr(R) and st.ccx == null)) {
                 st.mode = .ct;
                 for (st.pvals.items) |v| if (!known(v)) return self.fail(at, "this function runs while compiling: its arguments have to be known", .{});
                 const vol = self.levels(R)[0].@"volatile" or (ret_raw == .void and !R.decorators.@"comptime");
                 if (!vol) {
                     st.key = try keyOf(self, st);
-                    if (func.cache.get(st.key)) |hit| return self.finish(i, try ops.copy(self, null, hit, at));
+                    if (func.cache.get(st.key)) |hit| return self.finish(i, if (R.decorators.@"&") hit else try ops.copy(self, null, hit, at));
                 }
                 st.made = self.types.entries.items.len;
                 f.step = 4;
@@ -294,6 +310,8 @@ pub fn stCall(self: *State, i: usize) Error!void {
                         if (isUser(t.raw) and n - (@intFromEnum(TypeIdx.Fn) + 1) >= st.made and !self.wherefrom.contains(t.raw))
                             try self.wherefrom.put(self.a, t.raw, func.id);
                     }
+                    // a reference stays one: what it refers to is the result
+                    if (st.R.decorators.@"&") return self.finish(i, r);
                     return self.finish(i, try ops.copy(self, null, r, at));
                 },
                 .interp => return self.finish(i, try ops.convert(self, null, v, st.R, at)),

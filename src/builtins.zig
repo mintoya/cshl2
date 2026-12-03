@@ -56,6 +56,12 @@ pub fn want(self: *State, vs: []const Val, n: usize, b: B, at: ?SrcRef) Error!vo
     if (vs.len != n) return self.fail(at, "@{s} takes {d} argument{s}, not {d}", .{ @tagName(b), n, if (n == 1) "" else "s", vs.len });
 }
 
+/// a member's name: a name, or one in parentheses, x.(name)
+fn memberName(x: Ast) Ast {
+    if (x == .call and x.call.len == 2 and isId(x.call[0], "[]")) return x.call[1];
+    return x;
+}
+
 pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
     const f = self.fr(i);
     const at = srcOf(f.node);
@@ -386,13 +392,13 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
         },
         .@"." => {
             try want(self, vs, 2, b, at);
-            const x = try self.astOf(vs[1], at);
+            const x = memberName(try self.astOf(vs[1], at));
             if (x != .id) return self.fail(at, "expected a member name, got {f}", .{x});
             return self.finish(i, try ops.dot(self, cx, vs[0], x.id.gets(), at));
         },
         .@":" => {
             try want(self, vs, 2, b, at);
-            const x = try self.astOf(vs[1], at);
+            const x = memberName(try self.astOf(vs[1], at));
             if (x != .id) return self.fail(at, "expected a member name, got {f}", .{x});
             const t = deref(vs[0].T);
             const m = (try self.member(t, x.id.gets())) orelse return self.fail(at, "{f} has no member {s}", .{ fmt.fmtT(self, t), x.id.gets() });

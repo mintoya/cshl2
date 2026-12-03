@@ -301,7 +301,25 @@ pub const State = struct {
         if (t.decorators.@"comptime") return true;
         if (t.raw.get_comptime() != null) return true;
         if (self.isPtr(t)) return false;
+        // an array of what's only known while compiling is too
+        if (self.entry(t)) |e| if (e == .arr) return self.isCt(e.arr.elem);
         return false;
+    }
+    /// the runtime type of a known compile-time value: itself, with the
+    /// comptime taken off it and an array's items
+    pub fn rtType(self: *State, t: Type) Error!Type {
+        var r = t;
+        if (r.raw.get_comptime() != null) return r;
+        r.decorators.@"comptime" = false;
+        if (!self.isPtr(r)) if (self.entry(r)) |e| if (e == .arr) {
+            const elem = try self.rtType(e.arr.elem);
+            if (!teq(elem, e.arr.elem)) {
+                var a = try self.arrOf(e.arr.len, elem);
+                a.decorators = r.decorators;
+                return a;
+            }
+        };
+        return r;
     }
     pub fn isUser(t: TypeIdx) bool {
         return @intFromEnum(t) > @intFromEnum(TypeIdx.Fn);
@@ -588,8 +606,7 @@ pub const State = struct {
             },
             .mem => |m| {
                 // a known compile-time value is a constant at runtime
-                var rt = t;
-                if (rt.raw.get_comptime() == null) rt.decorators.@"comptime" = false;
+                const rt = try self.rtType(t);
                 try self.checkRuntime(rt, at);
                 if (self.isPtr(t) and readPtr(v) != 0)
                     return self.fail(at, "a compile-time address can't be used at runtime", .{});
