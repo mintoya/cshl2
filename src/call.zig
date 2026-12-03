@@ -54,10 +54,15 @@ const BargsSt = lower.BargsSt;
 const FileSt = lower.FileSt;
 const MethodSt = lower.MethodSt;
 
+/// a parameter known while compiling: an @any() one by what it was given
+fn ctParam(self: *State, pt: Type, v: Val) bool {
+    if (pt.raw == .any) return self.isCt(v.T);
+    return self.isCt(pt);
+}
 /// a parameter that isn't a C argument: compile time, or void
 fn noArg(self: *State, pt: Type, v: Val) bool {
     const t = deref(v.T);
-    return self.isCt(pt) or (pt.raw == .any and self.isCt(v.T)) or (t.raw == .void and !self.isPtr(t));
+    return ctParam(self, pt, v) or (t.raw == .void and !self.isPtr(t));
 }
 
 pub fn startCall(self: *State, i: usize, func: *Function, args: []const Arg, outline: bool) Error!void {
@@ -82,7 +87,7 @@ pub fn isBareAst(self: *State, t: Type) bool {
 pub fn keyOf(self: *State, st: *CallSt) Error![]const u8 {
     var k: List(u8) = .empty;
     for (st.pvals.items, st.ptypes.items) |v, pt| {
-        if (self.isCt(pt) or (pt.raw == .any and self.isCt(v.T))) {
+        if (ctParam(self, pt, v)) {
             try keyVal(self, &k, v);
         } else {
             const t = if (pt.raw == .any) deref(v.T) else pt;

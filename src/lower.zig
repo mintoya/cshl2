@@ -1365,7 +1365,7 @@ pub const State = struct {
                 try ms.append(self.a, .{ .type = t, .value = try self.mem(try self.size(t)), .name = e.key_ptr.*, .field = true });
                 continue;
             }
-            if (field and t.raw == .any) return self.fail(at, "a field can't be @any()", .{});
+            if (field and t.raw == .any and !self.isPtr(t)) return self.fail(at, "a field can't be @any()", .{});
             if (field and !self.isPtr(t) and self.building.contains(t.raw)) return self.fail(at, "that struct is still being defined", .{});
             if (field and (t.raw.get_comptime() != null)) t.decorators.@"comptime" = true;
             const n = try self.size(t);
