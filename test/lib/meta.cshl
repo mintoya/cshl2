@@ -6,8 +6,8 @@
   def defer   = @defer;
   def repeat  = @repeat;
   def struct  = @struct;
-  def true    = (1 == 1);
-  def false   = (1 != 1);
+  def true    = (1 == 1) as @bool();
+  def false   = (1 != 1) as @bool();
   def typeof  = @typeof;
   def sizeof  = @sizeof;
   def ptr       = @ptr;
@@ -44,8 +44,6 @@
     rest = @get[rest,1];
     def ret = @get[rest,0];
     def body = @get[rest,1];
-    // each capture: a field the constructor makes from the outside value, and
-    // the same name in () for that field
     def field  =~ fn [x as ast] ast '(let `x = `x);
     def unpack =~ fn [x as ast] ast '(def `x = this.`x);
     '{
@@ -53,13 +51,11 @@
         def Self = @this();
         ..`(@apply[field, caps]);
         `'@bind[`@id("()"),@fn[[this as Self,..`args],`ret,{
-          // assignments from struct
           ..`(@apply[unpack, caps]);
           undef this;
           `body
         }]];
       };
-      // the captures are assigned by its constructor, here
       resultT()
     }
   };

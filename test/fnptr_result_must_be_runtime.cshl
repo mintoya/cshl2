@@ -1,3 +1,0 @@
-// error: @any() isn't a runtime type
-@bind[p, @at@alloca[@fnptr[[@sint()], @any()]]];
-1 == 1

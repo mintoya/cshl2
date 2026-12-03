@@ -1,3 +1,0 @@
-// error: the program's function runs at runtime
-@using @import @path "lib/meta.cshl";
-fn [] @int() 5

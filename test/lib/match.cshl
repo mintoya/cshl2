@@ -1,15 +1,11 @@
-// match x [v |> result, ..., else |> result]: the result of the first arm
-// whose v equals x, or the else arm's. x is evaluated once.
 @using @import @path "bind.cshl";
 
-// the expansion of a match, from its syntax: `x [arms]`
 def match = @fn[[a as @ast()], @inlineast(), {
   @if[@len(a) != 2, @compileError("expected match x [arms]")];
   def list = @get[a, 1];
   @if[@ast_stringeq(@get[list, 0], "[]") == (0 == 1), @compileError("expected a [] list of arms")];
   def src = @gensym(src);
 
-  // the else arm, wherever it is
   let fallback = '@compileError("match needs an else arm");
   let i = 1;
   @loop @if[i < @len(list), {
@@ -20,7 +16,6 @@ def match = @fn[[a as @ast()], @inlineast(), {
     @repeat()
   }];
 
-  // the other arms, last first, each around the ones after it
   let rest = fallback;
   i = @len(list) - 1;
   @loop @if[i > 0, {

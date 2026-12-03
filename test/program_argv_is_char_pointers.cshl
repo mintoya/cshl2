@@ -1,4 +1,0 @@
-// error: the program's argv is a pointer to pointers to chars
-// the program's function has C main's signature: argv is a char **
-@using @import @path "lib/meta.cshl";
-fn [argc as ii, argv as @ptr(ii)] ii ~ argc

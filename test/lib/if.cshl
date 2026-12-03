@@ -2,6 +2,8 @@
 @using @import @path "fn.cshl";
 
 @struct {
-  def if =~ fn [a as @ast()] @inlineast()
-    '@if[`@get[a,0],..`@get[a,1]];
+  def if =~ fn [a as @ast()] @inlineast() 
+    @if[@len[a] != 2,
+      '@compileerror(""),
+      '@if[`@get[a,0],..`@get[a,1]]];
 }

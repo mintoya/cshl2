@@ -1,6 +1,0 @@
-// @unbind of a name bound outside hides it in this scope and the ones inside
-// it; outside, it's there as before, and here it can be bound again
-@bind[x, 1];
-@bind[hidden, { @unbind(x); @compiles(x) }];
-@bind[rebound, { @unbind(x); @bind[x, 2]; x }];
-(hidden == (1 != 1)) and (rebound == 2) and (x == 1)

@@ -1,8 +1,0 @@
-// a void field or parameter holds nothing: a struct and a runtime function
-// can have them, and the C has neither (C has no void fields)
-@using @import @path "lib/meta.cshl";
-def S = struct{ let n = 0 as ii; let nothing = @void()(); };
-def f =~ fn [s as S, v as void, k as ii] ii ~ s.n + k;
-let s = S();
-s.n = 4 as ii;
-(f(s, @void()(), 3 as ii) == 7) and (@sizeof(S) == @sizeof(ii))

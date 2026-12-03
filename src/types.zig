@@ -345,7 +345,7 @@ pub const TypeMap = struct {
         @"opaque": []const u8,
     };
 
-    const first: u32 = @backingInt(TypeIdx.builtin) + 1;
+    const first: u32 = @backingInt(TypeIdx.Fn) + 1;
     entries: List(struct { Entry, Type.LayoutError!Layout }) = .empty,
     pub const empty: Self = .{};
     pub fn deinit(self: *Self, alloc: std.mem.Allocator) void {
@@ -369,7 +369,6 @@ pub const TypeMap = struct {
         const new = try owned(alloc, entry);
         switch (self.entries.items[i][0]) {
             .@"struct" => |members| alloc.free(members),
-            .@"fn" => |members| alloc.free(members),
             .fnptr => |members| alloc.free(members),
             .@"opaque" => |name| alloc.free(name),
             .arr => {},

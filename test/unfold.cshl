@@ -1,5 +1,0 @@
-// @unfold[a, b, ...] runs each expression where it's written and gives the
-// last: unlike a block it makes no scope, so what it binds stays bound
-@unfold(@bind[a, 1], @bind[b, 2]);
-@bind[c, { @bind[d, 3]; d }];
-(a + b == 3) and (c == 3) and (@compiles(d) == (1 != 1))

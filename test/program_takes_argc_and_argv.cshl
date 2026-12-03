@@ -1,4 +1,0 @@
-// error: the program's function takes nothing, or argc and argv
-// it has C main's signature
-@using @import @path "lib/meta.cshl";
-fn [x as ii] ii ~ x

@@ -1,18 +1,13 @@
 // fn [params] ret body: the parameter list, return type and body, spaced
 @using @import @path "bind.cshl";
 def fn = @fn[[a as @ast()], @inlineast(), {
-  def rest = @get[a, 1];
-  '@fn[`(@get[a, 0]), `(@get[rest, 0]), `(@get[rest, 1])]
+  let fail =~ @len[a] != 2;
+  def rest = @if[fail,'(),@get[a, 1]];
+  fail = fail or (@len[rest]!=2);
+  @if[fail,
+    '(@compileerror("")),
+    '@fn[`(@get[a, 0]), `(@get[rest, 0]), `(@get[rest, 1])]]
 }];
-// fn [...] r body
-// (fn (args (r body)))
-
-// a    : (args (r body))
-// a[0]    : args
-// rest : (r body)
-// rest[0] : r
-// rest[1] : body
-// @fn[args,r,body]
 
 @struct{
   def fn = fn;

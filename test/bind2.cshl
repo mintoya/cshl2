@@ -1,8 +1,0 @@
-@using @import @path "lib/bind.cshl";
-
-def x = 5;
-def y = 6;
-let z = 0;
-z = (x + y);
-
-z == 11

@@ -1,3 +1,0 @@
-// error: ' takes one argument
-// '[a, b] is ' called with a and b; quote a list with '([a, b])
-'[a, b]

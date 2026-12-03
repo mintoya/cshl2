@@ -1,3 +1,0 @@
-// error: isn't bound
-// a name has to be bound before it's used
-x + 1

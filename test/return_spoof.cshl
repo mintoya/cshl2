@@ -8,6 +8,7 @@ def using_return =~ fn [body as ast] inline {
  let return_yield  = @gensym(return_yield);
  let loop  = @gensym(loop);
  '{
+    // @bind[] @yielded should be bound to something else here probably
     def return =~ fn [in as ast] inline '{
       `returned= (1==1);
       `return_yield = \`in;
@@ -22,7 +23,7 @@ def using_return =~ fn [body as ast] inline {
     `return_yield 
  }
 };
-(fn [] ill using_return {
+(fn [] ill using_return{
   if (1==0) (
     return 6 as ill,
     return 5 as ill);

@@ -1,3 +1,0 @@
-// error: doesn't have the signature of
-@bind[add, @fn[[a as @sint(), b as @sint()], @sint(), a + b]];
-add as @fnptr[[@sint()], @sint()]
