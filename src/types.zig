@@ -400,7 +400,7 @@ pub const TypeMap = struct {
         var size: usize = 0;
         var alignment: u16 = 1;
         for (members) |m| {
-            if (!m.field or m.type.decorators.@"comptime") continue;
+            if (!m.field) continue;
             const l = (try m.type.layout(decors, types));
             size = std.mem.alignForward(usize, size, l.alignment) + l.size;
             alignment = @max(alignment, l.alignment);
@@ -442,7 +442,8 @@ test "layout" {
     try std.testing.expectEqual(@sizeOf(*const fn () callconv(.c) void), (try fnptr.layout(&m, &t)).size);
     try std.testing.expect(t.get(p) == .fnptr);
 
-    // { char; int; comptime int; fn pointer }: the comptime member takes no space
+    // { char; int; comptime int; fn pointer }: the comptime member takes space
+    // in each value too (a struct holding one is only known while compiling)
     const bytes: [8]u8 = @splat(0);
     const s = try t.add(std.testing.allocator, &m, .{ .@"struct" = &.{
         .{ .type = char, .value = &bytes, .name = "c" },
@@ -451,7 +452,7 @@ test "layout" {
         .{ .type = fnptr, .value = &bytes, .name = "f" },
     } });
     const st: Type = .{ .raw = s, .decorators = .{ .@"comptime" = false, .@"&" = false, .decor = @intCast(plain) } };
-    const Expected = extern struct { c: i8, i: c_int, f: *const fn () callconv(.c) void };
+    const Expected = extern struct { c: i8, i: c_int, n: c_int, f: *const fn () callconv(.c) void };
     const l = (try st.layout(&m, &t));
     try std.testing.expectEqual(@sizeOf(Expected), l.size);
     try std.testing.expectEqual(@alignOf(Expected), l.alignment);

@@ -301,8 +301,14 @@ pub const State = struct {
         if (t.decorators.@"comptime") return true;
         if (t.raw.get_comptime() != null) return true;
         if (self.isPtr(t)) return false;
-        // an array of what's only known while compiling is too
-        if (self.entry(t)) |e| if (e == .arr) return self.isCt(e.arr.elem);
+        // an array or struct holding what's only known while compiling is too
+        if (self.entry(t)) |e| switch (e) {
+            .arr => |a| return self.isCt(a.elem),
+            .@"struct" => |ms| for (ms) |m| {
+                if (m.field and self.isCt(m.type)) return true;
+            },
+            else => {},
+        };
         return false;
     }
     /// the runtime type of a known compile-time value: itself, with the
@@ -398,7 +404,7 @@ pub const State = struct {
         if (e != .@"struct") return null;
         var off: usize = 0;
         for (e.@"struct", 0..) |*m, k| {
-            const counts = m.field and !self.isCt(m.type);
+            const counts = m.field;
             var l: types.Layout = .{ .size = 0, .alignment = 1 };
             if (counts) {
                 l = try self.layout(m.type);
@@ -1373,7 +1379,7 @@ pub const State = struct {
         var it = scope.names.iterator();
         while (it.next()) |e| {
             const v = e.value_ptr.* orelse continue;
-            var t = deref(v.T);
+            const t = deref(v.T);
             const field = v.T.decorators.@"&";
             if (!known(v)) {
                 if (!field) return self.fail(at, "`{s}` is a runtime value: only a field can be made at runtime", .{e.key_ptr.*});
@@ -1384,7 +1390,6 @@ pub const State = struct {
             }
             if (field and t.raw == .any and !self.isPtr(t)) return self.fail(at, "a field can't be @any()", .{});
             if (field and !self.isPtr(t) and self.building.contains(t.raw)) return self.fail(at, "that struct is still being defined", .{});
-            if (field and (t.raw.get_comptime() != null)) t.decorators.@"comptime" = true;
             const n = try self.size(t);
             const bytes = try self.mem(n);
             @memcpy(bytes[0..n], v.loc.mem[0..n]);
@@ -1401,7 +1406,7 @@ pub const State = struct {
         const ms = self.entry(t).?.@"struct";
         var rt = false;
         for (ms) |m| {
-            if (!m.field or self.isCt(m.type)) continue;
+            if (!m.field) continue;
             const b = (scope.names.get(m.name) orelse continue) orelse continue;
             if (!known(b)) {
                 rt = true;
@@ -1414,7 +1419,7 @@ pub const State = struct {
         if (!rt) return k;
         const r = try ops.copy(self, cx, regVal(cx orelse return self.fail(at, "a runtime value can't be used while compiling", .{}), try self.materialize(cx, k, at), t, false), at);
         for (ms) |m| {
-            if (!m.field or self.isCt(m.type)) continue;
+            if (!m.field) continue;
             const b = (scope.names.get(m.name) orelse continue) orelse continue;
             if (known(b)) continue;
             const fl = (try self.member(t, m.name)).?;

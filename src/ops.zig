@@ -144,7 +144,7 @@ pub fn get(self: *State, cx: ?*Version, x: Val, idx: Val, at: ?SrcRef) Error!Val
 
 pub fn memberOf(self: *State, cx: ?*Version, v: ?Val, t: Type, m: Field, at: ?SrcRef) Error!Val {
     const value = Val{ .T = m.T, .loc = .{ .mem = @constCast(m.m.value) } };
-    if (!m.m.field or self.isCt(m.T)) return value;
+    if (!m.m.field) return value;
     const x = v orelse return copy(self, cx, value, at);
     _ = t;
     return self.subVal(cx, x, m.off, m.T, at);
@@ -182,7 +182,7 @@ pub fn construct(self: *State, t: Type, at: ?SrcRef) Error!Val {
     };
     const v = try self.newKnown(deref(t));
     if (self.entry(t)) |e| if (e == .@"struct") for (e.@"struct") |m| {
-        if (!m.field or self.isCt(m.type)) continue;
+        if (!m.field) continue;
         const f = (try self.member(t, m.name)).?;
         @memcpy(v.loc.mem[f.off..][0..try self.size(m.type)], m.value[0..try self.size(m.type)]);
     };
@@ -513,7 +513,7 @@ pub fn eqlVal(self: *State, x: Val, y: Val, t: Type) Error!bool {
         else => blk: {
             if (self.entry(t)) |e| if (e == .@"struct") {
                 for (e.@"struct") |m| {
-                    if (!m.field or self.isCt(m.type)) continue;
+                    if (!m.field) continue;
                     const f = (try self.member(t, m.name)).?;
                     const fx = Val{ .T = m.type, .loc = .{ .mem = x.loc.mem + f.off } };
                     const fy = Val{ .T = m.type, .loc = .{ .mem = y.loc.mem + f.off } };

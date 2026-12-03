@@ -134,7 +134,7 @@ pub const VFmt = struct {
                 for (ms) |m| {
                     if (!m.field) continue;
                     const f = (s.member(t, m.name) catch return) orelse continue;
-                    const fv: Val = if (s.isCt(m.type)) .{ .T = m.type, .loc = .{ .mem = @constCast(m.value) } } else .{ .T = m.type, .loc = .{ .mem = v.loc.mem + f.off } };
+                    const fv: Val = .{ .T = m.type, .loc = .{ .mem = v.loc.mem + f.off } };
                     try w.print("{s}{s} = {f}", .{ if (first) " " else ", ", m.name, fmtV(s, fv) });
                     first = false;
                 }
