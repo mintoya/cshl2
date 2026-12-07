@@ -9,6 +9,7 @@
 @using @import @path "lib.cshl";
 
 
+def una =~ fn [expr as ast] inline '(fn [_ as any] any `expr);
 fn [] ii {
   def fname =~ @where "day2.txt\0" |> _ as @ptr(uc);
   tries(void){
@@ -19,16 +20,14 @@ fn [] ii {
 
     def pattern =~ slice(uc).array @where"roygbv";
     def it = freaditerator.init(handle,slice(uc).array @where @arr[1024,uc]());
-    it |> each ~ _:iterate() |> each {
+    it |> each ~ _:iterate() |> filter_ (una _ != ch"\n") |> each {
       def goal = _;
-      if goal != ch"\n" {
-        forever()
-          |> until_ (
-            cl [goal,next,pattern] (added as ull) bool ~
-              pattern:get((next + added) % pattern.len) == goal)
-          |> each { next = next + 1; };
-        next = next + 1;
-      };
+      forever()
+        |> until_ (
+          cl [goal,next,pattern] (added as ull) bool ~
+            pattern:get((next + added) % pattern.len) == goal)
+        |> each { next = next + 1; };
+      next = next + 1;
     };
 
     try formatint(file.stdout(),next - 1);
