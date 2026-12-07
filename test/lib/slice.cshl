@@ -91,6 +91,20 @@
         res.curr.ptr = self.ptr;
         res
       };
+      def cmp =~ fn [a as Self, b as Self] ii {
+      if a.len != b.len (
+        {a.len <=> b.len},
+        {
+          let result = 0 as ill;
+          let place = 0 as ull;
+          loop if (result == 0) and (place < a.len) ({
+            result = a:get[place] <=> b:get[place];
+            postinc(place,1);
+            @repeat()
+          });
+          result
+        })
+      };
     };
     Iterable[r.iterator] = @struct{
       def next =~ fn [self as @refT(r.iterator)] ?T 

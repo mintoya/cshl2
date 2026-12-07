@@ -1,0 +1,4 @@
+// error: a loop has to be in a function
+@using @import @path "lib/meta.cshl";
+@loop {};
+true

@@ -1,0 +1,62 @@
+@using @import @path "../test/lib/meta.cshl";
+@using @import @path "../test/lib/omap.cshl";
+@using @import @path "../test/lib/slice.cshl";
+@using @import @path "../test/lib/list.cshl";
+@using @import @path "../test/lib/iter.cshl";
+@using @import @path "../test/lib/alloc.cshl";
+@using @import @path "../io.cshl";
+@using @import @path "../test/lib/errors.cshl";
+
+def file = @struct{
+  def stdout =~ fn [] FILEPTR ~ @cexpr[FILEPTR,"stdout"];
+  def stdin  =~ fn [] FILEPTR ~ @cexpr[FILEPTR,"stdin"];
+  def stderr  =~ fn [] FILEPTR ~ @cexpr[FILEPTR,"stderr"];
+  def write  =~ fn [file as FILEPTR, msg as any] any ~
+    fwrite(file,match @typeof(msg) [
+      slice(const uc)       |> {bitcast(slice(uc)) msg},
+      const slice(const uc) |> {bitcast(slice(uc)) msg},
+      slice(uc) |> {msg},
+      else      |> {slice(uc).array @where msg},
+    ]);
+  def error =~ fn [e as err_t] void {
+    write(stderr(),"error: ");
+    write(stderr(),ErrorName(e));
+    write(stderr(),"\n");
+  };
+};
+
+def parseint =~ fn [s as slice(uc)] !ull tries(ull){
+  let result = 0 as ull;
+  s:iterate() |> each 
+    if (_ < ch"0") or (_ > ch"9") 
+      (try Error"NotADigit" ,{
+        result = result * 10;
+        result = result + (( _ as ull) - ( ch"0" as ull));
+      });
+  result
+};
+def formatint =~ fn [file as FILEPTR, i as ull] !void {
+  let buf = @arr[20, uc]();
+  let pos = @len[buf] as ull;
+  let v = i;
+  @loop {
+    pos = pos - 1;
+    @get[buf, pos] = ((v % (10 as ull)) as uc) + ch"0";
+    v = v / (10 as ull);
+    if v != (0 as ull) (@repeat());
+  };
+  def w =~
+    slice(uc).array @where buf 
+    |> _:sub(pos, 20 as ull)
+    |> fwrite(file,_);
+
+  ifas(!void) w:is(err_t) (
+    w:get(err_t),{}
+  )
+};
+
+@struct{
+  def file = file;
+  def parseint = parseint;
+  def formatint = formatint;
+}

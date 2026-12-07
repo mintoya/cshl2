@@ -100,13 +100,8 @@ def carry =~ fn [a as ast] inline {
     )
   }
 };
-def exite =~ fn [msg as any,code as uc] void {
-  @c().fputs(ii,(@where msg) as @ptr(cchar),@cexpr(FILEPTR,"stderr"));
-  @c().exit(void,code);
-};
 
 @struct {
-  def exite = exite;
   def carry = carry;
   def fwrite = fwrite;
   def fread = fread;

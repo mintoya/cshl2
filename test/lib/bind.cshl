@@ -7,7 +7,13 @@ def undef = @fn[[a as @ast()], @inlineast(), {
 }];
 def let = @fn[[a as @ast()], @inlineast(), {
   @if[@ast_stringeq(@get[a, 0], "=") == (0 == 1), @compileerror("expected let name = value")];
-  '@bind[`@get[a, 1],@at@where((`@get[a, 2]) as @any())]
+  // a copy, stripped as `as @any()` strips, but as compile time as it was
+  def v = @gensym(let);
+  '@bind[`@get[a, 1], @at@where({
+    @bind[`v, `@get[a, 2]];
+    `v as @if[@iscomptime(@typeof(`v)),
+      @comptime(@typeof(`v as @any())), @typeof(`v as @any())]
+  })]
 }];
 def discard = @fn[[names as @ast()],@inlineast(),{
   def discarditem  =~ @fn[[name as @ast()],@ast(),

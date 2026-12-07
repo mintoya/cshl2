@@ -56,13 +56,6 @@ const MethodSt = lower.MethodSt;
 
 /// whether the call at i is part of an expression @typeof is looking at, and
 /// not of a body that has to run for it (a macro's, a compile-time one's)
-/// a compile-time call's guard: the one it's inside, or, called under a
-/// runtime branch, everything made before it
-fn ctGuardFor(self: *State, st: *const lower.CallSt) ?u64 {
-    if (self.ctGuard()) |g| return g;
-    if (st.ccx) |v| if (v.rt_depth > 0) return self.alloc_seq;
-    return null;
-}
 
 fn underTypeof(self: *State, i: usize) bool {
     var k = i;
@@ -241,11 +234,15 @@ pub fn stCall(self: *State, i: usize) Error!void {
                 return self.finish(i, try self.newKnown(R));
             if (self.isCt(R) or (ret_raw == .void and !self.isPtr(R) and st.ccx == null)) {
                 st.mode = .ct;
-                st.guard = ctGuardFor(self, st);
                 for (st.pvals.items) |v| if (!known(v)) return self.fail(at, "this function runs while compiling: its arguments have to be known", .{});
                 const vol = self.levels(R)[0].@"volatile" or (ret_raw == .void and !R.decorators.@"comptime");
                 if (!vol) {
-                    st.key = try keyOf(self, st);
+                    // the result type made it run while compiling, so every
+                    // argument is known and the body reads it: each one is in
+                    // the key, not only the ones typed compile time
+                    var k: List(u8) = .empty;
+                    for (st.pvals.items) |v| try keyVal(self, &k, v);
+                    st.key = k.items;
                     if (func.cache.get(st.key)) |hit| return self.finish(i, if (R.decorators.@"&") hit.val else try ops.copy(self, null, hit.val, at));
                 }
                 st.made = self.types.entries.items.len;
@@ -254,7 +251,6 @@ pub fn stCall(self: *State, i: usize) Error!void {
             }
             if (st.ccx == null) {
                 st.mode = .interp;
-                st.guard = ctGuardFor(self, st);
                 f.step = 4;
                 return self.pushEval(func.body, st.callee, null);
             }

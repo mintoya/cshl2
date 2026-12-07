@@ -76,7 +76,6 @@ pub const Version = struct {
     regs: List(Type) = .empty,
     done: bool = false,
     loops: u32 = 0,
-    rt_depth: u32 = 0,
 };
 
 pub const Scope = struct {
@@ -117,9 +116,6 @@ pub const CallSt = struct {
     ver: ?*Version = null,
     vscope: ?*Scope = null,
     made: usize = 0,
-    /// a compile-time call under a runtime branch (or inside one that is):
-    /// compile-time memory made before this can't be written while it runs
-    guard: ?u64 = null,
 };
 pub const BlockSt = struct {
     items: []const Ast,
@@ -147,7 +143,7 @@ pub const StructSt = struct { idx: TypeIdx, items: []const Ast, i: usize = 0, co
 pub const StructSrc = struct { items: []const Ast, scope: *Scope };
 pub const FileSt = struct { path: []const u8, items: []const Ast, i: usize = 0 };
 /// @compiles, and @typeof: what's evaluated leaves no runtime code
-pub const CompSt = struct { ir_len: usize, regs_len: usize, rt_depth: u32, loops: u32, arg: Ast, typeof: bool = false };
+pub const CompSt = struct { ir_len: usize, regs_len: usize, loops: u32, arg: Ast, typeof: bool = false };
 pub const ApplySt = struct { f: Val, items: []const Ast, out: List(Ast) = .empty, k: usize = 1 };
 pub const BargsSt = struct { b: B, args: []const Ast, syntax: u32 = 0, k: usize = 0 };
 pub const MethodSt = struct { name: []const u8, args: []const Ast };
@@ -780,19 +776,6 @@ pub const State = struct {
             try self.romPlace(x.off, x.t, x.at);
         }
     }
-    /// the guard of the compile-time call running now, if it has one
-    pub fn ctGuard(self: *State) ?u64 {
-        var k = self.frames.items.len;
-        while (k > 0) {
-            k -= 1;
-            const g = self.fr(k);
-            if (g.tag != .call or g.step != 4) continue;
-            const m = g.p.call.mode;
-            if (m == .ct or m == .interp) return g.p.call.guard;
-            if (m == .ver) return null;
-        }
-        return null;
-    }
     pub fn checkRuntime(self: *State, t: Type, at: ?SrcRef) Error!void {
         if (t.raw == .any) return self.fail(at, "@any() isn't a runtime type", .{});
         if (self.isCt(t)) return self.fail(at, "a {f} is only known while compiling: it can't be at runtime", .{fmt.fmtT(self, t)});
@@ -972,7 +955,6 @@ pub const State = struct {
                 if (f.cx) |ver| {
                     ver.ir.items.len = st.ir_len;
                     ver.regs.items.len = st.regs_len;
-                    ver.rt_depth = st.rt_depth;
                     ver.loops = st.loops;
                 }
                 self.frames.items.len = i + 1;
@@ -1270,6 +1252,12 @@ pub const State = struct {
             },
             .loop => {
                 if (args.len != 1) return self.fail(at, "@loop takes a body", .{});
+                // outside a function there's nothing for it to be: not
+                // runtime code, and compile time repeats with functions
+                var sc: ?*Scope = f.scope;
+                while (sc) |x| : (sc = x.parent) {
+                    if (x.kind == .func) break;
+                } else return self.fail(at, "a loop has to be in a function", .{});
                 self.serial += 1;
                 self.become(i, .loop, .{ .loop = try self.new(LoopSt, .{ .serial = self.serial }) });
             },
@@ -1313,7 +1301,6 @@ pub const State = struct {
                 const st = try self.new(CompSt, .{
                     .ir_len = if (f.cx) |v| v.ir.items.len else 0,
                     .regs_len = if (f.cx) |v| v.regs.items.len else 0,
-                    .rt_depth = if (f.cx) |v| v.rt_depth else 0,
                     .loops = if (f.cx) |v| v.loops else 0,
                     .arg = args[0],
                     .typeof = b == .typeof,
@@ -1490,7 +1477,6 @@ pub const State = struct {
                 const ver = f.cx orelse return self.fail(at, "a runtime value can't be used while compiling", .{});
                 const r = try self.materialize(f.cx, c, at);
                 try self.emit(ver, .{ .@"if" = r });
-                ver.rt_depth += 1;
                 f.step = 2;
                 return self.pushEval(st.args[1], f.scope, f.cx);
             },
@@ -1520,7 +1506,6 @@ pub const State = struct {
                     }
                 }
                 try self.emit(ver, .endif);
-                ver.rt_depth -= 1;
                 return self.finish(i, st.res orelse try self.voidVal());
             },
             else => unreachable,
@@ -1541,7 +1526,6 @@ pub const State = struct {
                 if (f.cx) |ver| {
                     try self.emit(ver, .loop);
                     ver.loops += 1;
-                    ver.rt_depth += 1;
                 }
                 f.step = 1;
                 return self.pushEval(body, f.scope, f.cx);
@@ -1559,7 +1543,6 @@ pub const State = struct {
                 }
                 try self.emit(ver, .endloop);
                 ver.loops -= 1;
-                ver.rt_depth -= 1;
                 _ = st;
                 return self.finish(i, res orelse try self.voidVal());
             },

@@ -14,6 +14,12 @@
   def const   = @const;
   def comptime  = @comptime;
   def volatile  = @volatile;
+  def ch =~ fn (a as @arr[1,uc]) uc @get[a,0];
+  def bitcast =~ fn (t as type) any ~ fn (a as any) t {
+    if @sizeof@typeof(a) != @sizeof(t) 
+      (@compileerror"bitcast to different sized value");
+    @at((@where(a) as @ptr@arr[@sizeof(t),uc]) as @ptr(t))
+  };
   def min =~ fn [a as any, b as @typeof(a)] @typeof(a) ~
     if a < b (a,b);
   def max =~ fn [a as any, b as @typeof(a)] @typeof(a) ~

@@ -1,0 +1,42 @@
+@using @import @path "../test/lib/meta.cshl";
+@using @import @path "../test/lib/omap.cshl";
+@using @import @path "../test/lib/slice.cshl";
+@using @import @path "../test/lib/list.cshl";
+@using @import @path "../test/lib/iter.cshl";
+@using @import @path "../test/lib/alloc.cshl";
+@using @import @path "../io.cshl";
+@using @import @path "../test/lib/errors.cshl";
+@using @import @path "lib.cshl";
+
+
+fn [] ii {
+  def fname =~ @where "day2.txt\0" |> _ as @ptr(uc);
+  tries(void){
+    def handle =~ try fopen(fname,filemodes.read);
+    defer fclose(handle);
+
+    let next = 0 as ull;
+
+    def pattern =~ slice(uc).array @where"roygbv";
+    def it = freaditerator.init(handle,slice(uc).array @where @arr[1024,uc]());
+    it |> each ~ _:iterate() |> each {
+      def goal = _;
+      if goal != ch"\n" {
+        forever()
+          |> until_ (
+            cl [goal,next,pattern] (added as ull) bool ~
+              pattern:get((next + added) % pattern.len) == goal)
+          |> each { next = next + 1; };
+        next = next + 1;
+      };
+    };
+
+    try formatint(file.stdout(),next - 1);
+    try file.write(file.stdout(),"\n");
+    try it.err;
+  } |> if _:is(err_t) {
+    file.error(_:get(err_t));
+    @c().exit(void,1 as uc);
+  };
+  0
+}

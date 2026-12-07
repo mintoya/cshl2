@@ -6,61 +6,14 @@
 @using @import @path "../test/lib/alloc.cshl";
 @using @import @path "../io.cshl";
 @using @import @path "../test/lib/errors.cshl";
+@using @import @path "lib.cshl";
 
-
-def bitcast =~ fn (t as type) any ~ fn (a as any) t {
-  if @sizeof@typeof(a) != @sizeof(t) 
-    (@compileerror"bitcast to different sized item");
-  @at((@where(a) as @ptr@arr[@sizeof(t),uc]) as @ptr(t))
-};
-def ch =~ fn (a as @arr[1,uc]) uc @get[a,0];
-
-def file = @struct{
-  def stdout =~ fn [] FILEPTR ~ @cexpr[FILEPTR,"stdout"];
-  def stdin  =~ fn [] FILEPTR ~ @cexpr[FILEPTR,"stdin"];
-  def write  =~ fn [file as FILEPTR, msg as any] any ~
-    fwrite(file,match @typeof(msg) [
-      slice(const uc)       |> {bitcast(slice(uc)) msg},
-      const slice(const uc) |> {bitcast(slice(uc)) msg},
-      slice(uc) |> {msg},
-      else      |> {slice(uc).array @where msg},
-    ]);
-};
-
-def parseint =~ fn [s as slice(uc)] !ull tries(ull){
-  def notadigit = Error"NotADigit" as err_t;
-  let result = 0 as ull;
-  s:iterate() |> each {
-    if ((_ > ch"9") or
-      (_ < ch"0")) 
-    ({try notadigit;},
-     {result = result * 10 + (( _ as ull  ) - ( @get["0",0] as ull))});
-  };
-  result
-};
-def formatint =~ fn [file as FILEPTR, i as ull] !void {
-  let buf = @arr[20, uc]();
-  let pos = @len[buf] as ull;
-  let v = i;
-  @loop {
-    pos = pos - (1 as ull);
-    @get[buf, pos] = ((v % (10 as ull)) as uc) + @get["0",0];
-    v = v / (10 as ull);
-    if v != (0 as ull) (@repeat());
-  };
-  def w = fwrite(file, (slice(uc).array @where buf):sub(pos, 20 as ull));
-
-  ifas(!void) w:is(err_t) [
-    w:get(err_t),
-    {}]
-};
 
 fn [] ii ~ {
   def alloc = stdAllocator();
   def out = file.stdout();
   def filename =~ (@where "day1.txt\0") as @ptr(uc);
-
-  if (def onion = tries(ull){
+  tries(void){
     def handle =~ try fopen(filename, filemodes.read);
     defer fclose(handle);
 
@@ -111,13 +64,10 @@ fn [] ii ~ {
       try file.write(out,"\n");
     };
 
-    try file.write(out,"bye world\n")
-  }) :is(err_t) {
-    def e = ErrorName(onion:get(err_t));
-    file.write(@cexpr[FILEPTR,"stderr"],"error: \0");
-    file.write(@cexpr[FILEPTR,"stderr"],e);
-    file.write(@cexpr[FILEPTR,"stderr"],"\n");
-    exite("\n",1);
+    try file.write(out,"bye world\n");
+  } |> orelse {
+    file.error(_:get(err_t));
+    @c.exit(void,1 as uc);
   };
   0 as ii
 }

@@ -231,7 +231,9 @@ pub fn convert(self: *State, cx: ?*Version, v: Val, T: Type, at: ?SrcRef) Error!
             r.T.decorators.@"&" = true;
             return r;
         }
-        return copy(self, cx, v, at);
+        // a copy, of the value as it is: no reference, no comptime, no
+        // const or volatile on it
+        return retype(self, cx, v, try self.unq(v.T), at);
     }
     if (T.raw == .any) {
         // decorators on @any() must match the value's, outermost first
@@ -320,10 +322,6 @@ pub fn assign(self: *State, cx: ?*Version, dest: Val, src: Val, at: ?SrcRef) Err
     const n = try self.size(dt);
     switch (dest.loc) {
         .mem => |m| {
-            if (cx) |ver| if (ver.rt_depth > 0)
-                return self.fail(at, "can't write compile-time storage from under a runtime branch", .{});
-            if (self.ctGuard()) |g| if (self.allocOf(@intFromPtr(m))) |blk| if (blk.seq < g)
-                return self.fail(at, "a compile-time call under a runtime branch can't write compile-time storage made outside it: it runs once, not each time the branch does", .{});
             if (!known(s)) return self.fail(at, "a runtime value can't be stored in compile-time storage: make the storage at runtime (let)", .{});
             @memcpy(m[0..n], s.loc.mem[0..n]);
         },
@@ -444,11 +442,17 @@ pub fn cMath(b: B, t: Type, x: i128, y: i128) ?i128 {
 pub fn binop(self: *State, cx: ?*Version, b: B, a0: Val, b0: Val, at: ?SrcRef) Error!Val {
     var x = a0;
     var y = b0;
+    // two compile-time values make one: the result is as compile time as
+    // what it's made of
+    const ct = self.isCt(a0.T) and self.isCt(b0.T);
     var tx = try self.unq(x.T);
     var ty = try self.unq(y.T);
     const xint = tx.raw == .int and !self.isPtr(tx);
     const yint = ty.raw == .int and !self.isPtr(ty);
-    if (xint and yint) return bigBin(self, b, try self.bigOf(x, at), try self.bigOf(y, at), at);
+    if (xint and yint) {
+        const r = try bigBin(self, b, try self.bigOf(x, at), try self.bigOf(y, at), at);
+        return ctIf(r, r.T.raw == .bool);
+    }
     // an int meets a C value: it becomes one
     if (xint and (self.isCInt(ty) or self.isPtr(ty) or ty.raw == .bool)) {
         const to = if (self.isPtr(ty)) self.mk(.slonglong) else ty;
@@ -465,10 +469,10 @@ pub fn binop(self: *State, cx: ?*Version, b: B, a0: Val, b0: Val, at: ?SrcRef) E
     if (both_known and (b == .@"==" or b == .@"!=") and (self.isCt(tx) or !(self.isCInt(tx) or self.isPtr(tx) or tx.raw == .bool) or !teq(tx, ty))) {
         if (!teq(tx, ty) and !(tx.raw == ty.raw and tx.raw.get_comptime() != null)) {
             if (self.isCInt(tx) and self.isCInt(ty)) return self.fail(at, "a {f} and a {f} don't compare: convert one", .{ fmt.fmtT(self, tx), fmt.fmtT(self, ty) });
-            return self.boolVal(b == .@"!=");
+            return ctIf(try self.boolVal(b == .@"!="), ct);
         }
         const eq = try eqlVal(self, x, y, tx);
-        return self.boolVal(if (b == .@"==") eq else !eq);
+        return ctIf(try self.boolVal(if (b == .@"==") eq else !eq), ct);
     }
     const isBool = tx.raw == .bool and !self.isPtr(tx) and ty.raw == .bool and !self.isPtr(ty);
     const logic = b == .@"and" or b == .@"or" or b == .xor;
@@ -482,6 +486,7 @@ pub fn binop(self: *State, cx: ?*Version, b: B, a0: Val, b0: Val, at: ?SrcRef) E
     } else return self.fail(at, "{s} doesn't apply to a {f}{s}", .{ @tagName(b), fmt.fmtT(self, tx), if (both_known) "" else ": only scalars compare there" });
     if (isCmp(b) or logic) rt = self.mk(.bool);
     if (b == .@"<=>") rt = self.mk(.sint);
+    if (ct) rt.decorators.@"comptime" = true;
     if (both_known) {
         const r = try self.newKnown(rt);
         if (self.isPtr(tx)) {
@@ -508,6 +513,12 @@ pub fn binop(self: *State, cx: ?*Version, b: B, a0: Val, b0: Val, at: ?SrcRef) E
     const d = try self.newReg(ver, rt);
     try self.emit(ver, .{ .math = .{ .op = mathKind(b), .l = l, .r = r, .d = d } });
     return regVal(ver, d, rt, false);
+}
+
+fn ctIf(v: Val, ct: bool) Val {
+    var r = v;
+    if (ct) r.T.decorators.@"comptime" = true;
+    return r;
 }
 
 pub fn eqlVal(self: *State, x: Val, y: Val, t: Type) Error!bool {

@@ -15,7 +15,7 @@ def using_return =~ fn [body as ast] inline {
       @repeat(`loop);
     };
     let `return_yield = @returntype()();
-    let `returned = (0 == 1);
+    let `returned = (0 == 1) as @bool();
      @loop @if[`returned,{},{
       @bind[`loop,@thisloop()];
       `body;
