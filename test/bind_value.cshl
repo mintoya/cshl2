@@ -1,0 +1,5 @@
+@using @import @path "lib/meta.cshl";
+def r1 = @if[@bind[a, true], a, a == false];
+def r2 = @if[(def b = false), b, b == false];
+def r3 = @if[(let c = 0 == 1), c, c == false];
+r1 and r2 and r3 and a and (b == false)

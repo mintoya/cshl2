@@ -1,0 +1,19 @@
+@using @import @path "test/lib/meta.cshl";
+// a function pointer can take and give references, and x:f(args) calls a
+// function pointer x holds with x first, as C's x->f(x, args)
+def Counter = @struct{
+  let step = @fnptr[[@refT(@this()), ull], ull]();
+  let n = ull();
+};
+def add =~ fn [self as @refT(Counter), by as ull] ull { self.n = self.n + by; self.n };
+def bump =~ fn [x as @refT(ull)] @refT(ull) { x = x + (1 as ull); x };
+(fn [] ull {
+  let c = Counter();
+  c.step = add as @typeof(c.step);
+  c:step(3 as ull);
+  c:step(4 as ull);
+  let k = 0 as ull;
+  def bp = bump as @fnptr[[@refT(ull)], @refT(ull)];
+  bp(k) = (50 as ull);
+  c.n * 100 + k
+})() == 750

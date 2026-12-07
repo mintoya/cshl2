@@ -126,7 +126,13 @@ pub fn get(self: *State, cx: ?*Version, x: Val, idx: Val, at: ?SrcRef) Error!Val
     if (t.decorators.@"comptime") et.decorators.@"comptime" = true;
     if (known(idx) and (known(x) or deref(idx.T).raw == .int or true) and known(x)) {
         const k = try self.usizeOf(idx, at);
-        if (k >= e.arr.len) return self.fail(at, "index {d} is past the end of a {f}", .{ k, fmt.fmtT(self, t) });
+        if (e.arr.len == 0) {
+            // unsized: as far as the memory it's in goes
+            const base = @intFromPtr(x.loc.mem);
+            const blk = self.allocOf(base) orelse return self.fail(at, "index {d} is past the end of a {f}", .{ k, fmt.fmtT(self, t) });
+            if (base + (k + 1) * es > blk.base + blk.len)
+                return self.fail(at, "index {d} is past the end of the memory a {f} is in", .{ k, fmt.fmtT(self, t) });
+        } else if (k >= e.arr.len) return self.fail(at, "index {d} is past the end of a {f}", .{ k, fmt.fmtT(self, t) });
         return self.subVal(cx, x, k * es, et, at);
     }
     const ver = cx orelse return self.fail(at, "a runtime value can't be used while compiling", .{});
@@ -275,7 +281,7 @@ pub fn convert(self: *State, cx: ?*Version, v: Val, T: Type, at: ?SrcRef) Error!
     };
     const vint = uv.raw == .int and !self.isPtr(uv);
     if (vint and self.isCInt(ut)) {
-        const b = rd(BigConst, v).*;
+        const b = State.rdInt(v);
         const x = b.toInt(i128) catch return self.fail(at, "{f} doesn't fit in a {f}", .{ b, fmt.fmtT(self, T) });
         if (!fitsC(ut, x)) return self.fail(at, "{f} doesn't fit in a {f}", .{ b, fmt.fmtT(self, T) });
         const r = try self.newKnown(T);
@@ -316,6 +322,8 @@ pub fn assign(self: *State, cx: ?*Version, dest: Val, src: Val, at: ?SrcRef) Err
         .mem => |m| {
             if (cx) |ver| if (ver.rt_depth > 0)
                 return self.fail(at, "can't write compile-time storage from under a runtime branch", .{});
+            if (self.ctGuard()) |g| if (self.allocOf(@intFromPtr(m))) |blk| if (blk.seq < g)
+                return self.fail(at, "a compile-time call under a runtime branch can't write compile-time storage made outside it: it runs once, not each time the branch does", .{});
             if (!known(s)) return self.fail(at, "a runtime value can't be stored in compile-time storage: make the storage at runtime (let)", .{});
             @memcpy(m[0..n], s.loc.mem[0..n]);
         },
@@ -504,7 +512,7 @@ pub fn binop(self: *State, cx: ?*Version, b: B, a0: Val, b0: Val, at: ?SrcRef) E
 
 pub fn eqlVal(self: *State, x: Val, y: Val, t: Type) Error!bool {
     return switch (t.raw) {
-        .int => rd(BigConst, x).*.eql(rd(BigConst, y).*),
+        .int => State.rdInt(x).eql(State.rdInt(y)),
         .ast, .inlineast => eqlAst(rd(Ast, x).*, rd(Ast, y).*),
         .type => teq(rd(Type, x).*, rd(Type, y).*),
         .builtin => rd(B, x).* == rd(B, y).*,

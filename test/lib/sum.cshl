@@ -1,7 +1,3 @@
-// sum types, written in the language. a or b, for types, is a type holding
-// one value of either: a sum's members are a set, so (a or b) or c is
-// a or (b or c), b or a is a or b, and a or a is a. on anything that isn't a
-// type, or is the builtin or. ?T is T or null, so ??T is ?T.
 @using @import @path "bind.cshl";
 @using @import @path "fn.cshl";
 @using @import @path "types.cshl";
@@ -10,12 +6,8 @@ def ctull = @comptime(ull);
 def cbool = @comptime(bool);
 def no = (1 != 1) as cbool;
 
-// a type's bytes, as a number: the same type, the same number. what sorts a
-// sum's members
 def type_key =~ fn [t as type] ctull @at((@where t) as @ptr(ull)) as ctull;
 
-// a sum of the types in M, an array of them sorted by type_key with none
-// twice: the same members, the same arguments, the same (cached) type
 def sum =~ fn [M as any] type {
   // as big as the biggest member, aligned as the strictest
   let size = 0;
@@ -53,21 +45,23 @@ def sum =~ fn [M as any] type {
     def of =~ fn [v as any] Self {
       let r = Self();
       r.tag = index(@typeof(v)) as uc;
-      @at((@where r.data) as @ptr(@typeof(v))) = v;
+      // its bytes: setting up storage, not assigning, so a const v goes in too
+      def B = @arr[@sizeof(@typeof(v)), uc];
+      @at((@where r.data) as @ptr(B)) = @at((@where v) as @ptr(B));
       r
     };
-    def is =~ fn [self as Self, T as type] bool ~ self.tag == (index(T) as uc);
+    def is =~ fn [self as Self, T as type] any ~ self.tag == (index(T) as uc);
     // what it holds, as T: T has to be what it holds
     def get =~ fn [self as Self, T as type] any {
       def k = index(T);
       @at((@where self.data) as @ptr(T))
     };
+    undef index;
   }
 };
 
 def is_sum =~ fn [t as type] cbool
   @if[@isstruct(t), @if[@compiles(@wherefrom(t)), @wherefrom(t) == sum, no], no];
-// t's members: a sum's, or t alone
 def members =~ fn [t as type] any @if[is_sum(t), t.Members, {
   def r = @at@alloc[@arr[1, type]];
   @get[r, 0] = t;
@@ -117,21 +111,94 @@ def sum_or =~ fn [a as type, b as type] type {
   @if[m == 1, @get[uniq, 0], sum(uniq)]
 };
 
-// nothing: what ?T holds when it holds no T
 def null_t = @struct{};
 def null = null_t();
+def err_t = @struct{
+  let val = ull();
+  def is =~ fn [self as @this(), T as type] any ~ T == @this();
+  def get =~ fn [self as @this(), T as type] any
+    @if[T == @this(), self, @compileerror("that type isn't one of this sum's")];
+};
+def err = err_t;
+
+def has =~ fn [m as any, t as type] cbool {
+  let r = no as cbool;
+  let i = 0;
+  @loop @if[i < @len(m), { @if[@get[m, i] == t, r = (1 == 1) as cbool]; i = i + 1; @repeat() }];
+  r
+};
+def without =~ fn [a as type, x as type] type {
+  def ma = members(a);
+  def mx = members(x);
+  let n = 0;
+  let i = 0;
+  @loop @if[i < @len(ma), { @if[has(mx, @get[ma, i]), {}, n = n + 1]; i = i + 1; @repeat() }];
+  @if[n == 0, @compileerror("without takes out every member: nothing is left")];
+  // still sorted: a's order, some taken out
+  def left = @at@alloc[@arr[n, type]];
+  n = 0;
+  i = 0;
+  @loop @if[i < @len(ma), {
+    @if[has(mx, @get[ma, i]), {}, { @get[left, n] = @get[ma, i]; n = n + 1; }];
+    i = i + 1;
+    @repeat()
+  }];
+  @if[n == 1, @get[left, 0], sum(left)]
+};
+def tag_map =~ fn [S as type, T as type] @comptime(@ptr(uc)) {
+  def ms = S.Members;
+  def mt = T.Members;
+  def tags = @alloc[@arr[@len(ms), uc]];
+  let i = 0;
+  @loop @if[i < @len(ms), {
+    let k = 0;
+    @loop @if[k < @len(mt), {
+      @if[@get[mt, k] == @get[ms, i], @get[@at tags, i] = k as uc];
+      k = k + 1;
+      @repeat()
+    }];
+    i = i + 1;
+    @repeat()
+  }];
+  tags as @ptr(uc)
+};
+def narrow =~ fn [v as any, T as type] T @if[is_sum(T), {
+  def S = @typeof(v);
+  def tags = tag_map(S, T) as @ptr(@arr[@len(S.Members), uc]);
+  let r = T();
+  r.tag = @get[@at tags, v.tag];
+  // as many bytes as the smaller of the two holds: T can be wider than S
+  @if[@sizeof(@typeof(v.data)) < @sizeof(@typeof(r.data)),
+    @at((@where r.data) as @ptr(@typeof(v.data))) = v.data,
+    r.data = @at((@where v.data) as @ptr(@typeof(r.data)))];
+  r
+}, v:get(T)];
+def into =~ fn [T as type, v as any] T
+  @if[has(members(T), @typeof(v)), T.of(v), @if[is_sum(@typeof(v)), narrow(v, T),
+    @compileerror("into: that isn't one of the sum's, or a sum of some of them")]];
+def goes_into =~ fn [T as type, S as type] cbool
+  @if[is_sum(T), has(T.Members, S) or is_sum(S), no];
+
 def ? =~ fn [T as type] type ~ sum_or(T, null_t);
+def ! =~ fn [T as type] type ~ sum_or(T, err_t);
 
 def sum_or_bool =~ fn [a as any, b as any] any
   @if[(@typeof(a) == type) and (@typeof(b) == type), sum_or(a, b), @or(a, b)];
 
 @struct{
   // or is an operator after a name: bound by its name, as an ast
-  ` '@bind[`@id("or"), sum_or_bool];
+  `'@bind[`@id("or"), sum_or_bool];
   def ? = ?;
   def null = null;
   def null_t = null_t;
+  def ! = !;
+  def err = err;
+  def err_t = err_t;
   def sum = sum;
   def is_sum = is_sum;
   def type_key = type_key;
+  def without = without;
+  def narrow = narrow;
+  def into = into;
+  def goes_into = goes_into;
 }

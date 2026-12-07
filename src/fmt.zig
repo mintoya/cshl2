@@ -81,7 +81,7 @@ pub const TFmt = struct {
                 try w.print("], {f}]", .{fmtT(s, ts[ts.len - 1])});
             },
             .@"opaque" => |n| try w.print("@opaqueType(\"{s}\")", .{n}),
-            .@"struct" => try w.print("@struct#{d}", .{@intFromEnum(t.raw)}),
+            .@"struct" => try structName(s, t.raw, w),
         } else try w.print("@{s}()", .{@tagName(t.raw)});
         if (base.@"volatile") try w.writeAll(")");
         if (base.@"const") try w.writeAll(")");
@@ -94,6 +94,31 @@ pub const TFmt = struct {
         if (t.decorators.@"&") try w.writeAll(")");
     }
 };
+
+/// what made it and with what, else the name it was first bound to, else
+/// where it was written
+fn structName(s: *State, t: TypeIdx, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    if (s.wherefrom.get(t)) |id| for (s.functions.items) |func| {
+        if (func.id != id) continue;
+        var it = func.cache.valueIterator();
+        while (it.next()) |c| {
+            if (c.val.T.raw != .type or c.val.loc != .mem or rd(Type, c.val).raw != t) continue;
+            try w.writeAll(s.fn_names.get(id) orelse "<function>");
+            try w.writeAll("(");
+            for (c.args, 0..) |x, k| try w.print("{s}{f}", .{ if (k == 0) "" else ", ", fmtV(s, x) });
+            return w.writeAll(")");
+        }
+    };
+    if (s.type_names.get(t)) |n| return w.writeAll(n);
+    if (s.struct_at.get(t)) |at| switch (at.src.*) {
+        .disk => |d| {
+            const line = std.mem.count(u8, d.content[0..at.off], "\n") + 1;
+            return w.print("@struct at {s}:{d}", .{ d.filename, line });
+        },
+        else => {},
+    };
+    return w.print("@struct#{d}", .{@intFromEnum(t)});
+}
 
 pub fn fmtV(self: *State, v: Val) VFmt {
     return .{ .s = self, .v = v };
@@ -111,7 +136,7 @@ pub const VFmt = struct {
         if (s.isCInt(t)) return w.print("{d}", .{readC(t, v.loc.mem)});
         switch (t.raw) {
             .bool => return w.writeAll(if (v.loc.mem[0] != 0) "true" else "false"),
-            .int => return w.print("{f}", .{rd(BigConst, v).*}),
+            .int => return w.print("{f}", .{State.rdInt(v)}),
             .type => return w.print("{f}", .{fmtT(s, rd(Type, v).*)}),
             .ast, .inlineast => return w.print("'{f}", .{rd(Ast, v).*}),
             .void => return w.writeAll("void"),

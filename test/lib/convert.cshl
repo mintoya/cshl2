@@ -1,0 +1,103 @@
+// conversions, opted into per type: Convert[S] is S's impl, with a list of
+// Conversions, each a type to convert to and the function that does it.
+// v as T uses the one whose to is T, if S has one; a sum takes its members
+// and narrower sums; otherwise as is what it was. calls convert their
+// arguments with it too
+//
+//   Convert[err_t] = @struct{
+//     def list =~ conversions [
+//       conversion(!ull, fn [e as err_t] !ull ~ (!ull).of e),
+//     ];
+//   };
+// meta.cshl imports this, so this takes only what it uses from below it
+@using @import @path "bind.cshl";
+@using @import @path "fn.cshl";
+@using @import @path "if.cshl";
+@using @import @path "types.cshl";
+@using @import @path "traits.cshl";
+@using @import @path "sum.cshl";
+def loop = @loop;
+def repeat = @repeat;
+def true = (1 == 1) as @bool();
+def false = (1 != 1) as @bool();
+
+// what as was before this file: what v as T falls back to
+`'(def prev_as = `@id"as");
+
+def ctull = @comptime(ull);
+
+trait Convert =~ fn [S as type] type @struct{
+  def requires = @struct{ def list =~ fn [l as any] @comptime(@bool()) ~ true };
+  def provides = @struct{};
+};
+
+def no_via =~ fn [v as any] any ~
+  @compileerror("a Conversion needs a via: make it with conversion(to, via)");
+// to what, and the function that does it
+def Conversion = @struct{
+  let to = @zero(type);
+  let via = no_via;
+};
+def conversion =~ fn [to as type, via as any] Conversion {
+  let r = Conversion();
+  r.to = to;
+  r.via = via;
+  r
+};
+
+// conversions [a, b, ...]: an array of the Conversions a, b, ... . the
+// expansion only names Conversion, which this file gives
+def conversions =~ fn [l as ast] inline {
+  if @ast_stringeq(@get[l, 0], "[]") ({}, @compileerror("expected conversions [a, b, ...]"));
+  def arr = @gensym(conversions);
+  def n = @len(l) - 1;
+  // from the last item back: each sets its place, then the rest
+  let body = '(`arr);
+  let k = @len(l) - 1;
+  loop if k > 0 {
+    body = '{ @get[`arr, `(k - 1)] = `@get[l, k]; `body };
+    k = k - 1;
+    repeat()
+  };
+  '{ def `arr = @at@alloc[@arr[`n, Conversion]]; `body }
+};
+
+// where in S's list the conversion to T is: the list's length if S has none.
+// two to the same T is an error
+def place_of =~ fn [S as type, T as type] ctull {
+  def impl = Convert[S];
+  if impl == @zero(type) (0 as ctull, {
+    def l = impl.list;
+    let k = @len(l) as ctull;
+    let i = 0;
+    loop if i < @len(l) {
+      if @get[l, i].to == T {
+        if k != (@len(l) as ctull) (@compileerror("two conversions to the same type"));
+        k = i as ctull;
+      };
+      i = i + 1;
+      repeat()
+    };
+    k
+  })
+};
+def converts =~ fn [S as type, T as type] @comptime(@bool()) {
+  def impl = Convert[S];
+  if impl == @zero(type) (false, place_of(S, T) < (@len(impl.list) as ctull))
+};
+
+// v as T: S's conversion to T, if it has one; into T, if T is a sum v
+// goes into (a member, or a sum of some of them); what as was otherwise
+def convert_as =~ fn [v as any, T as type] any ~
+  @if[converts(@typeof(v), T),
+    @get[Convert[@typeof(v)].list, place_of(@typeof(v), T)].via(v),
+    @if[goes_into(T, @typeof(v)), into(T, v), prev_as(v, T)]];
+
+@struct{
+  def Convert = Convert;
+  def Conversion = Conversion;
+  def conversion = conversion;
+  def conversions = conversions;
+  def converts = converts;
+  `'@bind[`@id("as"), convert_as];
+}

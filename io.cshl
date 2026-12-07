@@ -1,0 +1,194 @@
+@using @import @path "test/lib/meta.cshl";
+@using @import @path "test/lib/slice.cshl";
+@using @import @path "test/lib/errors.cshl";
+@using @import @path "test/lib/iter.cshl";
+
+def ioErrors = @struct{
+  def io = Error"IOerror";
+  def open = Error"IOopen";
+  def close = Error"IOclose";
+};
+
+@cinclude "stdio.h";
+@cinclude "stdlib.h";
+def FILE = @opaqueType("FILE");
+// C's plain char, what its string functions take: uc is unsigned char
+def cchar = @opaqueType("char");
+def FILEPTR = @ptr(FILE);
+def fwrite_raw =~ fn [file as FILEPTR,buffer as slice(uc)] ull {
+  fn [ _ as @ptr[any],__ as ull,___ as ull ,____ as FILEPTR ] ull {
+    @cexpr[ull,"fwrite(a0,a1,a2,a3)"]
+  }|(buffer.ptr,@sizeof(uc),buffer.len,file)
+};
+def fread_raw =~ fn [file as FILEPTR,buffer as slice(uc)] ull {
+  fn [ _ as @ptr[any],__ as ull,___ as ull ,____ as FILEPTR ] ull {
+    @cexpr[ull,"fread(a0,a1,a2,a3)"]
+  }|(buffer.ptr,@sizeof(uc),buffer.len,file)
+};
+def fread =~ fn [file as FILEPTR,buffer as slice(uc)] !ull {
+  @c().clearerr(void,file);
+  def n = fread_raw(file,buffer);
+  if @c().ferror(ii,file) != 0 (
+    (!ull).of ioErrors.io as err_t,
+    (!ull).of n)
+};
+def fwrite =~ fn [file as FILEPTR,buffer as slice(uc)] !ull {
+  def n = fwrite_raw(file,buffer);
+  if n == buffer.len (
+    (!ull).of n,
+    (!ull).of ioErrors.io as err_t)
+};
+def filemodes =~ @struct {
+  def append  = (@struct{})();
+  def read    = (@struct{})();
+  def write   = (@struct{})();
+};
+def filemode = 
+  typeof(filemodes.append) or
+  typeof(filemodes.read) or
+  typeof(filemodes.write)
+  ;
+
+def fopen =~ fn [filename as @ptr(uc),mode as filemode] !FILEPTR {
+  def mode =~ match true [
+    mode:is(typeof(filemodes.append))|>
+      (@where "a\0") as @ptr(uc),
+    mode:is(typeof(filemodes.read))|>
+      (@where "r\0") as @ptr(uc),
+    mode:is(typeof(filemodes.write))|>
+      (@where "w\0") as @ptr(uc),
+    else |>
+      (@where "rb+\0") as @ptr(uc),
+  ];
+  def result = @c().fopen(FILEPTR,filename as @ptr(cchar),mode as @ptr(cchar));
+  if (result as ull) == 0 (
+    @returntype().of ioErrors.open as err_t,
+    @returntype().of result)
+};
+def fclose =~ fn [ptr as FILEPTR] !void {
+  def r = @c().fclose(ii,ptr);
+  if r != 0 (
+    @returntype().of ioErrors.close as err_t,
+    @returntype().of {})
+};
+
+def catch =~ fn [a as ast] inline {
+  def v = @gensym(v);
+  '{
+    def `v = `@get[a,0];
+    if (`v):is(@typeof(`@get[a,1])) (
+      (`v):get(@typeof(`@get[a,1])),
+      `@get[a,1]
+    )
+  }
+};
+
+def carry =~ fn [a as ast] inline {
+  def in = @gensym(in);
+  def OK = @gensym(OK);
+  def T  = @gensym(T);
+  def lift = @gensym(lift);
+  '{
+    def `in = _;
+    def `OK = without(@typeof(`in), err_t);
+    def `T = @typeof(narrow(`in, `OK) |> (`a)) or err_t;
+    // v as T: itself when T is v's type, else T.of(v)
+    def `lift = (fn [R as type, v as any] R ~ @if[@typeof(v) == R, v, R.of(v)]);
+    if (`in):is(err_t) (
+      (`lift)(`T, (`in):get(err_t)),
+      (`lift)(`T, narrow(`in, `OK) |> (`a))
+    )
+  }
+};
+def exite =~ fn [msg as any,code as uc] void {
+  @c().fputs(ii,(@where msg) as @ptr(cchar),@cexpr(FILEPTR,"stderr"));
+  @c().exit(void,code);
+};
+
+@struct {
+  def exite = exite;
+  def carry = carry;
+  def fwrite = fwrite;
+  def fread = fread;
+  def filemodes = filemodes;
+  def filemode = filemode;
+  def fopen = fopen;
+  def fclose = fclose;
+  def FILEPTR = FILEPTR;
+  def cchar = cchar;
+  def freaditerator = {
+    def rT = @struct{
+      def item = slice(uc);
+      let err = (err_t or void).of{};
+      let buf = slice(uc)();
+      let file = FILEPTR();
+      def init =~ fn [file as FILEPTR, buff as slice(uc)] @this() {
+        let res = @this()();
+        res.buf = buff;
+        res.file = file;
+        res
+      };
+    };
+    Iterable[rT] = @struct{
+      def next =~ fn [self as @refT(rT)] ?slice(uc) {
+        def r = fread(self.file,self.buf);
+        if r:is(err_t) ({
+            self.err = (err_t or void).of(r:get(err_t));
+            @returntype().of null },
+          if r:get(ull) == (0 as ull) (
+            @returntype().of null,
+            @returntype().of self.buf:sub(0,r:get(ull)),
+          )
+        )
+      };
+    };
+    rT
+  };
+  def lineiterator =~ fn [delim as @comptime(uc)] type {
+    @using @import @path "../test/lib/alloc.cshl";
+    @using @import @path "../test/lib/list.cshl";
+    def rT = @struct{
+      def item = slice(uc);
+      def delim = delim;
+      let alloc = Allocator();
+      let file = FILEPTR();
+      let curr = list(uc)();
+      let err = (err_t or void).of{};
+      def deinit =~ fn [self as @this()] void {
+        self.curr:deinit(self.alloc);
+      };
+      def init =~ fn [
+        alloc as Allocator,
+        file as FILEPTR,
+      ] @this() {
+        let r = @returntype()();
+        r.alloc = alloc;
+        r.file = file;
+        r
+      };
+    };
+    Iterable[rT] = @struct{
+      def next =~ fn [self as @refT(rT)] ?slice(uc) {
+        def s =~ slice(uc).array @where @arr[1,uc]();
+        self.curr:clear();
+        let c = true as bool;
+        let nend = true as bool;
+        @loop if c and nend ({
+          def it = fread(self.file,s);
+          c = it:is(ull);
+          if c (
+            { c = it:get(ull) != 0; },
+            { self.err = (err_t or void).of(it:get(err_t)); });
+          if c (if s:get(0) == rT.delim (
+            nend = false,
+            self.curr:append(self.alloc,s:get(0))));
+          @repeat();
+        });
+        if nend and (self.curr.len == 0) (
+          null as (?slice(uc)),
+          (?slice(uc)).of(self.curr:view()))
+      };
+    };
+    rT
+  };
+}

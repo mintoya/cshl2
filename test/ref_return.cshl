@@ -1,0 +1,10 @@
+@using @import @path "test/lib/meta.cshl";
+@using @import @path "test/lib/slice.cshl";
+// a runtime function giving a @refT(T) gives where the T is: writing to its
+// result writes there
+(fn [] ull {
+  let buf = @arr[4,uc]();
+  let s =~ slice(uc).array @where buf;
+  s:get(2) = 7 as uc;
+  @get[buf, 2] as ull
+})() == 7

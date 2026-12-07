@@ -34,6 +34,8 @@ pub const Error = error{ CompileError, OutOfMemory };
 pub const Diag = struct {
     msg: []const u8 = "",
     at: ?SrcRef = null,
+    /// the calls that led there, innermost first
+    trace: []const SrcRef = &.{},
 };
 
 /// A value: known bytes, or a register of a runtime function version. `ind`
@@ -48,6 +50,9 @@ pub const Val = struct {
 };
 pub const RReg = struct { ver: *Version, r: Reg, ind: bool };
 
+/// a cached call: what it gave, and what it was given
+pub const Cached = struct { val: Val, args: []const Val };
+
 pub const Function = struct {
     id: u32,
     params: []const Ast,
@@ -57,7 +62,7 @@ pub const Function = struct {
     loc: ?SrcRef,
     /// when it was made: an @unbind after this doesn't hide a name from it
     seq: u64 = 0,
-    cache: std.StringHashMapUnmanaged(Val) = .empty,
+    cache: std.StringHashMapUnmanaged(Cached) = .empty,
     versions: std.StringHashMapUnmanaged(*Version) = .empty,
 };
 
@@ -112,6 +117,9 @@ pub const CallSt = struct {
     ver: ?*Version = null,
     vscope: ?*Scope = null,
     made: usize = 0,
+    /// a compile-time call under a runtime branch (or inside one that is):
+    /// compile-time memory made before this can't be written while it runs
+    guard: ?u64 = null,
 };
 pub const BlockSt = struct {
     items: []const Ast,
@@ -122,6 +130,9 @@ pub const BlockSt = struct {
     yielded: ?Val = null,
     unwinding: bool = false,
     serial: u32 = 0,
+    /// a runtime @repeat's leaving: once these defers are lowered, the
+    /// repeat (how many loops out) is emitted
+    repeat: ?u32 = null,
 };
 pub const IfSt = struct { args: []const Ast, cond: Reg = 0, res: ?Val = null, then_void: bool = false };
 pub const LoopSt = struct { serial: u32, res: ?Val = null };
@@ -170,6 +181,12 @@ pub const Frame = struct {
 
 pub const FileEntry = union(enum) { busy, done: Val };
 
+pub const RomReloc = struct { at: u64, target: u64 };
+/// a rom slot @final reserved: filled from what's at mem once compiling is done
+pub const Final = struct { off: u64, mem: [*]u8, t: Type, at: ?SrcRef };
+/// a block of compile-time memory; seq orders when blocks were made
+pub const Alloc = struct { base: usize, len: usize, seq: u64 };
+
 pub const State = struct {
     a: Allocator,
     io: std.Io,
@@ -179,17 +196,32 @@ pub const State = struct {
     functions: List(*Function) = .empty,
     versions: List(*Version) = .empty,
     rom: List(u8) = .empty,
+    /// rom words that hold an address in rom: cshl_rom + target
+    rom_relocs: List(RomReloc) = .empty,
+    /// every block of compile-time memory, so an address can be traced to
+    /// the bytes it points into
+    allocs: List(Alloc) = .empty,
+    allocs_sorted: bool = true,
+    alloc_seq: u64 = 0,
     frames: List(Frame) = .empty,
     vals: List(Val) = .empty,
     root: *Scope = undefined,
     files: std.StringHashMapUnmanaged(FileEntry) = .empty,
     includes: List([]const u8) = .empty,
     wherefrom: std.AutoHashMapUnmanaged(TypeIdx, u32) = .empty,
+    /// what @whereargs gave for a type, so it gives the same one each time
+    whereargs: std.AutoHashMapUnmanaged(TypeIdx, TypeIdx) = .empty,
     /// structs whose blocks are running, and their scopes
     building: std.AutoHashMapUnmanaged(TypeIdx, *Scope) = .empty,
     /// structs with fields made at runtime
     rt_structs: std.AutoHashMapUnmanaged(TypeIdx, StructSrc) = .empty,
     whendone: List(struct { node: Ast, scope: *Scope }) = .empty,
+    /// for errors: the first name each struct and function was bound to,
+    /// and where each struct was written
+    type_names: std.AutoHashMapUnmanaged(TypeIdx, []const u8) = .empty,
+    fn_names: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
+    struct_at: std.AutoHashMapUnmanaged(TypeIdx, SrcRef) = .empty,
+    finals: List(Final) = .empty,
     diag: Diag = .{},
     serial: u32 = 0,
     /// orders functions being made and names being unbound
@@ -227,8 +259,39 @@ pub const State = struct {
     // ------------------------------------------------------------ errors
 
     pub fn fail(self: *State, at: ?SrcRef, comptime f: []const u8, args: anytype) Error {
-        self.diag = .{ .msg = std.fmt.allocPrint(self.a, f, args) catch "out of memory", .at = at };
+        self.diag = .{ .msg = std.fmt.allocPrint(self.a, f, args) catch "out of memory", .at = at, .trace = self.trace(at) };
         return error.CompileError;
+    }
+    /// where each call on the stack was made, innermost first, each once
+    /// where each call on the stack was made, innermost first, each once;
+    /// and where a file's own code ran into another's (a macro's expansion
+    /// is the macro's file's code, run in the statement that used it)
+    fn trace(self: *State, at: ?SrcRef) []const SrcRef {
+        var r: List(SrcRef) = .empty;
+        var last: ?*const astm.FileItem = if (at) |x| x.src else null;
+        var k = self.frames.items.len;
+        while (k > 0) {
+            k -= 1;
+            const f = self.frames.items[k];
+            const src = switch (f.tag) {
+                .call, .apply, .method, .ccall => srcOf(f.node) orelse continue,
+                .block => blk: {
+                    const st = f.p.blk;
+                    if (st.in_defers or st.i == 0) continue;
+                    const x = srcOf(st.items[st.i - 1]) orelse continue;
+                    if (last != null and last.? == x.src) continue;
+                    break :blk x;
+                },
+                else => continue,
+            };
+            if (src.src.* != .disk or std.mem.startsWith(u8, src.src.disk.filename, "<")) continue;
+            if (at) |x| if (x.src == src.src and x.off == src.off) continue;
+            for (r.items) |y| {
+                if (y.src == src.src and y.off == src.off) break;
+            } else r.append(self.a, src) catch break;
+            last = src.src;
+        }
+        return r.items;
     }
     pub fn failN(self: *State, node: Ast, comptime f: []const u8, args: anytype) Error {
         return self.fail(srcOf(node), f, args);
@@ -434,6 +497,9 @@ pub const State = struct {
     pub fn mem(self: *State, n: usize) Error![*]u8 {
         const m = try self.a.alignedAlloc(u8, .@"16", @max(n, 1));
         @memset(m, 0);
+        try self.allocs.append(self.a, .{ .base = @intFromPtr(m.ptr), .len = n, .seq = self.alloc_seq });
+        self.alloc_seq += 1;
+        self.allocs_sorted = false;
         return m.ptr;
     }
     pub fn rd(comptime X: type, v: Val) *X {
@@ -511,9 +577,17 @@ pub const State = struct {
         if (!known(v)) return null;
         return rd(u8, v).* != 0;
     }
+    const zero_limbs = [_]std.math.big.Limb{0};
+    /// a known int's value: zeroed storage, as an int that was never set
+    /// has, is 0
+    pub fn rdInt(v: Val) BigConst {
+        const b = rd(BigConst, v).*;
+        if (b.limbs.len == 0) return .{ .limbs = &zero_limbs, .positive = true };
+        return b;
+    }
     pub fn bigOf(self: *State, v: Val, at: ?SrcRef) Error!BigConst {
         const t = deref(v.T);
-        if (t.raw == .int and !self.isPtr(t)) return rd(BigConst, v).*;
+        if (t.raw == .int and !self.isPtr(t)) return rdInt(v);
         if (self.isCInt(t) and known(v)) {
             var m = try BigM.init(self.a);
             try m.set(readC(t, v.loc.mem));
@@ -602,6 +676,123 @@ pub const State = struct {
         try self.rom.appendSlice(self.a, bytes);
         return off;
     }
+    /// the block of compile-time memory addr is in (or just past)
+    pub fn allocOf(self: *State, addr: usize) ?Alloc {
+        if (!self.allocs_sorted) {
+            std.mem.sort(Alloc, self.allocs.items, {}, struct {
+                fn lt(_: void, a: Alloc, b: Alloc) bool {
+                    return a.base < b.base;
+                }
+            }.lt);
+            self.allocs_sorted = true;
+        }
+        const xs = self.allocs.items;
+        var lo: usize = 0;
+        var hi: usize = xs.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (xs[mid].base <= addr) lo = mid + 1 else hi = mid;
+        }
+        if (lo == 0) return null;
+        const a = xs[lo - 1];
+        return if (addr <= a.base + a.len) a else null;
+    }
+    /// whether a t holds an address
+    pub fn holdsPtr(self: *State, t: Type) bool {
+        if (self.isPtr(t)) return true;
+        if (self.entry(t)) |e| switch (e) {
+            .arr => |a| return self.holdsPtr(a.elem),
+            .@"struct" => |ms| for (ms) |m| {
+                if (m.field and self.holdsPtr(m.type)) return true;
+            },
+            else => {},
+        };
+        return false;
+    }
+    /// bytes, a known t, in rom: what its addresses point at is put in rom
+    /// too, and they point there
+    pub fn romValue(self: *State, bytes: []const u8, t: Type, at: ?SrcRef) Error!u64 {
+        const top = try self.romOf(bytes);
+        try self.romPlace(top, t, at);
+        return top;
+    }
+    /// the t at top in rom: what its addresses point at is put in rom too,
+    /// and they point there
+    pub fn romPlace(self: *State, top: u64, t: Type, at: ?SrcRef) Error!void {
+        if (!self.holdsPtr(t)) return;
+        // compile-time block -> where its copy is in rom
+        var placed: std.AutoHashMapUnmanaged(usize, u64) = .empty;
+        const Item = struct { off: u64, t: Type };
+        var work: List(Item) = .empty;
+        try work.append(self.a, .{ .off = top, .t = t });
+        while (work.pop()) |w| {
+            if (self.isPtr(w.t)) {
+                const word: *align(1) usize = @ptrCast(self.rom.items[w.off..][0..@sizeOf(usize)]);
+                const addr = word.*;
+                if (addr == 0) continue;
+                const blk = self.allocOf(addr) orelse
+                    return self.fail(at, "a compile-time address that isn't compile-time memory can't be used at runtime", .{});
+                if (w.off % @sizeOf(usize) != 0) return self.fail(at, "an address in rom has to be aligned", .{});
+                const g = try placed.getOrPut(self.a, blk.base);
+                if (!g.found_existing) {
+                    const m: [*]const u8 = @ptrFromInt(blk.base);
+                    g.value_ptr.* = try self.romOf(m[0..blk.len]);
+                    // what's in the block, as the address's type says
+                    var elem = try self.pointee(w.t);
+                    if (self.entry(elem)) |e| if (e == .arr) {
+                        elem = e.arr.elem;
+                    };
+                    const rt = try self.rtType(elem);
+                    try self.checkRuntime(rt, at);
+                    if (self.holdsPtr(rt)) {
+                        const n = try self.size(rt);
+                        if (n != 0) {
+                            var k = (addr - blk.base) % n;
+                            while (k + n <= blk.len) : (k += n)
+                                try work.append(self.a, .{ .off = g.value_ptr.* + k, .t = rt });
+                        }
+                    }
+                }
+                word.* = 0;
+                try self.rom_relocs.append(self.a, .{ .at = w.off, .target = g.value_ptr.* + (addr - blk.base) });
+                continue;
+            }
+            const e = self.entry(w.t) orelse continue;
+            switch (e) {
+                .arr => |a| if (self.holdsPtr(a.elem)) {
+                    const n = try self.size(a.elem);
+                    for (0..a.len) |k| try work.append(self.a, .{ .off = w.off + k * n, .t = a.elem });
+                },
+                .@"struct" => |ms| for (ms) |m| {
+                    if (!m.field or !self.holdsPtr(m.type)) continue;
+                    const fl = (try self.member(w.t, m.name)).?;
+                    try work.append(self.a, .{ .off = w.off + fl.off, .t = m.type });
+                },
+                else => {},
+            }
+        }
+    }
+    /// fills each @final's slot from what its storage holds now
+    pub fn fillFinals(self: *State) Error!void {
+        for (self.finals.items) |x| {
+            const n = try self.size(x.t);
+            @memcpy(self.rom.items[x.off..][0..n], x.mem[0..n]);
+            try self.romPlace(x.off, x.t, x.at);
+        }
+    }
+    /// the guard of the compile-time call running now, if it has one
+    pub fn ctGuard(self: *State) ?u64 {
+        var k = self.frames.items.len;
+        while (k > 0) {
+            k -= 1;
+            const g = self.fr(k);
+            if (g.tag != .call or g.step != 4) continue;
+            const m = g.p.call.mode;
+            if (m == .ct or m == .interp) return g.p.call.guard;
+            if (m == .ver) return null;
+        }
+        return null;
+    }
     pub fn checkRuntime(self: *State, t: Type, at: ?SrcRef) Error!void {
         if (t.raw == .any) return self.fail(at, "@any() isn't a runtime type", .{});
         if (self.isCt(t)) return self.fail(at, "a {f} is only known while compiling: it can't be at runtime", .{fmt.fmtT(self, t)});
@@ -622,11 +813,9 @@ pub const State = struct {
                 // a known compile-time value is a constant at runtime
                 const rt = try self.rtType(t);
                 try self.checkRuntime(rt, at);
-                if (self.isPtr(t) and readPtr(v) != 0)
-                    return self.fail(at, "a compile-time address can't be used at runtime", .{});
                 const n = try self.size(rt);
                 const d = try self.newReg(ver, rt);
-                if (n != 0) try self.emit(ver, .{ .rom = .{ .d = d, .off = try self.romOf(m[0..n]) } });
+                if (n != 0) try self.emit(ver, .{ .rom = .{ .d = d, .off = try self.romValue(m[0..n], rt, at) } });
                 return d;
             },
         }
@@ -638,8 +827,12 @@ pub const State = struct {
             try self.use(cx, v, at);
             return v.loc.reg.r;
         }
+        const t = deref(v.T);
+        // a void has no register in C: where it is is nowhere, a null pointer
+        if (t.raw == .void and !self.isPtr(t))
+            return self.castReg(ver, try self.constReg(ver, self.mk(.ulonglong), 0), try self.ptrTo(t));
         const r = try self.materialize(cx, v, at);
-        const d = try self.newReg(ver, try self.ptrTo(deref(v.T)));
+        const d = try self.newReg(ver, try self.ptrTo(t));
         try self.emit(ver, .{ .ldp = .{ .l = r, .d = d } });
         return d;
     }
@@ -704,6 +897,15 @@ pub const State = struct {
         if (s.names.get(name)) |old| if (old != null)
             return self.fail(at, "`{s}` is already bound in this scope", .{name});
         try s.names.put(self.a, name, v);
+        if (v.loc == .mem and !self.isPtr(v.T)) switch (v.T.raw) {
+            .type => {
+                const t = rd(Type, v).*;
+                if (isUser(t.raw) and self.types.get(t.raw) == .@"struct" and !self.type_names.contains(t.raw))
+                    try self.type_names.put(self.a, t.raw, name);
+            },
+            .Fn => if (!self.fn_names.contains(rd(u32, v).*)) try self.fn_names.put(self.a, rd(u32, v).*, name),
+            else => {},
+        };
     }
     pub fn builtinNamed(name: []const u8) ?B {
         inline for (@typeInfo(B).@"enum".field_names) |n| if (std.mem.eql(u8, n, name)) return @field(B, n);
@@ -1056,6 +1258,7 @@ pub const State = struct {
                 const sc = try self.child(f.scope, .structure);
                 sc.this = idx;
                 try self.building.put(self.a, idx, sc);
+                if (at) |x| try self.struct_at.put(self.a, idx, x);
                 const parent = f.scope;
                 f.scope = sc;
                 self.become(i, .strct, .{ .strct = try self.new(StructSt, .{ .idx = idx, .items = items }) });
@@ -1254,6 +1457,7 @@ pub const State = struct {
                     self.unwind = st.serial;
                     return;
                 }
+                if (st.repeat) |d| try self.emit(f.cx.?, .{ .repeat = @intCast(d) });
                 return self.finish(i, st.yielded.?);
             },
             else => unreachable,
@@ -1510,6 +1714,17 @@ pub const State = struct {
         }
         const t = deref(recv.T);
         const m = (try self.member(t, st.name)) orelse return self.fail(at, "a {f} has no member {s}", .{ fmt.fmtT(self, t), st.name });
+        if (m.m.field) {
+            // x:f(args), f a function pointer x holds: f(x, args), as C's
+            // x->f(x, args)
+            const fp = try ops.memberOf(self, f.cx, recv, t, m, at);
+            if (self.entry(deref(fp.T))) |e| if (e == .fnptr) {
+                try self.vals.append(self.a, recv);
+                self.become(i, .ccall, .{ .ccall = try self.new(CcallSt, .{ .name = "", .args = st.args, .fp = fp }) });
+                return;
+            };
+            return self.fail(at, "{s} isn't a function", .{st.name});
+        }
         const fv = Val{ .T = m.m.type, .loc = .{ .mem = @constCast(m.m.value) } };
         const args = try self.a.alloc(Arg, st.args.len + 1);
         args[0] = .{ .val = recv };
@@ -1554,13 +1769,20 @@ pub const State = struct {
         var args: List(Reg) = .empty;
         for (vs, ts[0 .. ts.len - 1]) |v, t| {
             const c = try ops.convert(self, f.cx, v, t, at);
+            // a reference parameter takes where the value is
+            if (t.decorators.@"&") {
+                try args.append(self.a, try self.addrOf(f.cx, c, at));
+                continue;
+            }
             if (t.raw == .void and !self.isPtr(t)) continue;
             try args.append(self.a, try self.materialize(f.cx, c, at));
         }
         try args.append(self.a, cir.Reg_term);
         const R = ts[ts.len - 1];
-        const d = try self.newReg(ver, R);
+        const ref = R.decorators.@"&";
+        const d = try self.newReg(ver, if (ref) try self.ptrTo(deref(R)) else R);
         try self.emit(ver, .{ .call = .{ .@"fn" = try self.materialize(f.cx, fp, at), .d = d, .args = args.items.ptr } });
+        if (ref) return self.finish(i, regVal(ver, d, R, true));
         return self.finish(i, if (R.raw == .void and !self.isPtr(R)) try self.voidVal() else regVal(ver, d, R, false));
     }
 
@@ -1602,6 +1824,8 @@ pub const State = struct {
             try self.emit(self.init, .{ .ret = cir.Reg_term });
         self.init.done = true;
         self.program = v;
+        // every body is made: what @final read is as it'll stay
+        try self.fillFinals();
     }
 
     // ------------------------------------------------------------ printing

@@ -1,5 +1,5 @@
-/.zig-cache
-/zig-out/*
-/zig-pkg/*
+*.zig-cache
+*zig-out
+*zig-pkg
 /tree-sitter-cshl/src
 /tree-sitter-cshl/cshl.so

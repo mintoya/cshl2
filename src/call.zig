@@ -56,6 +56,14 @@ const MethodSt = lower.MethodSt;
 
 /// whether the call at i is part of an expression @typeof is looking at, and
 /// not of a body that has to run for it (a macro's, a compile-time one's)
+/// a compile-time call's guard: the one it's inside, or, called under a
+/// runtime branch, everything made before it
+fn ctGuardFor(self: *State, st: *const lower.CallSt) ?u64 {
+    if (self.ctGuard()) |g| return g;
+    if (st.ccx) |v| if (v.rt_depth > 0) return self.alloc_seq;
+    return null;
+}
+
 fn underTypeof(self: *State, i: usize) bool {
     var k = i;
     while (k > 0) {
@@ -122,7 +130,7 @@ pub fn keyVal(self: *State, k: *List(u8), v: Val) Error!void {
     switch (t.raw) {
         .int => {
             var w: std.Io.Writer.Allocating = .init(self.a);
-            rd(BigConst, v).*.format(&w.writer) catch return error.OutOfMemory;
+            State.rdInt(v).format(&w.writer) catch return error.OutOfMemory;
             try k.appendSlice(self.a, w.written());
         },
         .ast, .inlineast => {
@@ -172,10 +180,7 @@ pub fn stCall(self: *State, i: usize) Error!void {
                 return;
             }
             switch (arg) {
-                .val => |v| {
-                    try param(self, st, name, T, try ops.convert(self, st.ccx, v, T, at), at);
-                    f.step = 0;
-                },
+                .val => |v| return argParam(self, i, st, name, T, v, at),
                 .ast => |x| {
                     try st.ptypes.append(self.a, T);
                     f.step = 2;
@@ -187,7 +192,14 @@ pub fn stCall(self: *State, i: usize) Error!void {
             const v = self.pop();
             const T = st.ptypes.pop().?;
             const name = func.params[st.pi].call[1].id.gets();
-            try param(self, st, name, T, try ops.convert(self, st.ccx, v, T, srcOf(st.args[st.pi].ast)), at);
+            return argParam(self, i, st, name, T, v, srcOf(st.args[st.pi].ast));
+        },
+        // what the function's `as` made of an argument
+        6 => {
+            const v = self.pop();
+            const T = st.ptypes.pop().?;
+            const name = func.params[st.pi].call[1].id.gets();
+            try param(self, st, name, T, try ops.convert(self, st.ccx, v, T, srcOf(f.node)), srcOf(f.node));
             f.step = 0;
         },
         3 => {
@@ -222,15 +234,19 @@ pub fn stCall(self: *State, i: usize) Error!void {
                 f.step = 4;
                 return self.pushEval(func.body, st.callee, st.ccx);
             }
-            // in @typeof, a function's type is its result type: it doesn't run
-            if (st.sig == null and !st.program and underTypeof(self, i)) return self.finish(i, try self.newKnown(R));
+            // in @typeof, a runtime function's type is its result type: it
+            // doesn't run. a compile-time one runs, effects and all, as it would
+            // anywhere: what it gives is what the rest is typed by
+            if (st.sig == null and !st.program and underTypeof(self, i) and !self.isCt(R))
+                return self.finish(i, try self.newKnown(R));
             if (self.isCt(R) or (ret_raw == .void and !self.isPtr(R) and st.ccx == null)) {
                 st.mode = .ct;
+                st.guard = ctGuardFor(self, st);
                 for (st.pvals.items) |v| if (!known(v)) return self.fail(at, "this function runs while compiling: its arguments have to be known", .{});
                 const vol = self.levels(R)[0].@"volatile" or (ret_raw == .void and !R.decorators.@"comptime");
                 if (!vol) {
                     st.key = try keyOf(self, st);
-                    if (func.cache.get(st.key)) |hit| return self.finish(i, if (R.decorators.@"&") hit else try ops.copy(self, null, hit, at));
+                    if (func.cache.get(st.key)) |hit| return self.finish(i, if (R.decorators.@"&") hit.val else try ops.copy(self, null, hit.val, at));
                 }
                 st.made = self.types.entries.items.len;
                 f.step = 4;
@@ -238,6 +254,7 @@ pub fn stCall(self: *State, i: usize) Error!void {
             }
             if (st.ccx == null) {
                 st.mode = .interp;
+                st.guard = ctGuardFor(self, st);
                 f.step = 4;
                 return self.pushEval(func.body, st.callee, null);
             }
@@ -245,8 +262,10 @@ pub fn stCall(self: *State, i: usize) Error!void {
             try self.checkRuntime(R, at);
             if (st.sig) |sig| {
                 const ts = self.entry(sig).?.fnptr;
-                if (!teq(try self.unq(R), try self.unq(ts[ts.len - 1]))) return sigFail(self, st, at);
-                for (st.ptypes.items, ts[0 .. ts.len - 1]) |pt, t| if (self.isCt(pt) or pt.decorators.@"&" or !teq(try self.unq(pt), try self.unq(t)))
+                // a reference, in a parameter or the result, is one in both
+                const tr = ts[ts.len - 1];
+                if (R.decorators.@"&" != tr.decorators.@"&" or !teq(try self.unq(R), try self.unq(tr))) return sigFail(self, st, at);
+                for (st.ptypes.items, ts[0 .. ts.len - 1]) |pt, t| if (self.isCt(pt) or pt.decorators.@"&" != t.decorators.@"&" or !teq(try self.unq(pt), try self.unq(t)))
                     return sigFail(self, st, at);
             }
             st.mode = .ver;
@@ -262,7 +281,8 @@ pub fn stCall(self: *State, i: usize) Error!void {
                 const t = deref(v.T);
                 if (pt.decorators.@"&") try cargs.append(self.a, try self.ptrTo(t)) else try cargs.append(self.a, t);
             }
-            const ver = try self.newVersion(func, cargs.items, R);
+            // a reference result comes back as where it is
+            const ver = try self.newVersion(func, cargs.items, if (R.decorators.@"&") try self.ptrTo(deref(R)) else R);
             try func.versions.put(self.a, st.key, ver);
             st.ver = ver;
             const vs = try self.newScope(func.scope, .func, func.scope.dir);
@@ -305,7 +325,12 @@ pub fn stCall(self: *State, i: usize) Error!void {
                 .ct => {
                     const r = try ops.convert(self, null, v, st.R, at);
                     if (st.key.len != 0 or !self.levels(st.R)[0].@"volatile") {
-                        if (st.key.len != 0) try func.cache.put(self.a, st.key, r);
+                        if (st.key.len != 0) {
+                            // the arguments as they were given, for @whereargs
+                            const args = try self.a.alloc(Val, st.pvals.items.len);
+                            for (st.pvals.items, args) |pv, *a| a.* = try ops.copy(self, null, pv, at);
+                            try func.cache.put(self.a, st.key, .{ .val = r, .args = args });
+                        }
                     }
                     if (deref(r.T).raw == .type and !self.isPtr(r.T)) {
                         const t = rd(Type, r).*;
@@ -324,7 +349,8 @@ pub fn stCall(self: *State, i: usize) Error!void {
                         try self.emit(ver, .{ .ret = cir.Reg_term });
                     } else {
                         const r = try ops.convert(self, ver, v, st.R, at);
-                        try self.emit(ver, .{ .ret = try self.materialize(ver, r, at) });
+                        const out = if (st.R.decorators.@"&") try self.addrOf(ver, r, at) else try self.materialize(ver, r, at);
+                        try self.emit(ver, .{ .ret = out });
                     }
                     ver.done = true;
                     if (st.sig != null) return emitFnptr(self, i);
@@ -334,6 +360,38 @@ pub fn stCall(self: *State, i: usize) Error!void {
         },
         else => unreachable,
     }
+}
+
+/// the `as` bound where the function was written, when it isn't the builtin
+/// one and v isn't a T already: v goes through it on the way in. not for a
+/// reference (it has to be the same storage), nor @any(), type or ast
+/// parameters, which take what they're given (and keep `as` from running on
+/// its own arguments)
+fn userAs(self: *State, st: *CallSt, T: Type, v: Val) Error!?Val {
+    if (T.decorators.@"&" or isBareAst(self, T)) return null;
+    if (!self.isPtr(T) and (T.raw == .any or T.raw == .type)) return null;
+    if (teq(try self.unq(v.T), try self.unq(T))) return null;
+    const x = (State.find(st.func.scope, "as") orelse return null) orelse return null;
+    const t = deref(x.T);
+    if (!self.isPtr(t) and t.raw == .builtin and rd(B, x).* == .as) return null;
+    return x;
+}
+
+/// v given for the parameter name, a T: through the function's `as` if it
+/// has its own, as it is otherwise
+fn argParam(self: *State, i: usize, st: *CallSt, name: []const u8, T: Type, v: Val, at: ?SrcRef) Error!void {
+    const f = self.fr(i);
+    if (try userAs(self, st, T, v)) |x| {
+        try st.ptypes.append(self.a, T);
+        f.step = 6;
+        const args = try self.a.alloc(Arg, 2);
+        args[0] = .{ .val = v };
+        args[1] = .{ .val = try self.typeVal(T) };
+        try self.push(.{ .tag = .eval, .node = f.node, .scope = st.caller, .cx = st.ccx, .base = 0 });
+        return self.callValue(self.frames.items.len - 1, x, args);
+    }
+    try param(self, st, name, T, try ops.convert(self, st.ccx, v, T, at), at);
+    f.step = 0;
 }
 
 pub fn param(self: *State, st: *CallSt, name: []const u8, T0: Type, v: Val, at: ?SrcRef) Error!void {
@@ -380,10 +438,11 @@ pub fn emitCall(self: *State, i: usize) Error!void {
     try args.append(self.a, cir.Reg_term);
     const fp = try self.newReg(cx, try self.fnptrOf(ver.args, ver.ret));
     try self.emit(cx, .{ .@"fn" = .{ .fnid = ver.id, .d = fp } });
-    const d = try self.newReg(cx, st.R);
+    const d = try self.newReg(cx, ver.ret);
     try self.emit(cx, .{ .call = .{ .@"fn" = fp, .d = d, .args = args.items.ptr } });
     if (deref(st.R).raw == .void and !self.isPtr(st.R)) return self.finish(i, try self.voidVal());
-    return self.finish(i, regVal(cx, d, st.R, false));
+    // a reference result: d holds where it is
+    return self.finish(i, regVal(cx, d, st.R, st.R.decorators.@"&"));
 }
 
 /// The program's function, called after the top level with argc and argv

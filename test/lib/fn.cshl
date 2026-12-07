@@ -2,11 +2,16 @@
 @using @import @path "bind.cshl";
 def fn = @fn[[a as @ast()], @inlineast(), {
   let fail =~ @len[a] != 2;
-  def rest = @if[fail,'(),@get[a, 1]];
+  def rest = @if[fail,'{},@get[a, 1]];
   fail = fail or (@len[rest]!=2);
   @if[fail,
-    '(@compileerror("")),
-    '@fn[`(@get[a, 0]), `(@get[rest, 0]), `(@get[rest, 1])]]
+    '(@compileerror("fn expects: fn args resulttype body")),
+    '{
+      @fn[
+      `(@get[a, 0]),
+      `(@get[rest, 0]),
+      `(@get[rest, 1])
+    ]}]
 }];
 
 @struct{

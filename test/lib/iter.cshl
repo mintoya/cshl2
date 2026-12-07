@@ -1,0 +1,181 @@
+@using @import @path "traits.cshl";
+@using @import @path "meta.cshl";
+
+def iter_result =~ fn [T as type] volatile(type) 
+  if @iscomptime(T) (volatile(T),T);
+
+trait Iterable =~ fn [T as type] type @struct{
+  def requires = @struct{
+    def next =~ signature~(@refT(T))(iter_result( ?(T.item) ))
+  };
+  @unbind iter_result;
+  def provides = @struct{};
+};
+def range =~ fn [start as any, end as @typeof(start)] any { 
+  def result = @struct{
+    def item = @typeof(start);
+    let place = start;
+    let end = end;
+  };
+  Iterable[result] = @struct{
+    def next =~ fn [self as @refT(result)]
+      (if @iscomptime(result.item) (volatile(?(result.item)), ?(result.item))) {
+      if self.place < self.end
+        (@returntype().of postinc(self.place,1) ,
+         @returntype().of null)
+    };
+  };
+  result()
+};
+
+def forever = @struct{
+  def item = ull;
+  let place = 0 as ull;
+};
+Iterable[forever] = @struct{
+  def next =~ fn [self as @refT(forever)] ?ull
+    (@returntype().of postinc(self.place,1));
+};
+
+def next_result =~ fn [T as type] type ~
+  if @iscomptime(T) (volatile(?T), ?T);
+
+
+def callable_of =~ fn [g as any] type @struct{
+  def Self = @this();
+  def call = g;
+  `'@bind[`@id("()"), fn [this as Self, x as any] any ~ call(x)];
+};
+
+def as_callable =~ fn [f as any] any ~
+  @if[@typeof(f) == @Fn(), callable_of(f)(), f];
+
+def mapped =~ fn [I as type, F as type] type {
+  def result = @struct{
+    def item = @typeof(@zero(F)(@zero(I.item)));
+    let inner = @ptr(I)();
+    let f = @zero(F);
+  };
+  Iterable[result] = @struct{
+    def next =~ fn [self as @refT(result)] next_result(result.item) {
+      // a zero map has nothing under it: nothing to give
+      if (self.inner as ull) == (0 as ull) (@returntype().of(null), {
+        def v = Iterable[I].next(@at self.inner);
+        if (v:is(@typeof(null)) == false) (
+          into(?(result.item), self.f(narrow(v, I.item))),
+          @returntype().of(null))
+      })
+    };
+  };
+  result
+};
+def map =~ fn [it as @refT(any), f as any] any {
+  def c = as_callable(f);
+  let r = mapped(@typeof(it), @typeof(c))();
+  r.inner = @where(it);
+  r.f = c;
+  r
+};
+def map_ =~ fn [a as ast] inline '{ map(_,`a) };
+
+def filtered =~ fn [I as type, F as type] type {
+  def result = @struct{
+    def item = I.item;
+    let inner = @ptr(I)();
+    let f = @zero(F);
+  };
+  Iterable[result] = @struct{
+    def next =~ fn [self as @refT(result)] next_result(result.item) {
+      let res = @returntype().of(null);
+      // a zero filter has nothing under it. otherwise: goes again past each
+      // item f says no to
+      if (self.inner as ull) == (0 as ull) ({}, @loop {
+        def v = Iterable[I].next(@at self.inner);
+        if v:is(@typeof(null)) ({}, {
+          def x = narrow(v, I.item);
+          if self.f(x) (res = into(?(result.item), x), @repeat());
+        });
+      });
+      res
+    };
+  };
+  result
+};
+def filter =~ fn [it as @refT(any), f as any] any {
+  def c = as_callable(f);
+  let r = filtered(@typeof(it), @typeof(c))();
+  r.inner = @where(it);
+  r.f = c;
+  r
+};
+def filter_ =~ fn [a as ast] inline '{ filter(_, `a) };
+
+def untilled =~ fn [I as type, F as type] type {
+  def result = @struct{
+    def item = I.item;
+    let inner = @ptr(I)();
+    let f = @zero(F);
+    let done = false;
+  };
+  Iterable[result] = @struct{
+    def next =~ fn [self as @refT(result)] next_result(result.item) {
+      let res = @returntype().of(null);
+      // a zero until has nothing under it
+      if self.done or ((self.inner as ull) == (0 as ull)) ({}, {
+        def v = Iterable[I].next(@at self.inner);
+        if v:is(@typeof(null)) ({}, {
+          def x = narrow(v, I.item);
+          if self.f(x) (
+            { self.done = true; },
+            { res = into(?(result.item), x); });
+        });
+      });
+      res
+    };
+  };
+  result
+};
+def until =~ fn [it as @refT(any), f as any] any {
+  def c = as_callable(f);
+  let r = untilled(@typeof(it), @typeof(c))();
+  r.inner = @where(it);
+  r.f = c;
+  r
+};
+def until_ =~ fn [a as ast] inline '{ until(_, `a) };
+
+
+def each =~ fn [a as ast] inline {
+  def item = @gensym(item);
+  def r    = @gensym(r);
+  def iter = @gensym(iter);
+  '{
+    let `iter = (_);
+    @loop {
+      def `item = Iterable[@typeof(`iter)].next(`iter);
+      if (`item):is(@typeof(null)) ({}, {
+        def `r =~
+          narrow(`item, @typeof(`iter).item)
+          |> `a;
+        @if[@typeof(`r) == bool, if `r (@repeat(), {}), @repeat()];
+      });
+    };
+    `iter
+  }
+};
+
+
+@struct{
+  def Iterable = Iterable;
+  def range = range;
+  def forever = forever;
+  
+  def each = each;
+  def map = map;
+  def filter = filter;
+  def until = until;
+
+  def map_ = map_;
+  def filter_ = filter_;
+  def until_ = until_;
+}

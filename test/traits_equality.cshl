@@ -3,6 +3,7 @@
 @using @import @path "lib/types.cshl";
 @using @import @path "lib/traits.cshl";
 
+
 trait Equality =~ fn [T as any] type @struct{
   def requires =~ @struct{
     def eq =~ signature~(T,T)bool;
@@ -12,11 +13,24 @@ trait Equality =~ fn [T as any] type @struct{
   };
 };
 
-Equality[bool] = @struct{
-  def eq =~ fn [self as bool, other as bool] bool
-    self == other;
+def Bool = @struct{
+  let b = bool();
+  def of =~ fn [b as bool] @this() {
+    let result = @this()();
+    result.b = b;
+    result
+  };
 };
+Equality[Bool] = @struct{
+  def eq =~ fn [self as Bool, other as Bool] bool
+    self.b == other.b;
+};
+def true = (1==1);
+def false = (0==1);
+def True = Bool.of(true);
+def False = Bool.of(false);
 
-let x = (1 == 1);
-(Equality[bool].eq(x, 1 == 1)) and Equality[bool].ne(x, 1 != 1)
-  and (Equality[bool].eq(x, 1 != 1) == (1 != 1))
+let x = True;
+Equality[Bool].eq(x,True) and 
+Equality[Bool].ne(x,False) and 
+(Equality[Bool].eq(x,False) == false)

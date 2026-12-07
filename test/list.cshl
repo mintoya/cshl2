@@ -1,0 +1,58 @@
+@using @import @path "lib/meta.cshl";
+@using @import @path "lib/slice.cshl";
+@using @import @path "lib/alloc.cshl";
+@using @import @path "lib/list.cshl";
+@using @import @path "lib/iter.cshl";
+// one list, given its allocator each call: comptime_alloc while compiling,
+// the C allocator at runtime
+def ct = comptime_alloc();
+def built = (fn [] comptime(ull) {
+  let xs = comptime(list(ull))();
+  let i = 0 as comptime(ull);
+  loop if i < 20 { xs:append(ct, i * i); i = i + 1; repeat() };
+  def r = (xs:get(19)) + xs.len * 1000;
+  xs:deinit(ct);
+  r
+})();
+def run = (fn [] ull {
+  let a = stdAllocator();
+  let ys = list(ull)();
+  let i = 0 as ull;
+  @loop if i < (20 as ull) { ys:append(a, i * i); i = i + (1 as ull); @repeat(); };
+  def v = ys:view();
+  def r = ((ys:get(19)) + v.len * 1000 + ys.items.len * 100000) as @any();
+  ys:deinit(a);
+  r
+})();
+// inserting a slice: at the front, in the middle, at the end
+def word =~ fn [a as @refT(any), xs as @refT(any)] void {
+  xs:insert(a, 0 as ull, slice(uc).array(@where "held"));
+  xs:insert(a, 2 as ull, slice(uc).array(@where "wor"));
+  xs:append(a, 33 as uc);
+  xs:insert(a, 0 as ull, slice(uc).array(@where ">"));
+};
+def hash =~ fn [xs as any] ull {
+  let h = 0 as ull;
+  range(0 as ull,xs.len) |> each 
+    h = h * (31 as ull) + (xs:get(_) as ull);
+  h
+};
+def ct_word = (fn [] comptime(ull) {
+  let xs = comptime(list(uc))();
+  word(ct, xs);
+  let h = 0 as comptime(ull);
+  range(0 as ull, xs.len)
+  |> each h = h * 31 + (xs:get(_) as comptime(ull));
+  xs:deinit(ct);
+  h
+})();
+def rt_word = (fn [] ull {
+  let a = stdAllocator();
+  let xs = list(uc)();
+  word(a, xs);
+  def h = hash(xs);
+  xs:deinit(a);
+  h
+})();
+// capacity went 8, 12, 18, 27; both made ">heworld!"
+(built == 20361) and (run == 2720361) and (ct_word == 55833706943562) and (rt_word == 55833706943562)

@@ -1,0 +1,123 @@
+@using @import @path "meta.cshl";
+@using @import @path "slice.cshl";
+@cinclude "stdlib.h";
+
+def voidp = @ptr(void);
+def comptime_assert =~ fn [c as comptime(bool)] comptime(void) {
+  if c ({}, @compileerror("assertion failed"));
+};
+
+def Allocator_inner = @struct{
+  let call = @fnptr[[@refT(@this()),ull,ull,voidp],voidp]();
+};
+def Allocator = @struct{
+  let call = @ptr(Allocator_inner)();
+
+  def raw =~ fn [self as @this(), from as ull, to as ull, p as voidp] voidp ~
+    (@at self.call):call(from, to, p);
+  def alloc =~ fn [
+    self as @this(),
+    length as ull,
+    T as type
+  ] slice(T) {
+    let r = slice(T)();
+    if length == (0 as ull) ({}, {
+      r.ptr = self:raw(0 as ull, length * @sizeof(T), voidp()) as @typeof(r.ptr);
+      r.len = length;
+    });
+    r
+  };
+  // ptr holds length items after: what it held, up to that many, is kept
+  def resize =~ fn [
+    self as @this(),
+    ptr as @refT(any),
+    length as ull
+  ] void {
+    comptime_assert(@wherefrom(@typeof(ptr)) == slice);
+    def size = @sizeof(@typeof(ptr).iterator.item);
+    // nothing to nothing isn't a call
+    if (ptr.len == (0 as ull)) and (length == (0 as ull)) ({}, {
+      ptr.ptr = self:raw(ptr.len * size, length * size, ptr.ptr as voidp) as @typeof(ptr.ptr);
+      ptr.len = length;
+    });
+  };
+  // ptr is freed, and empty after
+  def dealloc =~ fn [
+    self as @this(),
+    ptr as @refT(any)
+  ] void {
+    self:resize(ptr, 0 as ull);
+  };
+};
+
+// the C allocator: keeps nothing
+def std_fn =~ fn [self as @refT(Allocator_inner), from as ull, to as ull, p as voidp] voidp {
+  if from == (0 as ull) (@c().malloc(voidp, to),
+  if to == (0 as ull) ({ @c().free(void, p); voidp() },
+  @c().realloc(voidp, p, to)))
+};
+// its inner comes from C, as every other allocator's comes from the one
+// backing it
+def stdAllocator =~ fn [] Allocator {
+  let inner = @c().malloc(voidp, @sizeof(Allocator_inner) as ull) as @ptr(Allocator_inner);
+  (@at inner).call = std_fn as @typeof((@at inner).call);
+  let r = Allocator();
+  r.call = inner;
+  r
+};
+
+def comptime_alloc =~ fn [] any {
+  @struct{
+    def alloc =~ fn [
+      self as @this(),
+      length as ull,
+      T as type
+    ] volatile(comptime(slice(T))) {
+      let r = comptime(slice(T))();
+      if length == (0 as ull) ({}, {
+        r.ptr = @alloc(@arr[length, T]) as @typeof(r.ptr);
+        r.len = length;
+      });
+      r
+    };
+    def resize =~ fn [
+      self as @this(),
+      ptr as @refT(any),
+      length as ull
+    ] volatile(comptime(void)) {
+      comptime_assert(@wherefrom(@typeof(ptr)) == slice);
+      def T = @typeof(ptr).iterator.item;
+      if (ptr.len == (0 as ull)) and (length == (0 as ull)) ({}, {
+        let next = comptime(slice(T))();
+        if length == (0 as ull) ({}, {
+          next.ptr = @alloc(@arr[length, T]) as @typeof(next.ptr);
+          next.len = length;
+          let i = 0 as comptime(ull);
+          loop if (i < length) and (i < ptr.len) {
+            @get[@at next.ptr, i] = @get[@at ptr.ptr, i];
+            i = i + (1 as comptime(ull));
+            repeat()
+          };
+        });
+        if ptr.len == (0 as ull) ({}, @free(ptr.ptr));
+        ptr.ptr = next.ptr;
+        ptr.len = next.len;
+      });
+    };
+    def dealloc =~ fn [
+      self as @this(),
+      ptr as @refT(any)
+    ] volatile(comptime(void)) {
+      self:resize(ptr, 0 as ull);
+    };
+  }|()
+};
+
+@struct{
+  def voidp = voidp;
+  def comptime_assert = comptime_assert;
+  def Allocator_inner = Allocator_inner;
+  def Allocator = Allocator;
+  def stdAllocator = stdAllocator;
+  def comptime_alloc = comptime_alloc;
+}

@@ -1,0 +1,35 @@
+// a slice's sort puts its items in order by cmp, in place: repeats, the
+// empty one and one item too; down is the other order
+@using @import @path "lib/meta.cshl";
+@using @import @path "lib/slice.cshl";
+
+def up =~ fn [a as ill, b as ill] ii ~ a <=> b;
+def down =~ fn [a as ill, b as ill] ii ~ b <=> a;
+def sorted =~ fn [s as slice(ill), cmp as any] bool {
+  let ok = true;
+  let i = 1 as ull;
+  loop if i < s.len {
+    def c = cmp(s:get(i - (1 as ull)), s:get(i));
+    if c > (0 as @typeof(c)) (ok = false);
+    i = i + (1 as ull);
+    repeat()
+  };
+  ok
+};
+
+let a = @arr[9, ill]();
+@get[a, 0] = 5 as ill; @get[a, 1] = 3 as ill; @get[a, 2] = 8 as ill;
+@get[a, 3] = 1 as ill; @get[a, 4] = 3 as ill; @get[a, 5] = 9 as ill;
+@get[a, 6] = 0 as ill; @get[a, 7] = 7 as ill; @get[a, 8] = 3 as ill;
+let s = slice(ill).array(@where a);
+s:sort(up);
+def first = s:get(0) + (0 as ill);
+def ups = sorted(s, up);
+s:sort(down);
+let e = s:sub(0 as ull, 0 as ull);
+e:sort(up);
+let one = s:sub(0 as ull, 1 as ull);
+one:sort(up);
+
+ups and (first == (0 as ill)) and sorted(s, down) and (s:get(0) == (9 as ill))
+  and (s:get(8) == (0 as ill))

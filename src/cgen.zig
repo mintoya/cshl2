@@ -5,6 +5,7 @@ const List = std.ArrayList;
 const Writer = std.Io.Writer;
 const types = @import("types.zig");
 const Type = types.Type;
+const Decor = types.Decor;
 const irm = @import("ir.zig");
 const cir = irm.c;
 const lower = @import("lower.zig");
@@ -40,6 +41,15 @@ const Gen = struct {
         const q = lv[0];
         const quals: []const u8 = if (q.@"const" and q.@"volatile") "const volatile " else if (q.@"const") "const " else if (q.@"volatile") "volatile " else "";
         var name: []const u8 = undefined;
+        // a qualified struct, array or function pointer: the same C type, qualified
+        if (lv.len == 1 and State.isUser(t.raw) and quals.len != 0) {
+            const nl = try a.dupe(Decor, lv);
+            nl[0].@"const" = false;
+            nl[0].@"volatile" = false;
+            name = try std.fmt.allocPrint(a, "{s}{s}", .{ quals, try g.ctype(try s.withLevels(t, nl)) });
+            try g.names.put(a, key(t), name);
+            return name;
+        }
         if (lv.len > 1) {
             const pointee = try s.withLevels(t, lv[1..]);
             const pn = try g.ctype(pointee);
@@ -62,12 +72,15 @@ const Gen = struct {
                 .fnptr => |ts| {
                     var ps: List(u8) = .empty;
                     for (ts[0 .. ts.len - 1]) |p| {
-                        if (p.raw == .void and !s.isPtr(p)) continue;
+                        if (p.raw == .void and !s.isPtr(p) and !p.decorators.@"&") continue;
                         if (ps.items.len != 0) try ps.appendSlice(a, ", ");
                         try ps.appendSlice(a, try g.ctype(p));
+                        // a reference is passed as where it is
+                        if (p.decorators.@"&") try ps.appendSlice(a, " *");
                     }
                     if (ps.items.len == 0) try ps.appendSlice(a, "void");
-                    const rn = try g.ctype(ts[ts.len - 1]);
+                    const r = ts[ts.len - 1];
+                    const rn = if (r.decorators.@"&") try std.fmt.allocPrint(a, "{s} *", .{try g.ctype(r)}) else try g.ctype(r);
                     const id = g.n;
                     g.n += 1;
                     try g.decls.writer.print("typedef {s} (*t{d})({s});\n", .{ rn, id, ps.items });
@@ -131,7 +144,15 @@ const Gen = struct {
         const s = g.s;
         for (v.regs.items, 0..) |t, k| {
             if (g.isVoid(t)) continue;
-            try w.print("  {s} r{d};\n", .{ try g.ctype(t), k });
+            // a register is declared, then set: its own const can't be C's
+            const lv = s.levels(t);
+            var rt = t;
+            if (lv[0].@"const") {
+                const nl = try s.a.dupe(Decor, lv);
+                nl[0].@"const" = false;
+                rt = try s.withLevels(t, nl);
+            }
+            try w.print("  {s} r{d};\n", .{ try g.ctype(rt), k });
         }
         var loops: List(u32) = .empty;
         var nloops: u32 = 0;
@@ -277,10 +298,28 @@ pub fn emit(s: *State, w: *Writer) Error!void {
     for (s.includes.items) |inc| {
         if (inc.len > 0 and (inc[0] == '<' or inc[0] == '"')) try w.print("#include {s}\n", .{inc}) else try w.print("#include <{s}>\n", .{inc});
     }
-    try w.print("static const unsigned char cshl_rom[{d}] __attribute__((aligned(16))) = {{", .{@max(s.rom.items.len, 1)});
-    for (s.rom.items, 0..) |b, k| try w.print("{s}{d}", .{ if (k == 0) "" else ",", b });
-    if (s.rom.items.len == 0) try w.writeAll("0");
-    try w.writeAll("};\n");
+    // rom as words, so a word can hold an address in rom: cshl_rom + target
+    const ws = @sizeOf(usize);
+    const nwords = @max(std.mem.alignForward(usize, s.rom.items.len, ws) / ws, 1);
+    var relocs: std.AutoHashMapUnmanaged(u64, u64) = .empty;
+    defer relocs.deinit(s.a);
+    for (s.rom_relocs.items) |r| try relocs.put(s.a, r.at, r.target);
+    try w.print("typedef union {{ unsigned char b[{d}]; const void *p; }} cshl_rom_word;\n", .{ws});
+    try w.print("static const cshl_rom_word cshl_rom_w[{d}] __attribute__((aligned(16))) = {{", .{nwords});
+    for (0..nwords) |k| {
+        if (k != 0) try w.writeAll(",");
+        if (relocs.get(k * ws)) |t| {
+            try w.print("{{.p = (const unsigned char *)cshl_rom_w + {d}}}", .{t});
+            continue;
+        }
+        try w.writeAll("{.b = {");
+        for (0..ws) |j| {
+            const i = k * ws + j;
+            try w.print("{s}{d}", .{ if (j == 0) "" else ",", if (i < s.rom.items.len) s.rom.items[i] else 0 });
+        }
+        try w.writeAll("}}");
+    }
+    try w.writeAll("};\n#define cshl_rom ((const unsigned char *)cshl_rom_w)\n");
     try w.writeAll(g.decls.written());
     try w.writeAll(protos.written());
     try w.writeAll(funcs.written());

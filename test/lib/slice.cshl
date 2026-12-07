@@ -1,0 +1,105 @@
+@using @import @path "meta.cshl";
+@using @import @path "iter.cshl";
+@struct{
+  def slice =~ fn [T as type] type {
+    def r = @struct{
+      let len = ull();
+      let ptr = @ptr(@arr(0,T))();
+      def Self = @this();
+      def get   =~ fn [self as Self,idx as ull] @refT(T) 
+        @get[@at self.ptr,idx];
+      def sub   =~ fn [self as Self, start as ull, end as ull] Self {
+        let r = @returntype()();
+        r.ptr =~ self.ptr as ull
+          |>_ + @sizeof(T)*start
+          |>_  as @typeof(self.ptr);
+        r.len = end - start;
+        r
+      };
+      def array =~ fn [array as @ptr(any)] Self {
+        let res = @returntype()();
+        if @volatile@comptime@membertype[@typeof(@at array)] != @volatile@comptime(T)
+          (@compileerror("wrong item type"));
+        res.ptr = array;
+        res.len = @len[@at array];
+        res
+      };
+      def size  =~ fn [self as Self] ull
+        @sizeof(T) * self.len;
+      def cpyg =~ fn [self as @refT(Self), other as Self] void {
+        def n = min(other.len, self.len);
+        def reverse =~ {
+          def src = other.ptr as ull;
+          def dst = self.ptr as ull;
+          def span = @sizeof(T) * n;
+          (dst > src) and (dst < (src + span))
+        };
+        range(0 as ull, n as ull)
+        |> each{
+          def idx =~ if reverse (n - (1 as ull) - _,_);
+          self:get(idx) = other:get(idx);
+        };
+        
+      };
+      def cpym =~ fn [self as @refT(Self), other as Self] void 
+        @c().__builtin_memmove(
+          @typeof(self.ptr),
+          self.ptr,
+          other.ptr,
+          min(other:size(),self:size())
+        );
+      // its items in order, in place, by cmp(a, b): below 0 when a goes
+      // before b, as omap's. quicksort, the last item the pivot
+      def sort =~ fn [self as @refT(Self), cmp as any] void {
+        if self.len > (1 as ull) ({
+          def last = self.len - (1 as ull);
+          // items before store go before the pivot
+          let store = 0 as ull;
+          let i = 0 as ull;
+          let t = @zero(T);
+          loop if i < last {
+            def c = cmp(self:get(i), self:get(last));
+            if c < (0 as @typeof(c)) ({
+              t = self:get(i);
+              self:get(i) = self:get(store);
+              self:get(store) = t;
+              store = store + (1 as ull);
+            });
+            i = i + (1 as ull);
+            repeat()
+          };
+          t = self:get(last);
+          self:get(last) = self:get(store);
+          self:get(store) = t;
+          let lo = self:sub(0 as ull, store);
+          let hi = self:sub(store + (1 as ull), self.len);
+          lo:sort(cmp);
+          hi:sort(cmp);
+        });
+      };
+      def iterator = @struct{
+        def item = T;
+        let place = ull();
+        let curr = @struct{
+          let len = ull();
+          let ptr = @ptr(@arr(0,T))();
+        }();
+      };
+      def iterate =~ fn [self as Self] iterator {
+        let res = @returntype()();
+        res.curr.len = self.len;
+        res.curr.ptr = self.ptr;
+        res
+      };
+    };
+    Iterable[r.iterator] = @struct{
+      def next =~ fn [self as @refT(r.iterator)] ?T 
+        if self.place < self.curr.len ({
+          def result =~ @get[(@at self.curr.ptr),self.place];
+          self.place = self.place + 1;
+          @returntype().of(result)
+        },@returntype().of(null));
+    };
+    r
+  };
+}

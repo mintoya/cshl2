@@ -1,0 +1,69 @@
+@using @import @path "lib/meta.cshl";
+@using @import @path "lib/slice.cshl";
+@using @import @path "lib/alloc.cshl";
+
+// written once, against the shape: a is either allocator
+def push =~ fn [a as @refT(any), xs as @refT(any), v as any] void {
+  a:resize(xs, xs.len + (1 as ull));
+  xs:get(xs.len - (1 as ull)) = v;
+};
+
+// compile-time: a list built while compiling
+def ct = comptime_alloc();
+def built = (fn [] comptime(ull) {
+  let xs = comptime(slice(ull))();
+  push(ct, xs, 3 as ull);
+  push(ct, xs, 4 as ull);
+  push(ct, xs, 5 as ull);
+  def r = (xs:get(0)) * 100 + (xs:get(2)) + xs.len * 1000;
+  ct:dealloc(xs);
+  r
+})();
+// two allocations are two blocks: nothing is cached
+def a2 = ct:alloc(2 as ull, ull);
+def b2 = ct:alloc(2 as ull, ull);
+def apart = (a2.ptr as ull) != (b2.ptr as ull);
+
+// runtime: the C allocator
+def run = (fn [] ull {
+  let a = stdAllocator();
+  let ys = slice(ull)();
+  push(a, ys, 3 as ull);
+  push(a, ys, 4 as ull);
+  push(a, ys, 5 as ull);
+  // resizing keeps what was there
+  a:resize(ys, 100 as ull);
+  def r = (ys:get(0)) * 10 + (ys:get(2)) + ys.len * 100;
+  a:dealloc(ys);
+  r + (if ys.len == (0 as ull) (0 as ull, 1 as ull))
+})();
+
+// a derived one: its inner first, its own fields after; its call casts the
+// inner back. the Allocator handed out points at that inner
+def Counting = @struct{
+  let inner = Allocator_inner();
+  let backing = Allocator();
+  let live = ull();
+};
+def counting_fn =~ fn [self as @refT(Allocator_inner), from as ull, to as ull, p as voidp] voidp {
+  def c = (@where self) as @ptr(Counting);
+  if from == (0 as ull) ((@at c).live = (@at c).live + (1 as ull), {});
+  if to == (0 as ull) ((@at c).live = (@at c).live - (1 as ull), {});
+  (@at c).backing:raw(from, to, p)
+};
+def counted = (fn [] ull {
+  let c = Counting();
+  c.inner.call = counting_fn as @typeof(c.inner.call);
+  c.backing = stdAllocator();
+  let a = Allocator();
+  a.call = @where(c.inner);
+  let xs = slice(ull)();
+  push(a, xs, 3 as ull);
+  let ys = a:alloc(2 as ull, ull);
+  def two = c.live as @any();
+  a:dealloc(ys);
+  a:dealloc(xs);
+  two * 10 + c.live
+})();
+
+(built == 3305) and apart and (run == 10035) and (counted == 20)

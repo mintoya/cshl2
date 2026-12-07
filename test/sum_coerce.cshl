@@ -1,0 +1,14 @@
+@using @import @path "lib/meta.cshl";
+// with meta.cshl's as, a member goes where its sum is wanted, and a
+// narrower sum where a wider one is: calls included
+def first =~ fn [x as !ull] ull ~ if x:is(ull) (x:get(ull), 0 as ull);
+def second =~ fn [x as ?(!ull)] ull ~ if x:is(ull) (x:get(ull), 1 as ull);
+(fn [] ull {
+  def a = first(5 as ull);
+  def b = second(7 as ull);
+  def e = (!ull).of(err_t());
+  def c = second(e);
+  def d = second(null);
+  def f = (3 as ull) as !ull;
+  a * 1000 + b * 100 + c * 10 + d + f:get(ull) * 10000
+})() == 35711

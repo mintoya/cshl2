@@ -22,7 +22,7 @@ pub fn main(init: std.process.Init) !void {
         \\--emit-c        Print the program as C instead of running it.
         \\--test <dir>    Run every .cshl file in dir: each prints true, or is a program that exits 0, or fails with the error its first line names.
         \\--zig <path>    The zig whose `zig cc` compiles the C (default: zig).
-        \\<file>          The .cshl file to run.
+        \\<file>...       The .cshl file to run, then the arguments the program gets (after -- if they start with -).
         \\
     );
     const parsers = comptime .{ .file = clap.parsers.string, .dir = clap.parsers.string, .path = clap.parsers.string };
@@ -40,7 +40,8 @@ pub fn main(init: std.process.Init) !void {
         return clap.helpToFile(init.io, .stderr(), clap.Help, &params, .{});
     const zig = res.args.zig orelse "zig";
     if (res.args.@"test") |dir| std.process.exit(try runTests(init, arena, dir, zig));
-    const path = res.positionals[0] orelse {
+    const files = res.positionals[0];
+    const path = if (files.len > 0) files[0] else {
         std.debug.print("ccshl: missing <file>; see --help\n", .{});
         std.process.exit(2);
     };
@@ -76,7 +77,11 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     const exe = try build(init, arena, code, std.fs.path.stem(path), zig) orelse std.process.exit(1);
-    const run = try std.process.run(arena, init.io, .{ .argv = &.{exe} });
+    // the program's own arguments: what came after the file
+    const argv = try arena.alloc([]const u8, files.len);
+    argv[0] = exe;
+    @memcpy(argv[1..], files[1..]);
+    const run = try std.process.run(arena, init.io, .{ .argv = argv });
     var buf: [4096]u8 = undefined;
     var out = std.Io.File.stdout().writer(init.io, &buf);
     try out.interface.writeAll(run.stdout);
@@ -119,6 +124,14 @@ fn reportDiag(s: *lower.State, path: []const u8) void {
         .disk => |d| report(d.filename, d.content, at.off, s.diag.msg),
         .memory => std.debug.print("<macro>: error: {s}\n", .{s.diag.msg}),
     } else std.debug.print("{s}: error: {s}\n", .{ path, s.diag.msg });
+    for (s.diag.trace) |at| switch (at.src.*) {
+        .disk => |d| {
+            const line = std.mem.count(u8, d.content[0..at.off], "\n") + 1;
+            const col = at.off - (if (std.mem.lastIndexOfScalar(u8, d.content[0..at.off], '\n')) |nl| nl + 1 else 0) + 1;
+            std.debug.print("  called at {s}:{d}:{d}\n", .{ d.filename, line, col });
+        },
+        .memory => {},
+    };
 }
 
 fn report(path: []const u8, src: []const u8, off: u32, msg: []const u8) void {

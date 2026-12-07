@@ -7,7 +7,7 @@ def undef = @fn[[a as @ast()], @inlineast(), {
 }];
 def let = @fn[[a as @ast()], @inlineast(), {
   @if[@ast_stringeq(@get[a, 0], "=") == (0 == 1), @compileerror("expected let name = value")];
-  '@bind[`@get[a, 1],@at@where(`@get[a, 2])]
+  '@bind[`@get[a, 1],@at@where((`@get[a, 2]) as @any())]
 }];
 def discard = @fn[[names as @ast()],@inlineast(),{
   def discarditem  =~ @fn[[name as @ast()],@ast(),

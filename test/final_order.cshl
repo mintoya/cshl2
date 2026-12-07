@@ -1,0 +1,13 @@
+@using @import @path "test/lib/meta.cshl";
+@using @import @path "test/lib/errors.cshl";
+// ErrorName reads @final(Errors_list): an error made after its first runtime
+// call still has its name
+def a = Error"first";
+(fn [] ull {
+  let x = a;
+  def n1 = ErrorName(x);
+  def b = Error"second";
+  let y = b;
+  def n2 = ErrorName(y);
+  n1.len * 10 + n2.len
+})() == 56

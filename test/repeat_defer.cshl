@@ -1,0 +1,27 @@
+// a runtime @repeat runs the defers of every block it leaves, innermost
+// first: each turn of a loop ends its body's block, and a repeat of an outer
+// loop leaves the inner one's too
+@using @import @path "lib/meta.cshl";
+
+def bump =~ fn [n as @ptr(ill), by as ill] void { @at(n) = @at(n) * (10 as ill) + by; };
+def f =~ fn [n as @ptr(ill)] ill {
+  let k = 0 as ill;
+  let outer = 0 as ill;
+  @loop {
+    @bind[out, @thisloop()];
+    outer = outer + (1 as ill);
+    if outer < (3 as ill) ({
+      defer bump(n, 2 as ill);
+      @loop {
+        defer bump(n, 1 as ill);
+        k = k + (1 as ill);
+        // the outer loop again, from inside the inner one: 1 then 2
+        @repeat(out);
+      };
+    });
+  };
+  k
+};
+let n = 0 as ill;
+def r = f(@where n);
+(r == (2 as ill)) and (n == (1212 as ill))

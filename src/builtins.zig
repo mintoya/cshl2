@@ -137,8 +137,55 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
                 if (ver.loops == 0) return self.fail(at, "@repeat isn't in a loop", .{});
                 const target: usize = if (vs.len == 1) try self.usizeOf(vs[0], at) else ver.loops;
                 if (target == 0 or target > ver.loops) return self.fail(at, "@repeat names a loop it isn't in", .{});
-                try self.emit(ver, .{ .repeat = @intCast(ver.loops - target) });
-                return self.finish(i, try self.voidVal());
+                const out: u32 = @intCast(ver.loops - target);
+                // the blocks left on the way to that loop: their defers are
+                // lowered here, innermost first, before the jump. what they
+                // see of the block's value is nothing (void), as an unwind
+                var left: List(struct { st: *lower.BlockSt, scope: *Scope }) = .empty;
+                var passed: u32 = 0;
+                var k = i;
+                while (k > 0 and passed <= out) {
+                    k -= 1;
+                    const g = self.fr(k);
+                    if (g.cx != ver) continue;
+                    if (g.tag == .loop) passed += 1;
+                    if (g.tag == .block) {
+                        const n = if (g.p.blk.in_defers) g.p.blk.di else g.p.blk.defers.items.len;
+                        if (n != 0) try left.append(self.a, .{ .st = g.p.blk, .scope = g.scope });
+                    }
+                }
+                if (left.items.len == 0) {
+                    try self.emit(ver, .{ .repeat = out });
+                    return self.finish(i, try self.voidVal());
+                }
+                const nothing = try self.voidVal();
+                // this frame runs the outermost one's and then jumps; the
+                // others go on top of it, the innermost last, to run first
+                var j = left.items.len;
+                while (j > 0) {
+                    j -= 1;
+                    const lb = left.items[j];
+                    const n = if (lb.st.in_defers) lb.st.di else lb.st.defers.items.len;
+                    var defers: List(Ast) = .empty;
+                    try defers.appendSlice(self.a, lb.st.defers.items[0..n]);
+                    const st = try self.new(lower.BlockSt, .{
+                        .items = &.{},
+                        .defers = defers,
+                        .di = n,
+                        .in_defers = true,
+                        .yielded = nothing,
+                        .repeat = if (j == left.items.len - 1) out else null,
+                    });
+                    if (j == left.items.len - 1) {
+                        self.become(i, .block, .{ .blk = st });
+                        const fi = self.fr(i);
+                        fi.scope = lb.scope;
+                        fi.step = 2;
+                    } else {
+                        try self.push(.{ .tag = .block, .node = self.fr(i).node, .scope = lb.scope, .cx = ver, .step = 2, .base = 0, .p = .{ .blk = st } });
+                    }
+                }
+                return;
             }
             var serial: u32 = 0;
             if (vs.len == 1) serial = @intCast(try self.usizeOf(vs[0], at)) else {
@@ -156,6 +203,25 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             self.unwind = serial;
             self.vals.items.len = f.base;
             self.frames.items.len = i;
+        },
+        .final => {
+            try want(self, vs, 1, b, at);
+            const ver = cx orelse return self.fail(at, "@final is for runtime code: while compiling, its value isn't there yet", .{});
+            const v = vs[0];
+            if (!known(v)) return self.fail(at, "@final takes what's known while compiling: a runtime value is already read when it runs", .{});
+            const rt = try self.rtType(deref(v.T));
+            try self.checkRuntime(rt, at);
+            const n = try self.size(rt);
+            const d = try self.newReg(ver, rt);
+            if (n != 0) {
+                // a place for it in rom, filled once compiling is done
+                const z = try self.a.alloc(u8, n);
+                @memset(z, 0);
+                const off = try self.romOf(z);
+                try self.finals.append(self.a, .{ .off = off, .mem = v.loc.mem, .t = rt, .at = at });
+                try self.emit(ver, .{ .rom = .{ .d = d, .off = off } });
+            }
+            return self.finish(i, regVal(ver, d, rt, false));
         },
         .unfold => return self.finish(i, if (vs.len == 0) try self.voidVal() else vs[vs.len - 1]),
         .where => {
@@ -303,6 +369,26 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             };
             return self.finish(i, try self.boolVal(r));
         },
+        .whereargs => {
+            try want(self, vs, 1, b, at);
+            const t = try self.typeOf(vs[0], at);
+            const id = self.wherefrom.get(t.raw) orelse return self.fail(at, "{f} didn't come from a cached function", .{fmt.fmtT(self, t)});
+            if (self.whereargs.get(t.raw)) |made| return self.finish(i, try self.typeVal(self.mk(made)));
+            const func = self.functions.items[id];
+            // the cached call that gave t
+            var it = func.cache.valueIterator();
+            const hit = while (it.next()) |c| {
+                if (deref(c.val.T).raw == .type and !self.isPtr(c.val.T) and teq(rd(Type, c.val).*, t)) break c;
+            } else return self.fail(at, "{f} isn't what its function gave", .{fmt.fmtT(self, t)});
+            const ms = try self.a.alloc(types.TypeMap.StructMember, hit.args.len);
+            for (func.params, hit.args, ms) |p, a, *m| {
+                const at_ = deref(a.T);
+                m.* = .{ .type = at_, .value = a.loc.mem, .name = p.call[1].id.gets(), .field = false };
+            }
+            const idx = try self.types.add(self.a, &self.decors, .{ .@"struct" = ms });
+            try self.whereargs.put(self.a, t.raw, idx);
+            return self.finish(i, try self.typeVal(self.mk(idx)));
+        },
         .wherefrom => {
             try want(self, vs, 1, b, at);
             const t = try self.typeOf(vs[0], at);
@@ -354,7 +440,8 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             const x = try self.astOf(vs[0], at);
             if (x != .id) return self.fail(at, "@bind's name is a name, not {f}", .{x});
             try self.bind(f.scope, x.id.gets(), vs[1], at);
-            return self.finish(i, try self.voidVal());
+            // a declaration is the value it names: @if[@bind[a, c], a, ...]
+            return self.finish(i, vs[1]);
         },
         .unbind => {
             try want(self, vs, 1, b, at);
@@ -434,10 +521,11 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
 }
 
 pub fn resolvePath(self: *State, dir: []const u8, rel: []const u8) Error![]const u8 {
-    if (std.fs.path.isAbsolute(rel)) return self.a.dupe(u8, rel);
-    const p = try std.fs.path.join(self.a, &.{ dir, rel });
+    // one file, one path: files are kept by it, so ./a/../b and b are one import
+    if (std.fs.path.isAbsolute(rel)) return std.fs.path.resolve(self.a, &.{rel});
+    const p = try std.fs.path.resolve(self.a, &.{ dir, rel });
     if (std.Io.Dir.cwd().access(self.io, p, .{})) |_| return p else |_| {}
     // a path from where the compiler runs, as a root file's own are
-    if (std.Io.Dir.cwd().access(self.io, rel, .{})) |_| return self.a.dupe(u8, rel) else |_| {}
+    if (std.Io.Dir.cwd().access(self.io, rel, .{})) |_| return std.fs.path.resolve(self.a, &.{rel}) else |_| {}
     return p;
 }

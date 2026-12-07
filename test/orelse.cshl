@@ -1,0 +1,26 @@
+// x |> orelse(b) gives what x holds, or b when it's an error or null; b is
+// only made then
+@using @import @path "lib/meta.cshl";
+@using @import @path "lib/errors.cshl";
+
+def odd = Error"odd" as err_t;
+def half =~ fn [x as ill] (ill or err_t) ~
+  if (x % (2 as ill)) == (0 as ill) (
+    (ill or err_t).of(x / (2 as ill)),
+    (ill or err_t).of(odd));
+def bump =~ fn [n as @ptr(ill)] ill { @at(n) = @at(n) + (1 as ill); 0 as ill };
+
+let n = 0 as ill;
+def a =~ half(8 as ill) |> orelse(bump(@where n));
+def n1 = n + (0 as ill);
+def b =~ half(3 as ill) |> orelse(bump(@where n) + (9 as ill));
+def n2 = n + (0 as ill);
+
+// null too, and a sum of more than one value left
+def c =~ (?ill).of(null) |> orelse(5 as ill);
+def d =~ (ill or ull or err_t).of(odd) |> orelse(6 as ull);
+
+(a == (4 as ill)) and (n1 == (0 as ill))
+  and (b == (9 as ill)) and (n2 == (1 as ill))
+  and (c == (5 as ill))
+  and d:is(ull) and (d:get(ull) == (6 as ull))

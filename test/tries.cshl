@@ -1,0 +1,51 @@
+// tries(T){...} gives T or err_t; a failed try keeps the error and skips the
+// statements after it, the defers still run; errdefer only runs then; the body sees what's around it; an inner
+// tries' error stays in it
+@using @import @path "lib/meta.cshl";
+@using @import @path "lib/errors.cshl";
+
+def bump =~ fn [n as @ptr(ill), by as ill] void { @at(n) = @at(n) + by; };
+def odd = Error"odd" as err_t;
+def half =~ fn [x as ill] (ill or err_t) ~
+  if (x % (2 as ill)) == (0 as ill) (
+    (ill or err_t).of(x / (2 as ill)),
+    (ill or err_t).of(odd));
+
+def quarter =~ fn [n as @ptr(ill), x as ill] (ill or err_t) ~ tries(ill){
+  defer bump(n, 10 as ill);
+  errdefer bump(n, 1 as ill);
+  def h =~ try half(x);
+  try half(h)
+};
+
+let n = 0 as ill;
+def q1 = quarter(@where n, 8 as ill);
+def n1 = n + (0 as ill);
+def q2 = quarter(@where n, 6 as ill);
+def n2 = n + (0 as ill);
+// the first try fails: the defers still run, the rest doesn't
+def q3 = quarter(@where n, 3 as ill);
+def n3 = n + (0 as ill);
+def after =~ tries(ill){
+  try half(1 as ill);
+  bump(@where n, 1000 as ill);
+  0 as ill
+};
+def n4 = n + (0 as ill);
+
+// not in a function: the body uses base, from outside it
+let base = 3 as ill;
+def r =~ tries(ill){ (try half(base * (4 as ill))) + base };
+
+// the inner error is the inner tries' own
+def o =~ tries(ill){
+  def a =~ tries(ill){ try half(3 as ill) };
+  if a:is(err_t) (7 as ill, 0 as ill)
+};
+
+q1:is(ill) and (q1:get(ill) == (2 as ill)) and (n1 == (10 as ill))
+  and q2:is(err_t) and (n2 == (21 as ill))
+  and q3:is(err_t) and (n3 == (32 as ill))
+  and after:is(err_t) and (n4 == (32 as ill))
+  and r:is(ill) and (r:get(ill) == (9 as ill))
+  and o:is(ill) and (o:get(ill) == (7 as ill))

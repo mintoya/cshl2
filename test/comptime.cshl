@@ -1,0 +1,6 @@
+@using @import @path "test/lib/bind.cshl";
+@using @import @path "test/lib/fn.cshl";
+
+def t = @struct{let v = 5;};
+
+@comptime(t) == t

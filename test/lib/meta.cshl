@@ -10,7 +10,8 @@
   def false   = (1 != 1) as @bool();
   def typeof  = @typeof;
   def sizeof  = @sizeof;
-  def ptr       = @ptr;
+  def ptr     = @ptr;
+  def const   = @const;
   def comptime  = @comptime;
   def volatile  = @volatile;
   def min =~ fn [a as any, b as @typeof(a)] @typeof(a) ~
@@ -19,17 +20,21 @@
     if a > b (a,b);
   def postinc =~ fn [a as @ast(), i as @ast()] @inlineast() {
     def keep = @gensym(keep);
+    def v = @gensym(v);
     '{
-      def `keep = `a as @any();
-      `a = `a + `i;
+      def `v = @where(`a);
+      def `keep = @at(`v) as @any();
+      @at(`v) = `keep + `i;
       `keep
     }
   };
   def preinc =~ fn [a as @ast(), i as @ast()] @inlineast() {
     def keep = @gensym(keep);
+    def v = @gensym(v);
     '{
-      def `keep = `a + `i;
-      `a = `keep;
+      def `v = @where(`a);
+      def `keep = @at(`v) + `i;
+      @at(`v) = `keep;
       `keep
     }
   };
@@ -46,19 +51,30 @@
     def body = @get[rest,1];
     def field  =~ fn [x as ast] ast '(let `x = `x);
     def unpack =~ fn [x as ast] ast '(def `x = this.`x);
+    def Self = @gensym(Self);
+    def rT = @gensym(rT);
     '{
-      def resultT = ~@struct{
-        def Self = @this();
+      def `rT = ~@struct{
+        def `Self = @this();
         ..`(@apply[field, caps]);
-        `'@bind[`@id("()"),@fn[[this as Self,..`args],`ret,{
+        `'@bind[`@id("()"),@fn[[this as `Self,..`args],`ret,{
           ..`(@apply[unpack, caps]);
           undef this;
           `body
         }]];
       };
-      resultT()
+      (`rT)()
     }
   };
+  def cl = closure;
+  def pipe =~ fn [a as ast, e as ast] inline {
+    def v = @gensym(piped);
+    '{
+      def `v = `a;
+      { def _ = `v; `e }
+    }
+  };
+  ` '@bind[`@id("|>"), pipe];
   def cons =~ fn [in as ast] inline {
     def res = @gensym(result);
     def T = @get[in,0];
@@ -80,7 +96,9 @@
   @using @import @path "fn.cshl";
   @using @import @path "if.cshl";
   @using @import @path "match.cshl";
-  @using @import @path "optional.cshl";
   @using @import @path "types.cshl";
   @using @import @path "bind.cshl";
+  @using @import @path "sum.cshl";
+  // as: conversions a type opts into, sums taking their members
+  @using @import @path "convert.cshl";
 }

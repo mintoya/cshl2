@@ -1,14 +1,7 @@
-// traits, written in the language: trait Name =~ fn [T as any] type struct{
-// requires; provides } makes Name[T] the place for T's impl. It can be assigned
-// once; after that it gives the impl with the trait's defaults (provides).
-// signature~(A, B) R makes a requirement: a call is tried, and @typeof checks
-// what it gives. Impls are checked against requires once everything is done.
 @using @import @path "bind.cshl";
 @using @import @path "fn.cshl";
 @using @import @path "types.cshl";
 
-// signature~(A, B) R: a predicate on functions: whether f takes an A and a B
-// and gives an R, tried as a call (@typeof doesn't run it)
 def signature =~ fn [a as ast] inline {
   def inner = @get[a, 1];
   def zero =~ fn [t as ast] ast '(@zero(`t));
@@ -17,11 +10,6 @@ def signature =~ fn [a as ast] inline {
     @if[@compiles(@typeof(`tried)), @typeof(`tried) == `@get[inner, 1], 1 != 1]]
 };
 
-// trait Name =~ fn [T as any] type struct{ requires; provides }: binds Name,
-// and only Name. Name[T] is T's impl: one place per T (the call that makes it
-// is cached by T), assignable until it's assigned, then the impl with the
-// trait's defaults. Whatever impls are assigned are checked once everything
-// is done. The rest is inside the block it binds Name to.
 def trait =~ fn [a as ast] inline '@bind[`@get[a, 1], {
   @bind[desc, `@get[a, 2]];
   {

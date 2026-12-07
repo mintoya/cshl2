@@ -1,0 +1,62 @@
+// list(T), as zig's unmanaged lists: items, of which len are in use. it
+// keeps no allocator: each call that allocates is given one, and it has to
+// be the same one every time. comptime(list(T)) with comptime_alloc is the
+// same list at compile time
+@using @import @path "meta.cshl";
+@using @import @path "slice.cshl";
+
+def list =~ fn [T as type] type @struct{
+  def item = T;
+  let items = slice(T)();
+  let len = ull();
+  def insert =~ fn [self as @refT(any), a as @refT(any), at as ull, s as any] void {
+    def n = s.len;
+    def need = self.len + n;
+    if need > self.items.len (
+      a:resize(self.items, max(need, max(8 as ull, self.items.len + self.items.len / (2 as ull)))),
+      {});
+    let k = self.len;
+    loop if k > at {
+      k = k - (1 as ull);
+      self.items:get(k + n) = self.items:get(k);
+      repeat()
+    };
+    let j = 0 as ull;
+    loop if j < n {
+      self.items:get(at + j) = s:get(j);
+      j = j + (1 as ull);
+      repeat()
+    };
+    self.len = need;
+  };
+  
+  def append =~ fn [self as @refT(any), a as @refT(any), v as any] void {
+    let one = @arr[1, T]();
+    @get[one, 0] = v;
+    self:insert(a, self.len, slice(T).array(@where(one)));
+  };
+  // n items from at taken out: what was after them moves down
+  def remove =~ fn [self as @refT(any), at as ull, n as ull] void {
+    let k = at;
+    loop if (k + n) < self.len {
+      self.items:get(k) = self.items:get(k + n);
+      k = k + (1 as ull);
+      repeat()
+    };
+    self.len = self.len - n;
+  };
+  def get =~ fn [self as any, i as ull] @refT(T) ~ self.items:get(i);
+  // the ones in use
+  def view =~ fn [self as any] slice(T) ~ self.items:sub(0 as ull, self.len);
+
+  def clear =~ fn [self as @refT(any)] void { self.len = 0 as ull; };
+
+  def deinit =~ fn [self as @refT(any), a as @refT(any)] void {
+    a:dealloc(self.items);
+    self.len = 0 as ull;
+  };
+};
+
+@struct{
+  def list = list;
+}

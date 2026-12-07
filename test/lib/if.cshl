@@ -6,4 +6,20 @@
     @if[@len[a] != 2,
       '@compileerror(""),
       '@if[`@get[a,0],..`@get[a,1]]];
+
+  def ifas =~ fn [t as @ast()] @inlineast() {
+    def ty = @gensym(ty);
+    '{
+      @fn[[p as @ast()],@inlineast(),{
+        '{
+          def `ty = `t;
+          @if[
+            \`@get[p,0],
+            \`@get[@get[p,1],1] as `ty,
+            \`@get[@get[p,1],2] as `ty,
+          ]
+        }
+      }]
+    }
+  };
 }

@@ -1,0 +1,60 @@
+@using @import @path "meta.cshl";
+@using @import @path "slice.cshl";
+@using @import @path "list.cshl";
+//@using @import @path "convert.cshl";
+
+def omap =~ fn [K as type, V as type, cmp as any] type @struct{
+  def Entry = @struct{
+    let key = @zero(K);
+    let val = @zero(V);
+  };
+  let entries = list(Entry)();
+  // the first place whose key isn't before key: where it is, or would go
+  def place =~ fn [self as any, key as any] ull {
+    let lo = 0 as ull;
+    let hi = self.entries.len;
+    loop if lo < hi {
+      def mid = lo + (hi - lo) / (2 as ull);
+      def c = cmp(self.entries:get(mid).key, key);
+      if c < (0 as @typeof(c)) (lo = mid + (1 as ull), hi = mid);
+      repeat()
+    };
+    lo
+  };
+  def at_key =~ fn [self as any, i as ull, key as any] bool {
+    if i < self.entries.len ({
+      def c = cmp(self.entries:get(i).key, key);
+      c == (0 as @typeof(c))
+    }, false)
+  };
+  def get =~ fn [self as any, key as any] ?V {
+    def i = self:place(key);
+    if self:at_key(i, key) (
+      self.entries:get(i).val as @returntype(),
+      null as @returntype())
+  };
+  def put =~ fn [self as @refT(any), a as @refT(any), key as any, val as any] void {
+    def i = self:place(key);
+    if self:at_key(i, key) ({ self.entries:get(i).val = val; }, {
+      let e = @arr[1, Entry]();
+      @get[e, 0].key = key;
+      @get[e, 0].val = val;
+      self.entries:insert(a, i, slice(Entry).array(@where(e)));
+    });
+  };
+  // whether key was there; it isn't after
+  def remove =~ fn [self as @refT(any), key as any] bool {
+    def i = self:place(key);
+    def found = self:at_key(i, key);
+    if found ({ self.entries:remove(i, 1 as ull); }, {});
+    found
+  };
+  def len =~ fn [self as any] ull ~ self.entries.len;
+  // the entries, in order
+  def view =~ fn [self as any] slice(Entry) ~ self.entries:view();
+  def deinit =~ fn [self as @refT(any), a as @refT(any)] void { self.entries:deinit(a); };
+};
+
+@struct{
+  def omap = omap;
+}

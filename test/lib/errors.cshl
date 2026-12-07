@@ -1,0 +1,149 @@
+@using @import @path "meta.cshl";
+@using @import @path "slice.cshl";
+
+let Errors_list =~ (comptime slice slice const uc)();
+def ErrorName =~ fn [value as err_t] const(slice(const(uc))) ~
+  if value.val == 0 (@returntype()(), @final(Errors_list):get(value.val - 1));
+
+def comptime_strcmp =~ fn [a as any, b as any] comptime(bool) {
+  if @typeof(a) != @arr[@len[a],@comptime(uc)] 
+    (@compileerror("this takes a comptime string"));
+  if @typeof(b) != @arr[@len[b],@comptime(uc)] 
+    (@compileerror("this takes a comptime string"));
+  if (@len[b]!= @len[a]) (false, {
+      let res = true;
+      let place = ull();
+      @loop if res and (place < @len[b]) {
+        res = @get[a,place] == @get[b,place];
+        place = place + 1;
+        @repeat();
+      };
+      res
+  })
+};
+def Error =~ fn [str as any] comptime(err_t) {
+  if @typeof(str) != @arr[@len[str],@comptime(uc)] 
+    (@compileerror("this takes a comptime string"));
+  let place = ull();
+  let nfound = true;
+  loop if (place < Errors_list.len) and (nfound) {
+    nfound = comptime_strcmp(
+      str,
+      @at {
+        let it = Errors_list:get(place);
+        let ptr = @where(it:get(0)); // ptr to const uc
+        ptr as @ptr(@arr[it.len,comptime uc])
+      },
+    ) == false;
+    place = place+1;
+    @repeat();
+  };
+  if nfound {
+    def n = Errors_list.len;
+    // the name, copied out of str so it outlives this call
+    def name = @alloc(@arr[@len[str], uc]);
+    let j = ull();
+    @loop if j < @len[str] {
+      @get[@at name, j] = @get[str, j];
+      j = j + 1;
+      @repeat();
+    };
+    // old entries, then the new one
+    def new_list = @alloc(@arr[n + 1, slice(const uc)]);
+    let i = ull();
+    @loop if i < n {
+      @get[@at new_list, i] = Errors_list:get(i);
+      i = i + 1;
+      @repeat();
+    };
+    let entry = slice(const uc)();
+    entry.ptr = name as @typeof(entry.ptr);
+    entry.len = @len[str];
+    @get[@at new_list, n] = entry;
+    if n > 0 (@free(Errors_list.ptr));
+    Errors_list.ptr = new_list as @typeof(Errors_list.ptr);
+    Errors_list.len = n + 1;
+  };
+
+  let res = err_t();
+  res.val = (if nfound (place + 1, place));
+  res
+};
+
+def tries_in =~ fn [body as ast, T as ast] inline {
+  def R = @gensym(R);
+  def lift = @gensym(lift);
+  def res = @gensym(res);
+  def failed = @gensym(failed);
+  def tv = @gensym(tv);
+  def x = @gensym(x);
+  def n = @len[body];
+  @if[n < 2, @compileerror("tries takes a body that ends in a value")];
+
+  let rest = '{
+    def `x = `(@get[body, n - 1]);
+    if `failed ({}, { `res = (`lift)(`x); })
+  };
+
+  let k = n - 2;
+  @loop @if[k >= 1, {
+    rest = '{ `(@get[body, k]); if `failed ({}, `rest) };
+    k = k - 1;
+    @repeat()
+  }];
+  '{
+    def `R = (`T) or err_t;
+
+    def `lift = (fn [v as any] `R ~ @if[@typeof(v) == `R, v, (`R).of(v)]);
+
+    let `res = (`R)();
+    let `failed = (0 == 1);
+
+    def yielded =~ fn [] inline '`res;
+    def errdefer =~ fn [d as ast] inline '@defer(if (`res):is(err_t) (\`d));
+    def try =~ fn [e as ast] inline '{
+      def `tv = \`e;
+      @if[
+        (@typeof(`tv) == err_t)
+      , {
+        `res = (`R).of(`tv); `failed = (1 == 1);
+      }, {
+        if (`tv):is(err_t) ({
+          `res = (`R).of((`tv):get(err_t));
+          `failed = (1 == 1);
+        });
+        narrow(`tv, without(@typeof(`tv), err_t))
+      }]
+    };
+    `rest;
+    `res
+  }
+};
+def tries =~ fn [T as ast] inline '(fn [body as ast] inline '(tries_in(\`body, `T)));
+
+def orelse =~ fn [b as ast] inline {
+  def in = @gensym(in);
+  def T = @gensym(T);
+  def OK = @gensym(OK);
+  def lift = @gensym(lift);
+  '{
+    def `in = _;
+    def `T = @typeof(`in);
+    def `OK = without(`T, err_t or null_t);
+
+    def `lift = (fn [v as any] `OK ~ @if[@typeof(v) == `OK, v, (`OK).of(v)]);
+    @if[`OK == `T, `in,
+      if @if[without(`T, err_t) != `T, (`in):is(err_t), false]
+        or @if[without(`T, null_t) != `T, (`in):is(null_t), false] (
+        (`lift)(`b),
+        narrow(`in, `OK))]
+  }
+};
+
+@struct{
+  def orelse = orelse;
+  def Error = Error;
+  def ErrorName = ErrorName;
+  def tries_in = tries_in;
+  def tries = tries;
+}
