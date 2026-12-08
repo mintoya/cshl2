@@ -1,0 +1,9 @@
+// error: both branches of a runtime if are code
+@using @import @path "lib/meta.cshl";
+// a runtime bool makes a runtime if, even when its value is known: both
+// branches are lowered. only a compile-time condition picks one while compiling
+let flag = true;
+fn [] ii {
+  @if[@isptr(ull), @compileerror "a compile-time if lowered its untaken branch", 0 as ii];
+  @if[flag, 0 as ii, @compileerror "both branches of a runtime if are code"]
+}

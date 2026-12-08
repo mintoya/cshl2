@@ -1,0 +1,9 @@
+// error: runtime code can't write storage made while compiling
+@using @import @path "lib/meta.cshl";
+// the top level's storage is made while compiling; runtime code writing it
+// is an error whether the value written is known or not
+let g = 0 as ull;
+fn [] ii {
+  g = 5;
+  0 as ii
+}
