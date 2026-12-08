@@ -7,7 +7,7 @@ def Counter = @struct{
 };
 def add =~ fn [self as @refT(Counter), by as ull] ull { self.n = self.n + by; self.n };
 def bump =~ fn [x as @refT(ull)] @refT(ull) { x = x + (1 as ull); x };
-(fn [] ull {
+def run =~ fn [] ull {
   let c = Counter();
   c.step = add as @typeof(c.step);
   c:step(3 as ull);
@@ -16,4 +16,8 @@ def bump =~ fn [x as @refT(ull)] @refT(ull) { x = x + (1 as ull); x };
   def bp = bump as @fnptr[[@refT(ull)], @refT(ull)];
   bp(k) = (50 as ull);
   c.n * 100 + k
-})() == 750
+};
+// the program: what runs at runtime, checked; it exits 0 when it all holds
+fn [] ii {
+  if run() == 750 (0 as ii, 1 as ii)
+}

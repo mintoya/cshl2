@@ -66,11 +66,12 @@ def stdAllocator =~ fn [] Allocator {
   r
 };
 
+// a compile-time value: it only exists while compiling, so it's typed that way
 def comptime_alloc =~ fn [] any {
-  @struct{
+  comptime(@struct{
     def alloc =~ fn [
       self as @this(),
-      length as ull,
+      length as comptime(ull),
       T as type
     ] volatile(comptime(slice(T))) {
       let r = comptime(slice(T))();
@@ -83,7 +84,7 @@ def comptime_alloc =~ fn [] any {
     def resize =~ fn [
       self as @this(),
       ptr as @refT(any),
-      length as ull
+      length as comptime(ull)
     ] volatile(comptime(void)) {
       comptime_assert(@wherefrom(@typeof(ptr)) == slice);
       def T = @typeof(ptr).iterator.item;
@@ -110,7 +111,7 @@ def comptime_alloc =~ fn [] any {
     ] volatile(comptime(void)) {
       self:resize(ptr, 0 as ull);
     };
-  }|()
+  })()
 };
 
 @struct{

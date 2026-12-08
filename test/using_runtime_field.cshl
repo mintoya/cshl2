@@ -1,0 +1,10 @@
+// error: is a runtime field: give a function that makes it instead
+@using @import @path "lib/meta.cshl";
+// @using brings in what a struct defines; runtime state comes from a function
+// that makes it, as stdAllocator() does
+def S = @struct{
+  let n = ull();
+  def twice =~ fn [x as ull] ull ~ x * (2 as ull);
+};
+@using S;
+0

@@ -14,7 +14,7 @@ def built = (fn [] comptime(ull) {
   xs:deinit(ct);
   r
 })();
-def run = (fn [] ull {
+def run =~ fn [] ull {
   let a = stdAllocator();
   let ys = list(ull)();
   let i = 0 as ull;
@@ -23,7 +23,7 @@ def run = (fn [] ull {
   def r = ((ys:get(19)) + v.len * 1000 + ys.items.len * 100000) as @any();
   ys:deinit(a);
   r
-})();
+};
 // inserting a slice: at the front, in the middle, at the end
 def word =~ fn [a as @refT(any), xs as @refT(any)] void {
   xs:insert(a, 0 as ull, slice(uc).array(@where "held"));
@@ -46,13 +46,16 @@ def ct_word = (fn [] comptime(ull) {
   xs:deinit(ct);
   h
 })();
-def rt_word = (fn [] ull {
+def rt_word =~ fn [] ull {
   let a = stdAllocator();
   let xs = list(uc)();
   word(a, xs);
   def h = hash(xs);
   xs:deinit(a);
   h
-})();
+};
 // capacity went 8, 12, 18, 27; both made ">heworld!"
-(built == 20361) and (run == 2720361) and (ct_word == 55833706943562) and (rt_word == 55833706943562)
+// the program: what runs at runtime, checked; it exits 0 when it all holds
+fn [] ii {
+  if (built == 20361) and (run() == 2720361) and (ct_word == 55833706943562) and (rt_word() == 55833706943562) (0 as ii, 1 as ii)
+}

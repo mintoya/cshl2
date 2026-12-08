@@ -3,7 +3,7 @@
 @using @import @path "lib/meta.cshl";
 @using @import @path "lib/errors.cshl";
 
-def odd = Error"odd" as err_t;
+def odd = Error"odd";
 def half =~ fn [x as ill] (ill or err_t) ~
   if (x % (2 as ill)) == (0 as ill) (
     (ill or err_t).of(x / (2 as ill)),

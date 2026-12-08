@@ -20,12 +20,12 @@ def built = (fn [] comptime(ull) {
   r
 })();
 // two allocations are two blocks: nothing is cached
-def a2 = ct:alloc(2 as ull, ull);
-def b2 = ct:alloc(2 as ull, ull);
+def a2 = ct:alloc(2, ull);
+def b2 = ct:alloc(2, ull);
 def apart = (a2.ptr as ull) != (b2.ptr as ull);
 
 // runtime: the C allocator
-def run = (fn [] ull {
+def run =~ fn [] ull {
   let a = stdAllocator();
   let ys = slice(ull)();
   push(a, ys, 3 as ull);
@@ -36,7 +36,7 @@ def run = (fn [] ull {
   def r = (ys:get(0)) * 10 + (ys:get(2)) + ys.len * 100;
   a:dealloc(ys);
   r + (if ys.len == (0 as ull) (0 as ull, 1 as ull))
-})();
+};
 
 // a derived one: its inner first, its own fields after; its call casts the
 // inner back. the Allocator handed out points at that inner
@@ -51,7 +51,7 @@ def counting_fn =~ fn [self as @refT(Allocator_inner), from as ull, to as ull, p
   if to == (0 as ull) ((@at c).live = (@at c).live - (1 as ull), {});
   (@at c).backing:raw(from, to, p)
 };
-def counted = (fn [] ull {
+def counted =~ fn [] ull {
   let c = Counting();
   c.inner.call = counting_fn as @typeof(c.inner.call);
   c.backing = stdAllocator();
@@ -64,6 +64,9 @@ def counted = (fn [] ull {
   a:dealloc(ys);
   a:dealloc(xs);
   two * 10 + c.live
-})();
+};
 
-(built == 3305) and apart and (run == 10035) and (counted == 20)
+// the program: what runs at runtime, checked; it exits 0 when it all holds
+fn [] ii {
+  if (built == 3305) and apart and (run() == 10035) and (counted() == 20) (0 as ii, 1 as ii)
+}

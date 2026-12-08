@@ -56,7 +56,7 @@ def trait =~ fn [a as ast] inline '@bind[`@get[a, 1], {
       };
       @at(p)
     }]];
-    @fn[[T as @type()], @refT(@any()), {
+    @fn[[T as @type()], @refT(@volatile(@any())), {
       @bind[s, slot(T)];
       @if[s == @zero(@type()), s,
         full(s, desc(T).provides, desc(T).requires) as @refT(@const(@type()))]

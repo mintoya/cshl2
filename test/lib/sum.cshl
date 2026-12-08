@@ -48,7 +48,8 @@ def sum =~ fn [M as any] type {
     // one holding v, as the member v's type is
     def of =~ fn [v as any] Self {
       let r = Self();
-      r.tag = index(@typeof(v)) as uc;
+      // the member its type is, whatever qualifies it (a compile-time v too)
+      r.tag = index(@unqualified(@typeof(v))) as uc;
       // its bytes: setting up storage, not assigning, so a const v goes in too
       def B = @arr[@sizeof(@typeof(v)), uc];
       @at((@where r.data) as @ptr(B)) = @at((@where v) as @ptr(B));
