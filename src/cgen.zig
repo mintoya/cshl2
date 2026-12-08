@@ -170,7 +170,25 @@ const Gen = struct {
                     const src: []const u8 = if (m.kind == cir.MOV_PV or m.kind == cir.MOV_PP) "" else "&";
                     try w.print("memcpy({s}r{d}, {s}r{d}, {d});\n", .{ dst, m.r, src, m.l, m.size });
                 } else try w.writeAll(";\n"),
-                .rom => |r| try w.print("memcpy(&r{d}, cshl_rom + {d}, sizeof r{d});\n", .{ r.d, r.off, r.d }),
+                .rom => |r| {
+                    const len = try s.size(v.regs.items[r.d]);
+                    // the bytes themselves, unless an address is among them:
+                    // that's only known as a place in rom
+                    const addr = for (s.rom_relocs.items) |x| {
+                        if (r.off < x.at + @sizeOf(usize) and x.at < r.off + len) break true;
+                    } else false;
+                    const end = @min(r.off + len, s.rom.items.len);
+                    const bytes: []const u8 = if (r.off < end) s.rom.items[r.off..end] else &.{};
+                    if (addr) {
+                        try w.print("memcpy(&r{d}, cshl_rom + {d}, sizeof r{d});\n", .{ r.d, r.off, r.d });
+                    } else if (std.mem.allEqual(u8, bytes, 0)) {
+                        try w.print("memset(&r{d}, 0, {d});\n", .{ r.d, len });
+                    } else {
+                        try w.print("memcpy(&r{d}, \"", .{r.d});
+                        for (0..len) |k| try w.print("\\x{x:0>2}", .{if (k < bytes.len) bytes[k] else 0});
+                        try w.print("\", {d});\n", .{len});
+                    }
+                },
                 .math => |m| {
                     const op: []const u8 = switch (m.op) {
                         cir.MathKind_add => "+",

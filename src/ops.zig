@@ -218,30 +218,24 @@ pub fn copy(self: *State, cx: ?*Version, v: Val, at: ?SrcRef) Error!Val {
 pub fn retype(self: *State, cx: ?*Version, v: Val, t: Type, at: ?SrcRef) Error!Val {
     var c = try copy(self, cx, v, at);
     c.T = t;
-    if (c.loc == .reg) c.loc.reg.ver.regs.items[c.loc.reg.r] = t;
+    if (c.loc == .reg) c.loc.reg.ver.body().regs.items[c.loc.reg.r] = t;
     return c;
 }
 
 /// v as T
 pub fn convert(self: *State, cx: ?*Version, v: Val, T: Type, at: ?SrcRef) Error!Val {
     const vt = deref(v.T);
-    if (T.raw == .any and self.levels(T).len == 1) {
-        if (T.decorators.@"&") {
-            var r = v;
-            r.T.decorators.@"&" = true;
-            return r;
-        }
-        // a copy, of the value as it is: no reference, no comptime, no
-        // const or volatile on it
-        return retype(self, cx, v, try self.unq(v.T), at);
-    }
+    if (T.decorators.rest) return self.fail(at, "a @var() is only a function's last parameter", .{});
     if (T.raw == .any) {
-        // decorators on @any() must match the value's, outermost first
+        // @any() is a mask: the value keeps what it is, and what's on the
+        // mask it has to have, outermost first
         const tl = self.levels(T);
         const vl = self.levels(vt);
         if (vl.len < tl.len) return self.fail(at, "a {f} doesn't match {f}", .{ fmt.fmtT(self, vt), fmt.fmtT(self, T) });
-        for (tl, 0..) |l, k| if (l.@"const" != vl[k].@"const" or l.@"volatile" != vl[k].@"volatile")
+        for (tl, 0..) |l, k| if ((l.@"const" and !vl[k].@"const") or (l.@"volatile" and !vl[k].@"volatile"))
             return self.fail(at, "a {f} doesn't match {f}", .{ fmt.fmtT(self, vt), fmt.fmtT(self, T) });
+        if (T.decorators.@"comptime" and !self.isCt(v.T))
+            return self.fail(at, "a {f} isn't compile time", .{fmt.fmtT(self, vt)});
         if (T.decorators.@"&") {
             var r = v;
             r.T.decorators.@"&" = true;
@@ -464,7 +458,12 @@ pub fn binop(self: *State, cx: ?*Version, b: B, a0: Val, b0: Val, at: ?SrcRef) E
         y = try convert(self, cx, y, to, at);
         ty = to;
     }
-    const both_known = known(x) and known(y);
+    // done now when it's compile time: compile-time values, or code running
+    // while compiling. two runtime values in runtime code are runtime code,
+    // whatever is known about them
+    const now = ct or cx == null;
+    if (now and !(known(x) and known(y))) return self.fail(at, "a runtime value can't be used while compiling", .{});
+    const both_known = now;
     // values that only exist while compiling compare by content
     if (both_known and (b == .@"==" or b == .@"!=") and (self.isCt(tx) or !(self.isCInt(tx) or self.isPtr(tx) or tx.raw == .bool) or !teq(tx, ty))) {
         if (!teq(tx, ty) and !(tx.raw == ty.raw and tx.raw.get_comptime() != null)) {

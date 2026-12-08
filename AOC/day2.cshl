@@ -9,7 +9,17 @@
 @using @import @path "lib.cshl";
 
 
-def una =~ fn [expr as ast] inline '(fn [_ as any] any `expr);
+def una =~
+  fn [name as ast] inline '(
+    fn [body as ast] inline '(
+      fn [`name as any] any \`body));
+
+def in =~
+  fn [caps as @var(ast)] inline '(
+    fn [name as ast] inline '(
+      fn [body as ast] inline '(
+        cl `caps (\`name as any) any \\`body)));
+
 fn [] ii {
   def fname =~ @where "day2.txt\0" |> _ as @ptr(uc);
   tries(void){
@@ -18,16 +28,15 @@ fn [] ii {
 
     let next = 0 as ull;
 
-    def pattern =~ slice(uc).array @where"roygbv";
+    def pat =~ slice(uc).array @where"roygbv";
     def it = freaditerator.init(handle,slice(uc).array @where @arr[1024,uc]());
-    it |> each ~ _:iterate() |> filter_ (una _ != ch"\n") |> each {
+    it |> each ~ _:iterate() |> filter_ in[](_) _ != ch"\n"  |> each {
       def goal = _;
       forever()
         |> until_ (
-          cl [goal,next,pattern] (added as ull) bool ~
-            pattern:get((next + added) % pattern.len) == goal)
-        |> each { next = next + 1; };
-      next = next + 1;
+          in[goal,next,pat](a)~pat:get((next + a) % pat.len) == goal)
+        |> each postinc(next,1);
+      postinc(next,1);
     };
 
     try formatint(file.stdout(),next - 1);

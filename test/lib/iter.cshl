@@ -144,6 +144,52 @@ def until =~ fn [it as @refT(any), f as any] any {
 };
 def until_ =~ fn [a as ast] inline '{ until(_, `a) };
 
+def flatmap =~ fn [iter as any,f as any] any {
+  def yiter = as_callable(f);
+  def inner_state =~ @typeof yiter iter.item();
+  def innermost_type = inner_state.item;
+  def firstnext = Iterable[@typeof iter].next;
+  def nextnext  = Iterable[inner_state].next;
+
+  def rT = @struct{
+    def item = innermost_type;
+    let parent = @typeof(iter)();
+    let child  = inner_state();
+    let started = false as bool;
+    let yiter = @zero(@typeof(yiter));
+  };
+  Iterable[rT] = @struct{
+    def next =~ fn [self as @refT(rT)] ?(innermost_type) {
+      let yield = null as @returntype();
+      @loop{
+        let break = false;
+        if self.started == false ({
+          def ns = firstnext(self.parent);
+          if ns:is(null_t) ({
+            break = true;
+          },{
+            self.started = true;
+            self.child = self.yiter(ns:get(self.parent.item));
+          });
+        });
+        if break (null,{
+          def ns = nextnext(self.child);
+          if ns:is(null_t) ({
+            self.started = false;
+            @repeat();
+          }, {
+            yield = ns;
+          });
+        })
+      };
+      yield
+    };
+  };
+  let it = rT();
+  it.parent = iter;
+  it.yiter = yiter;
+  it
+};
 
 def each =~ fn [a as ast] inline {
   def item = @gensym(item);
@@ -157,25 +203,44 @@ def each =~ fn [a as ast] inline {
         def `r =~
           narrow(`item, @typeof(`iter).item)
           |> `a;
-        @if[@typeof(`r) == bool, if `r (@repeat(), {}), @repeat()];
+        @repeat();
       });
     };
     `iter
   }
 };
 
+def lfold =~ fn (iter as any, start as any, folder as any) any {
+  let state = start;
+  loop if ((def it =~ Iterable[@typeof(iter)] .next(iter))
+    :is(null_t) == false)
+  {
+    state = folder(state)(narrow(it,iter.item));
+    @repeat();
+  };
+  state
+};
+def lfold_ =~ fn [start as ast,f as ast] inline '(lfold(_,`start,`f));
+
 
 @struct{
   def Iterable = Iterable;
   def range = range;
   def forever = forever;
+  def flatmap = flatmap;
+
+  def as_callable = as_callable;
   
   def each = each;
+
   def map = map;
   def filter = filter;
   def until = until;
+  def lfold = lfold;
+
 
   def map_ = map_;
   def filter_ = filter_;
   def until_ = until_;
+  def lfold_ = lfold_;
 }

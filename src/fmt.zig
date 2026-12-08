@@ -63,6 +63,7 @@ pub const TFmt = struct {
         const s = x.s;
         const t = x.t;
         const lv = s.levels(t);
+        if (t.decorators.rest) try w.writeAll("@var(");
         if (t.decorators.@"&") try w.writeAll("@refT(");
         if (t.decorators.@"comptime") try w.writeAll("@comptime(");
         for (lv[0 .. lv.len - 1]) |l| {
@@ -92,6 +93,7 @@ pub const TFmt = struct {
         }
         if (t.decorators.@"comptime") try w.writeAll(")");
         if (t.decorators.@"&") try w.writeAll(")");
+        if (t.decorators.rest) try w.writeAll(")");
     }
 };
 

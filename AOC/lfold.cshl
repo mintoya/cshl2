@@ -1,0 +1,114 @@
+@using @import @path "../test/lib/meta.cshl";
+@using @import @path "../test/lib/omap.cshl";
+@using @import @path "../test/lib/slice.cshl";
+@using @import @path "../test/lib/list.cshl";
+@using @import @path "../test/lib/iter.cshl";
+@using @import @path "../test/lib/alloc.cshl";
+@using @import @path "../io.cshl";
+@using @import @path "../test/lib/errors.cshl";
+@using @import @path "lib.cshl";
+
+
+def un =~ 
+  fn [name as ast] inline '(
+    fn [body as ast] inline '(
+      fn (`name as any) any \`body));
+def in =~
+  fn [caps as @var(ast)] inline '(
+    fn [name as ast] inline '(
+      fn [body as ast] inline '(
+        cl `caps (\`name as any) any \\`body)));
+
+def sentinel =~ fn (v as comptime(any)) type {
+  def T = @unqualified(@typeof(v));
+  def r = @struct{
+    let p = @ptr(T)();
+    def Sentinel = v;
+    def item = T;
+    def iterate =~ un(_)_;
+  };
+  Convert[r] = @struct{
+    def to =~ conversions [
+    ];
+    def from =~ conversions [
+      conversion(@ptr(T), un[p]
+        cons r [p = p]),
+    ];
+  };
+  Iterable[r] = @struct{
+    def next =~ fn [self as @refT(r)] ?T {
+      let arr =~ self.p as @ptr(@arr[0,T]);
+      ifas(?T) @get[@at arr,0] == r.Sentinel 
+        (null,{
+          def r = @get[@at arr,0];
+          self.p =~ @where @get[@at arr,1];
+          r
+        })
+    };
+  };
+  Equality[r] = @struct{
+    def eq =~ fn [self as r, other as r] bool
+      self.p == other.p;
+  };
+  comptime_assert (@sizeof r) == (@sizeof r.p);
+  r
+};
+def argslice =~ fn (
+  nargs as ii,
+  args as @ptr@ptr(uc)
+) slice(sentinel@zero(comptime uc)) {
+  let argslice = @returntype()();
+  argslice.len = nargs;
+  argslice.ptr = args as (@typeof argslice.ptr);
+  argslice
+};
+
+def io = {
+  def Writer = @struct{
+    let f = @fnptr[
+      [@ptr(@this()),slice(const uc),/*flush*/bool],
+      !void
+    ]();
+  };
+  def Reader = @struct{
+    let f = @fnptr[
+      [@ptr(@this()),slice(uc)],
+      !void
+    ]();
+  };
+  @struct{
+  }
+};
+
+
+// def genvar =~ fn [] void {};
+// genvar(1,2,3,4)
+// @struct{
+//    vals : @arr[4,@ptr(void)] // @ptr(inn)
+//    typs : @arr[4,type]
+// }
+
+
+
+
+fn [nargs as ii, args as @ptr@ptr(uc)] ii ~
+argslice(nargs,args)
+|>{
+  def stdout = file.stdout();
+  def alloc = stdAllocator();
+  def args = _;
+
+  args:iterate()
+  |> each {
+    file.write(stdout,"-: ");
+    _:iterate() |> each file.write(stdout,_);
+    file.write(stdout,"\n");
+  };
+  flatmap(
+    args:iterate(),
+    in[](_) _:iterate())
+  |> each file.write(stdout,_);
+  file.write(stdout,"\n");
+  file.write(stdout,"-----------------\n");
+  0
+}

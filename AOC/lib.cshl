@@ -16,6 +16,12 @@ def file = @struct{
       slice(const uc)       |> {bitcast(slice(uc)) msg},
       const slice(const uc) |> {bitcast(slice(uc)) msg},
       slice(uc) |> {msg},
+      uc        |> {
+        let l = slice(uc)();
+        l.ptr =~ @where msg;
+        l.len = 1;
+        l
+      },
       else      |> {slice(uc).array @where msg},
     ]);
   def error =~ fn [e as err_t] void {

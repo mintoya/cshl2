@@ -1,12 +1,18 @@
-// conversions, opted into per type: Convert[S] is S's impl, with a list of
-// Conversions, each a type to convert to and the function that does it.
-// v as T uses the one whose to is T, if S has one; a sum takes its members
-// and narrower sums; otherwise as is what it was. calls convert their
-// arguments with it too
+// conversions, opted into per type: Convert[S] is S's impl, with a `to` list
+// of Conversions, each a type S converts to and the function that does it,
+// and a `from` list, each a type S is made from and the function that does
+// it; either can be left out. v as T uses S's conversion to T, then T's
+// conversion from S; a sum takes its members and narrower sums; otherwise as
+// is what it was. calls convert their arguments with it too
 //
 //   Convert[err_t] = @struct{
-//     def list =~ conversions [
+//     def to =~ conversions [
 //       conversion(!ull, fn [e as err_t] !ull ~ (!ull).of e),
+//     ];
+//   };
+//   Convert[Meters] = @struct{
+//     def from =~ conversions [
+//       conversion(ull, fn [n as ull] Meters { let m = Meters(); m.v = n; m }),
 //     ];
 //   };
 // meta.cshl imports this, so this takes only what it uses from below it
@@ -27,13 +33,13 @@ def false = (1 != 1) as @bool();
 def ctull = @comptime(ull);
 
 trait Convert =~ fn [S as type] type @struct{
-  def requires = @struct{ def list =~ fn [l as any] @comptime(@bool()) ~ true };
+  def requires = @struct{};
   def provides = @struct{};
 };
 
 def no_via =~ fn [v as any] any ~
   @compileerror("a Conversion needs a via: make it with conversion(to, via)");
-// to what, and the function that does it
+// to what (or, in a from list, from what), and the function that does it
 def Conversion = @struct{
   let to = @zero(type);
   let via = no_via;
@@ -62,36 +68,42 @@ def conversions =~ fn [l as ast] inline {
   '{ def `arr = @at@alloc[@arr[`n, Conversion]]; `body }
 };
 
-// where in S's list the conversion to T is: the list's length if S has none.
-// two to the same T is an error
-def place_of =~ fn [S as type, T as type] ctull {
-  def impl = Convert[S];
-  if impl == @zero(type) (0 as ctull, {
-    def l = impl.list;
-    let k = @len(l) as ctull;
-    let i = 0;
-    loop if i < @len(l) {
-      if @get[l, i].to == T {
-        if k != (@len(l) as ctull) (@compileerror("two conversions to the same type"));
-        k = i as ctull;
-      };
-      i = i + 1;
-      repeat()
+// where in the list l the conversion for T is: l's length if it has none.
+// two for the same T is an error
+def place_in =~ fn [l as any, T as type] ctull {
+  let k = @len(l) as ctull;
+  let i = 0;
+  loop if i < @len(l) {
+    if @get[l, i].to == T {
+      if k != (@len(l) as ctull) (@compileerror("two conversions for the same type"));
+      k = i as ctull;
     };
-    k
-  })
+    i = i + 1;
+    repeat()
+  };
+  k
 };
-def converts =~ fn [S as type, T as type] @comptime(@bool()) {
-  def impl = Convert[S];
-  if impl == @zero(type) (false, place_of(S, T) < (@len(impl.list) as ctull))
-};
+// whether S's impl has a to list, and T's a from list
+def has_to =~ fn [S as type] @comptime(@bool()) ~
+  @if[Convert[S] == @zero(type), false, @compiles(Convert[S].to)];
+def has_from =~ fn [T as type] @comptime(@bool()) ~
+  @if[Convert[T] == @zero(type), false, @compiles(Convert[T].from)];
+// S converts to T by its own to list, or by T's from list
+def converts_to =~ fn [S as type, T as type] @comptime(@bool()) ~
+  @if[has_to(S), place_in(Convert[S].to, T) < (@len(Convert[S].to) as ctull), false];
+def converts_from =~ fn [S as type, T as type] @comptime(@bool()) ~
+  @if[has_from(T), place_in(Convert[T].from, S) < (@len(Convert[T].from) as ctull), false];
+def converts =~ fn [S as type, T as type] @comptime(@bool()) ~
+  @if[converts_to(S, T), true, converts_from(S, T)];
 
-// v as T: S's conversion to T, if it has one; into T, if T is a sum v
-// goes into (a member, or a sum of some of them); what as was otherwise
+// v as T: S's conversion to T, then T's conversion from S; into T, if T is a
+// sum v goes into (a member, or a sum of some of them); what as was otherwise
 def convert_as =~ fn [v as any, T as type] any ~
-  @if[converts(@typeof(v), T),
-    @get[Convert[@typeof(v)].list, place_of(@typeof(v), T)].via(v),
-    @if[goes_into(T, @typeof(v)), into(T, v), prev_as(v, T)]];
+  @if[converts_to(@typeof(v), T),
+    @get[Convert[@typeof(v)].to, place_in(Convert[@typeof(v)].to, T)].via(v),
+  @if[converts_from(@typeof(v), T),
+    @get[Convert[T].from, place_in(Convert[T].from, @typeof(v))].via(v),
+  @if[goes_into(T, @typeof(v)), into(T, v), prev_as(v, T)]]];
 
 @struct{
   def Convert = Convert;

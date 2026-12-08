@@ -9,7 +9,8 @@ def list =~ fn [T as type] type @struct{
   def item = T;
   let items = slice(T)();
   let len = ull();
-  def insert =~ fn [self as @refT(any), a as @refT(any), at as ull, s as any] void {
+  def Self = @this();
+  def insert =~ fn [self as @refT(Self), a as @refT(any), at as ull, s as any] void {
     def n = s.len;
     def need = self.len + n;
     if need > self.items.len (

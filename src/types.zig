@@ -84,11 +84,13 @@ pub const BuiltinTypes = enum(u8) {
     arr, // (N,T) type of an array of N T's
     ptr, // (T) pointer to T
     refT, // (T) referance to T
+    @"var", // (T) a function's last parameter: the rest of the arguments, each taken as a T parameter would, as one [] ast; T is an ast form
     fnptr, // ((..A),R) type of  function pointer that takes args ..A and returns R
     @"comptime", // (T) compile time version of type T
     @"const", // (T) constant version of type T
     @"volatile", // (T) volatile verison of type T
     restrict, // (T) restrict verison of type T
+    unqualified, // (T) T with no reference, comptime, const or volatile on it: what `as` to it strips
     @"struct", // (B) creates namespace for  B, whatever is boudn to a referance becomes a runtime sized member of result type, otherwise, it's a compile time member, see @bind and bind.cshl
     this, // () within a struct, refers to the  type being created
     Fn, // () type of all functions, signature cannot be determined until it's called
@@ -101,7 +103,6 @@ pub const BuiltinTypes = enum(u8) {
     repeat, // (?) repeat loop, if calleed  with id, then use nestedness to determine which loop to repeat
     @"defer",
     whendone, // (B) runs B once the top level is done, before main is lowered: compile-time code, in the scope it's written in
-    final, // (X) in runtime code: X's value as it is once compiling is done, not as it is here. X is known while compiling
     unfold, // (...) takes a list of expressions and executes them
     yield,
     where, // (V) take address of V
@@ -139,7 +140,7 @@ pub const BuiltinTypes = enum(u8) {
     isrestrict,
     iscomptime,
     wherefrom, // (T) function that emitted this struct type, only works for cached versions
-    whereargs, // (T) what @wherefrom(T) was given to make T: a struct with each parameter's name as a member, its value what it was given
+    whereargs, // (T) what @wherefrom(T) was given to make T: per argument a pointer to its type and a pointer to its value, @arr[n, @arr[2, @ptr(void)]]
     //
     import,
     using,
@@ -290,12 +291,14 @@ pub const Layout = struct {
         return .{ .size = @sizeOf(t), .alignment = @alignOf(t) };
     }
 };
-pub const DecorIdx = u30;
+pub const DecorIdx = u29;
 pub const Type = struct {
     raw: TypeIdx,
     decorators: packed struct {
         @"comptime": bool,
         @"&": bool,
+        /// a function's last parameter, taking the rest of the arguments
+        rest: bool = false,
         decor: DecorIdx,
     },
 

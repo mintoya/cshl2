@@ -1,5 +1,10 @@
 @using @import @path "test/lib/meta.cshl";
-// @whereargs(T): what made T was given, by parameter name
+// @whereargs(T): what made T was given, each a pointer to its type and a pointer to its value
 def pair =~ fn [A as type, n as comptime(ull)] type @struct{ let a = @zero(A); };
 def P = pair(uc, 3 as comptime(ull));
-(@whereargs(P).A == uc) and (@whereargs(P).n == 3) and (@wherefrom(P) == pair)
+def args = @whereargs(P);
+def typeAt =~ fn [i as comptime(ull)] type @at(@get[@get[args, i], 0] as @ptr(type));
+(@len(args) == 2)
+  and (typeAt(0) == type) and (@at(@get[@get[args, 0], 1] as @ptr(type)) == uc)
+  and (@at(@get[@get[args, 1], 1] as @ptr(typeAt(1))) == 3)
+  and (@wherefrom(P) == pair)

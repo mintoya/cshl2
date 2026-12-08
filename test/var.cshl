@@ -1,0 +1,11 @@
+@using @import @path "lib/meta.cshl";
+// @var(T): a function's last parameter takes the rest of the arguments, each as
+// a T parameter would, as one [] ast; @var(ast) their syntax, @var(volatile(ast))
+// the asts they give
+def count =~ fn [xs as @var(ast)] comptime(ull) @len(xs) - 1;
+def after =~ fn [a as ast, xs as @var(ast)] comptime(ull) @len(xs) - 1;
+def syn =~ fn [xs as @var(ast)] volatile(ast) xs;
+def vals =~ fn [xs as @var(volatile(ast))] volatile(ast) xs;
+(count() == 0) and (count(a, b, c) == 3) and (after(x) == 0) and (after(x, y) == 1)
+  and @ast_stringeq(syn(p, 1 + 2), "([] p (+ 1 2))")
+  and @ast_stringeq(vals('p, '(q r)), "([] p (q r))")

@@ -1,7 +1,7 @@
 @using @import @path "test/lib/meta.cshl";
 @using @import @path "test/lib/errors.cshl";
-// ErrorName reads @final(Errors_list): an error made after its first runtime
-// call still has its name
+// ErrorName reads Errors_list through an address: an error made after its
+// first runtime call still has its name
 def a = Error"first";
 (fn [] ull {
   let x = a;

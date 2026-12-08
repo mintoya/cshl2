@@ -7,6 +7,10 @@ def cbool = @comptime(bool);
 def no = (1 != 1) as cbool;
 
 def type_key =~ fn [t as type] ctull @at((@where t) as @ptr(ull)) as ctull;
+// the order members are kept in: null first, so a zero sum is null; the
+// rest by key
+def type_after =~ fn [x as type, y as type] @comptime(@bool())
+  (x != null_t) and ((y == null_t) or (type_key(x) > type_key(y)));
 
 def sum =~ fn [M as any] type {
   // as big as the biggest member, aligned as the strictest
@@ -81,7 +85,7 @@ def sum_or =~ fn [a as type, b as type] type {
   i = 1;
   @loop @if[i < n, {
     let j = i as int;
-    @loop @if[j > 0, @if[type_key(@get[all, j - 1]) > type_key(@get[all, j]), {
+    @loop @if[j > 0, @if[type_after(@get[all, j - 1], @get[all, j]), {
       def tmp = @get[all, j] as type;
       @get[all, j] = @get[all, j - 1];
       @get[all, j - 1] = tmp;

@@ -9,12 +9,12 @@ def Errors_list_type =~ comptime @struct{
     slice(const uc).cmp
   )();
   let bm = omap(
-    ull,
-    slice(const uc),
+    ull, slice(const uc),
     `@id"<=>"
   )();
 };
-let Errors_list =~ Errors_list_type();
+def Errors_list =~ Errors_list_type();
+
 
 def Errorl =~ fn [str as slice(const uc)] (comptime(ull)) {
   Errors_list.fm
@@ -33,9 +33,13 @@ def Error =~ fn [mem as any] volatile(comptime(err_t)) {
   str.len =~ @len mem;
   cons err_t [val = Errorl(str) as us]
 };
-def ErrorName =~ fn [e as err_t] slice(const uc) {
+
+// runtime code reads the list through this: as it is once compiling is done
+def Errors_where = @where(Errors_list);
+
+def ErrorName =~ cl [Errors_where] [e as err_t] slice(const uc) {
   e.val as ull
-  |> @final(Errors_list).bm:get(_ - 1) 
+  |> (@at Errors_where).bm:get(_ - 1) 
   |> orelse { slice(const uc)() }
 };
 
@@ -45,6 +49,7 @@ def tries_in =~ fn [body as volatile(ast), T as volatile(ast)] volatile(ast) {
   def res = @gensym(res);
   def failed = @gensym(failed);
   def tv = @gensym(tv);
+  def tq = @gensym(tq);
   def x = @gensym(x);
   def n = @len[body];
   @if[n < 2, @compileerror("tries takes a body that ends in a value")];
@@ -71,7 +76,8 @@ def tries_in =~ fn [body as volatile(ast), T as volatile(ast)] volatile(ast) {
     def yielded =~ fn [] inline '`res;
     def errdefer =~ fn [d as ast] inline '@defer(if (`res):is(err_t) (\`d));
     def try =~ fn [e as ast] inline '{
-      def `tv = \`e as any;
+      def `tq = \`e;
+      def `tv = `tq as @unqualified(@typeof(`tq));
       @if[
         (@typeof(`tv) == err_t)
       , {

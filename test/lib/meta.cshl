@@ -107,4 +107,6 @@
   @using @import @path "sum.cshl";
   // as: conversions a type opts into, sums taking their members
   @using @import @path "convert.cshl";
+  // == and !=: equality a type opts into
+  @using @import @path "equality.cshl";
 }

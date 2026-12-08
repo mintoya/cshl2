@@ -86,6 +86,14 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             t.decorators.@"&" = true;
             return self.finish(i, try self.typeVal(t));
         },
+        .@"var" => {
+            try want(self, vs, 1, b, at);
+            var t = try self.typeOf(vs[0], at);
+            if (t.decorators.rest) return self.fail(at, "a @var() can't be of a @var()", .{});
+            if (deref(t).raw != .ast or self.isPtr(t)) return self.fail(at, "a @var() takes its arguments as asts, not as a {f}", .{fmt.fmtT(self, t)});
+            t.decorators.rest = true;
+            return self.finish(i, try self.typeVal(t));
+        },
         .fnptr => {
             const ts = try self.a.alloc(Type, vs.len);
             for (vs, 0..) |v, k| {
@@ -116,6 +124,10 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             }
             return self.finish(i, try self.typeVal(try self.withLevels(t, lv)));
         },
+        .unqualified => {
+            try want(self, vs, 1, b, at);
+            return self.finish(i, try self.typeVal(try self.unq(try self.typeOf(vs[0], at))));
+        },
         .this => {
             var it: ?*Scope = f.scope;
             while (it) |s| : (it = s.parent) if (s.this) |t| return self.finish(i, try self.typeVal(self.mk(t)));
@@ -134,10 +146,11 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
         .repeat => {
             if (vs.len > 1) return self.fail(at, "@repeat takes at most a loop", .{});
             if (cx) |ver| {
-                if (ver.loops == 0) return self.fail(at, "@repeat isn't in a loop", .{});
-                const target: usize = if (vs.len == 1) try self.usizeOf(vs[0], at) else ver.loops;
-                if (target == 0 or target > ver.loops) return self.fail(at, "@repeat names a loop it isn't in", .{});
-                const out: u32 = @intCast(ver.loops - target);
+                const loops = ver.body().loops;
+                if (loops == 0) return self.fail(at, "@repeat isn't in a loop", .{});
+                const target: usize = if (vs.len == 1) try self.usizeOf(vs[0], at) else loops;
+                if (target == 0 or target > loops) return self.fail(at, "@repeat names a loop it isn't in", .{});
+                const out: u32 = @intCast(loops - target);
                 // the blocks left on the way to that loop: their defers are
                 // lowered here, innermost first, before the jump. what they
                 // see of the block's value is nothing (void), as an unwind
@@ -147,7 +160,7 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
                 while (k > 0 and passed <= out) {
                     k -= 1;
                     const g = self.fr(k);
-                    if (g.cx != ver) continue;
+                    if (g.cx == null or g.cx.?.body() != ver.body()) continue;
                     if (g.tag == .loop) passed += 1;
                     if (g.tag == .block) {
                         const n = if (g.p.blk.in_defers) g.p.blk.di else g.p.blk.defers.items.len;
@@ -203,25 +216,6 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             self.unwind = serial;
             self.vals.items.len = f.base;
             self.frames.items.len = i;
-        },
-        .final => {
-            try want(self, vs, 1, b, at);
-            const ver = cx orelse return self.fail(at, "@final is for runtime code: while compiling, its value isn't there yet", .{});
-            const v = vs[0];
-            if (!known(v)) return self.fail(at, "@final takes what's known while compiling: a runtime value is already read when it runs", .{});
-            const rt = try self.rtType(deref(v.T));
-            try self.checkRuntime(rt, at);
-            const n = try self.size(rt);
-            const d = try self.newReg(ver, rt);
-            if (n != 0) {
-                // a place for it in rom, filled once compiling is done
-                const z = try self.a.alloc(u8, n);
-                @memset(z, 0);
-                const off = try self.romOf(z);
-                try self.finals.append(self.a, .{ .off = off, .mem = v.loc.mem, .t = rt, .at = at });
-                try self.emit(ver, .{ .rom = .{ .d = d, .off = off } });
-            }
-            return self.finish(i, regVal(ver, d, rt, false));
         },
         .unfold => return self.finish(i, if (vs.len == 0) try self.voidVal() else vs[vs.len - 1]),
         .where => {
@@ -282,7 +276,7 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             try want(self, vs, 2, b, at);
             const x = try self.astOf(vs[0], at);
             const s = try self.strOf(vs[1], at);
-            return self.finish(i, try self.boolVal(std.mem.eql(u8, try self.astText(x), s)));
+            return self.finish(i, try self.ctBoolVal(std.mem.eql(u8, try self.astText(x), s)));
         },
         .ast_string => {
             try want(self, vs, 1, b, at);
@@ -367,27 +361,27 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
                 .isrestrict => lv[0].@"*" == .restrict,
                 else => self.isCt(t),
             };
-            return self.finish(i, try self.boolVal(r));
+            return self.finish(i, try self.ctBoolVal(r));
         },
         .whereargs => {
             try want(self, vs, 1, b, at);
             const t = try self.typeOf(vs[0], at);
             const id = self.wherefrom.get(t.raw) orelse return self.fail(at, "{f} didn't come from a cached function", .{fmt.fmtT(self, t)});
-            if (self.whereargs.get(t.raw)) |made| return self.finish(i, try self.typeVal(self.mk(made)));
             const func = self.functions.items[id];
             // the cached call that gave t
             var it = func.cache.valueIterator();
             const hit = while (it.next()) |c| {
                 if (deref(c.val.T).raw == .type and !self.isPtr(c.val.T) and teq(rd(Type, c.val).*, t)) break c;
             } else return self.fail(at, "{f} isn't what its function gave", .{fmt.fmtT(self, t)});
-            const ms = try self.a.alloc(types.TypeMap.StructMember, hit.args.len);
-            for (func.params, hit.args, ms) |p, a, *m| {
-                const at_ = deref(a.T);
-                m.* = .{ .type = at_, .value = a.loc.mem, .name = p.call[1].id.gets(), .field = false };
+            // per argument a pointer to its type and one to its value: C shapes only
+            const voidp = try self.ptrTo(self.mk(.void));
+            const r = try self.newKnown(try self.arrOf(hit.args.len, try self.arrOf(2, voidp)));
+            const slots: [*]align(1) usize = @ptrCast(r.loc.mem);
+            for (hit.args, 0..) |a, k| {
+                slots[2 * k] = @intFromPtr((try self.typeVal(deref(a.T))).loc.mem);
+                slots[2 * k + 1] = @intFromPtr(a.loc.mem);
             }
-            const idx = try self.types.add(self.a, &self.decors, .{ .@"struct" = ms });
-            try self.whereargs.put(self.a, t.raw, idx);
-            return self.finish(i, try self.typeVal(self.mk(idx)));
+            return self.finish(i, r);
         },
         .wherefrom => {
             try want(self, vs, 1, b, at);

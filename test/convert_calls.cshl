@@ -1,19 +1,26 @@
 @using @import @path "lib/meta.cshl";
 // with meta.cshl's as (convert.cshl's), a call's arguments go through it: a Meters
-// is taken where a Feet or a ull is wanted
+// is taken where a Feet or a ull is wanted, by Meters's to list; a Feet where a
+// Meters is wanted, by Meters's from list
 def Meters = @struct{ let v = ull(); };
 def Feet = @struct{ let v = ull(); };
 Convert[Meters] = @struct{
-  def list =~ conversions [
+  def to =~ conversions [
     conversion(Feet, fn [m as Meters] Feet { let f = Feet(); f.v = m.v * (3 as ull); f }),
     conversion(ull, fn [m as Meters] ull ~ m.v),
   ];
+  def from =~ conversions [
+    conversion(Feet, fn [f as Feet] Meters { let m = Meters(); m.v = f.v / (3 as ull); m }),
+  ];
 };
+def takes_meters =~ fn [m as Meters] ull ~ m.v;
 def takes_feet =~ fn [f as Feet] ull ~ f.v;
 def takes_ull =~ fn [n as ull] ull ~ n;
 (fn [] ull {
   let m = Meters();
   m.v = 7 as ull;
   // a literal still converts as it did
-  takes_feet(m) + takes_ull(m) * 100 + takes_ull(5) * 1000
-})() == 5721
+  let f = Feet();
+  f.v = 12 as ull;
+  takes_feet(m) + takes_ull(m) * 100 + takes_ull(5) * 1000 + takes_meters(f) * 10000
+})() == 45721

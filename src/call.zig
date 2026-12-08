@@ -144,14 +144,16 @@ pub fn stCall(self: *State, i: usize) Error!void {
     switch (f.step) {
         0 => {
             if (st.pi == func.params.len) {
-                if (st.args.len != func.params.len and st.sig != null) return sigFail(self, st, at);
-                if (st.args.len != func.params.len)
+                if (st.args.len != func.params.len and st.rest == null and st.sig != null) return sigFail(self, st, at);
+                if (st.args.len != func.params.len and st.rest == null)
                     return self.fail(at, "this function takes {d} argument{s}, not {d}", .{ func.params.len, if (func.params.len == 1) "" else "s", st.args.len });
                 f.step = 3;
                 return self.pushEval(func.ret, st.callee, null);
             }
-            if (st.pi >= st.args.len and st.sig != null) return sigFail(self, st, at);
-            if (st.pi >= st.args.len)
+            // the last parameter can be a @var(), which takes none just as well
+            const last = st.pi + 1 == func.params.len;
+            if (st.pi >= st.args.len and !last and st.sig != null) return sigFail(self, st, at);
+            if (st.pi >= st.args.len and !last)
                 return self.fail(at, "this function takes {d} argument{s}, not {d}", .{ func.params.len, if (func.params.len == 1) "" else "s", st.args.len });
             f.step = 1;
             return self.pushEval(func.params[st.pi].call[2], st.callee, null);
@@ -159,6 +161,19 @@ pub fn stCall(self: *State, i: usize) Error!void {
         1 => {
             const T = try self.typeOf(self.pop(), srcOf(func.params[st.pi]));
             const name = func.params[st.pi].call[1].id.gets();
+            if (T.decorators.rest) {
+                if (st.pi + 1 != func.params.len) return self.fail(srcOf(func.params[st.pi]), "a @var() is a function's last parameter", .{});
+                if (st.sig != null) return sigFail(self, st, at);
+                var E = T;
+                E.decorators.rest = false;
+                st.rest = E;
+                f.step = 7;
+                return;
+            }
+            if (st.pi >= st.args.len) {
+                if (st.sig != null) return sigFail(self, st, at);
+                return self.fail(at, "this function takes {d} argument{s}, not {d}", .{ func.params.len, if (func.params.len == 1) "" else "s", st.args.len });
+            }
             const arg = st.args[st.pi];
             if (isBareAst(self, T)) {
                 const v = switch (arg) {
@@ -186,6 +201,33 @@ pub fn stCall(self: *State, i: usize) Error!void {
             const T = st.ptypes.pop().?;
             const name = func.params[st.pi].call[1].id.gets();
             return argParam(self, i, st, name, T, v, srcOf(st.args[st.pi].ast));
+        },
+        // a @var(): each of the rest of the arguments, as its element type
+        // takes it, then all of them as one [] ast
+        7 => {
+            const E = st.rest.?;
+            const k = st.pi + st.rest_items.items.len;
+            if (k == st.args.len) {
+                const items = try self.a.alloc(Ast, st.rest_items.items.len + 1);
+                items[0] = try self.synth(.id, "[]");
+                @memcpy(items[1..], st.rest_items.items);
+                const name = func.params[st.pi].call[1].id.gets();
+                try param(self, st, name, E, try self.astVal(.{ .call = items }), at);
+                f.step = 0;
+                return;
+            }
+            switch (st.args[k]) {
+                .ast => |x| {
+                    if (isBareAst(self, E)) return st.rest_items.append(self.a, x);
+                    f.step = 8;
+                    return self.pushEval(x, st.caller, st.ccx);
+                },
+                .val => |v| try restItem(self, st, v, at),
+            }
+        },
+        8 => {
+            try restItem(self, st, self.pop(), srcOf(st.args[st.pi + st.rest_items.items.len].ast));
+            f.step = 7;
         },
         // what the function's `as` made of an argument
         6 => {
@@ -225,7 +267,22 @@ pub fn stCall(self: *State, i: usize) Error!void {
                 st.mode = .inl;
                 st.callee.ret = null;
                 f.step = 4;
-                return self.pushEval(func.body, st.callee, st.ccx);
+                // a function like any other, lowered as its own: it has what
+                // it's given, nothing else of the caller's. its code goes
+                // where it's called
+                const caller = st.ccx orelse return self.pushEval(func.body, st.callee, null);
+                const own = try self.new(Version, .{
+                    .id = caller.id,
+                    .func = func,
+                    .args = &.{},
+                    .ret = caller.ret,
+                    .base = caller.body(),
+                });
+                for (st.callee.names.values()) |*pv| if (pv.*) |*v| {
+                    if (v.loc == .reg and v.loc.reg.ver == caller) v.loc.reg.ver = own;
+                };
+                st.ver = own;
+                return self.pushEval(func.body, st.callee, own);
             }
             // in @typeof, a runtime function's type is its result type: it
             // doesn't run. a compile-time one runs, effects and all, as it would
@@ -317,7 +374,14 @@ pub fn stCall(self: *State, i: usize) Error!void {
                     f.step = 0;
                     f.p = .none;
                 },
-                .inl => return self.finish(i, v),
+                .inl => {
+                    // what it gives is the caller's
+                    var r = v;
+                    if (st.ver) |own| if (r.loc == .reg and r.loc.reg.ver == own) {
+                        r.loc.reg.ver = st.ccx.?;
+                    };
+                    return self.finish(i, r);
+                },
                 .ct => {
                     const r = try ops.convert(self, null, v, st.R, at);
                     if (st.key.len != 0 or !self.levels(st.R)[0].@"volatile") {
@@ -371,6 +435,13 @@ fn userAs(self: *State, st: *CallSt, T: Type, v: Val) Error!?Val {
     const t = deref(x.T);
     if (!self.isPtr(t) and t.raw == .builtin and rd(B, x).* == .as) return null;
     return x;
+}
+
+/// one of a @var()'s arguments, as its element type takes it
+fn restItem(self: *State, st: *CallSt, v: Val, at: ?SrcRef) Error!void {
+    const E = st.rest.?;
+    const x = if (isBareAst(self, E)) v else try ops.convert(self, st.ccx, v, E, at);
+    try st.rest_items.append(self.a, try self.astOf(x, at));
 }
 
 /// v given for the parameter name, a T: through the function's `as` if it

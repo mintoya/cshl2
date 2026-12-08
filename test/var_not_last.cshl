@@ -1,0 +1,4 @@
+// error: a @var() is a function's last parameter
+@using @import @path "lib/meta.cshl";
+def f =~ fn [xs as @var(ast), y as ast] void {};
+f(1, 2)
