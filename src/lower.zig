@@ -165,7 +165,7 @@ pub const QuoteSt = struct {
 };
 pub const StructSt = struct { idx: TypeIdx, items: []const Ast, i: usize = 0, construct: bool = false };
 /// a struct's block, kept when a field is made at runtime: x() runs it again
-pub const StructSrc = struct { items: []const Ast, scope: *Scope };
+pub const StructSrc = struct { items: []const Ast, scope: *Scope, runtime: bool };
 pub const FileSt = struct { path: []const u8, items: []const Ast, i: usize = 0 };
 /// @compiles, and @typeof: what's evaluated leaves no runtime code
 pub const CompSt = struct { ir_len: usize, regs_len: usize, loops: u32, arg: Ast, typeof: bool = false };
@@ -560,19 +560,16 @@ pub const State = struct {
     pub fn rd(comptime X: type, v: Val) *X {
         return @ptrCast(@alignCast(v.loc.mem));
     }
-    pub fn known(v: Val) bool {
-        return v.loc == .mem;
-    }
-    pub fn newKnown(self: *State, t: Type) Error!Val {
+    pub fn newMem(self: *State, t: Type) Error!Val {
         return .{ .T = t, .loc = .{ .mem = try self.mem(try self.size(t)) } };
     }
     pub fn of(self: *State, t: Type, comptime X: type, x: X) Error!Val {
-        const v = try self.newKnown(t);
+        const v = try self.newMem(t);
         rd(X, v).* = x;
         return v;
     }
     pub fn voidVal(self: *State) Error!Val {
-        return self.newKnown(self.mk(.void));
+        return self.newMem(self.mk(.void));
     }
     pub fn typeVal(self: *State, t: Type) Error!Val {
         return self.of(self.mk(.type), Type, t);
@@ -609,23 +606,28 @@ pub const State = struct {
         return self.arrOf(n, e);
     }
     pub fn strVal(self: *State, s: []const u8) Error!Val {
-        const v = try self.newKnown(try self.strType(s.len));
+        const v = try self.newMem(try self.strType(s.len));
         @memcpy(v.loc.mem[0..s.len], s);
         return v;
     }
-    /// the bytes of a string: an array of chars, known
-    pub fn strOf(self: *State, v: Val, at: ?SrcRef) Error![]const u8 {
+    /// what code running while compiling reads: in runtime code only
+    /// compile-time values are, whatever a runtime one happens to be
+    pub fn readNow(self: *State, cx: ?*Version, v: Val, at: ?SrcRef) Error!void {
+        if (cx != null and !self.isCt(v.T)) return self.fail(at, "this is a runtime value, and it's used while compiling", .{});
+        std.debug.assert(v.loc == .mem);
+    }
+    /// the bytes of a string: an array of chars
+    pub fn strOf(self: *State, cx: ?*Version, v: Val, at: ?SrcRef) Error![]const u8 {
         const t = deref(v.T);
         const e = self.entry(t);
         if (e == null or e.? != .arr or (e.?.arr.elem.raw != .uchar and e.?.arr.elem.raw != .schar) or self.isPtr(e.?.arr.elem))
             return self.fail(at, "expected a string, got a {f}", .{fmt.fmtT(self, t)});
-        if (!known(v)) return self.fail(at, "a string here has to be known while compiling", .{});
+        try self.readNow(cx, v, at);
         return v.loc.mem[0..e.?.arr.len];
     }
     pub fn typeOf(self: *State, v: Val, at: ?SrcRef) Error!Type {
         if (!self.plainIs(deref(v.T), .type) and deref(v.T).raw != .type)
             return self.fail(at, "expected a type, got a {f}", .{fmt.fmtT(self, v.T)});
-        if (!known(v)) return self.fail(at, "a type has to be known while compiling", .{});
         return rd(Type, v).*;
     }
     pub fn astOf(self: *State, v: Val, at: ?SrcRef) Error!Ast {
@@ -633,9 +635,9 @@ pub const State = struct {
         if (r != .ast and r != .inlineast) return self.fail(at, "expected an ast, got a {f}", .{fmt.fmtT(self, v.T)});
         return rd(Ast, v).*;
     }
-    pub fn boolOf(self: *State, v: Val, at: ?SrcRef) Error!?bool {
+    pub fn boolOf(self: *State, cx: ?*Version, v: Val, at: ?SrcRef) Error!bool {
         if (deref(v.T).raw != .bool or self.isPtr(v.T)) return self.fail(at, "expected a bool, got a {f}", .{fmt.fmtT(self, v.T)});
-        if (!known(v)) return null;
+        try self.readNow(cx, v, at);
         return rd(u8, v).* != 0;
     }
     const zero_limbs = [_]std.math.big.Limb{0};
@@ -646,18 +648,19 @@ pub const State = struct {
         if (b.limbs.len == 0) return .{ .limbs = &zero_limbs, .positive = true };
         return b;
     }
-    pub fn bigOf(self: *State, v: Val, at: ?SrcRef) Error!BigConst {
+    pub fn bigOf(self: *State, cx: ?*Version, v: Val, at: ?SrcRef) Error!BigConst {
         const t = deref(v.T);
         if (t.raw == .int and !self.isPtr(t)) return rdInt(v);
-        if (self.isCInt(t) and known(v)) {
+        if (self.isCInt(t)) {
+            try self.readNow(cx, v, at);
             var m = try BigM.init(self.a);
             try m.set(readC(t, v.loc.mem));
             return m.toConst();
         }
-        return self.fail(at, "expected a known integer, got a {f}", .{fmt.fmtT(self, t)});
+        return self.fail(at, "expected an integer, got a {f}", .{fmt.fmtT(self, t)});
     }
-    pub fn usizeOf(self: *State, v: Val, at: ?SrcRef) Error!usize {
-        const b = try self.bigOf(v, at);
+    pub fn usizeOf(self: *State, cx: ?*Version, v: Val, at: ?SrcRef) Error!usize {
+        const b = try self.bigOf(cx, v, at);
         return b.toInt(usize) catch self.fail(at, "{f} is out of range", .{b});
     }
 
@@ -901,7 +904,7 @@ pub const State = struct {
         return d;
     }
     pub fn constReg(self: *State, ver: *Version, t: Type, x: i128) Error!Reg {
-        const v = try self.newKnown(t);
+        const v = try self.newMem(t);
         writeC(t, v.loc.mem, x);
         return self.materialize(ver, v, null);
     }
@@ -909,7 +912,8 @@ pub const State = struct {
     pub fn subVal(self: *State, cx: ?*Version, v: Val, off: usize, t: Type, at: ?SrcRef) Error!Val {
         var ft = t;
         ft.decorators.@"&" = v.T.decorators.@"&";
-        if (known(v)) return .{ .T = ft, .loc = .{ .mem = v.loc.mem + off } };
+        // a place in compile-time memory: the bytes there
+        if (v.loc == .mem) return .{ .T = ft, .loc = .{ .mem = v.loc.mem + off } };
         const ver = cx orelse return self.fail(at, "a runtime value can't be used while compiling", .{});
         const p = try self.addrOf(cx, v, at);
         const pt = try self.ptrTo(deref(t));
@@ -1251,7 +1255,6 @@ pub const State = struct {
                 return self.startBuiltin(i, b, try self.argAsts(args, at));
             },
             .Fn => {
-                if (!known(callee)) return self.fail(at, "a function has to be known while compiling", .{});
                 return call.startCall(self, i, self.functions.items[rd(u32, callee).*], args, false);
             },
             .type => {
@@ -1331,7 +1334,7 @@ pub const State = struct {
                 const parent = f.scope;
                 f.scope = sc;
                 self.become(i, .strct, .{ .strct = try self.new(StructSt, .{ .idx = idx, .items = items }) });
-                try self.rt_structs.put(self.a, idx, .{ .items = items, .scope = parent });
+                try self.rt_structs.put(self.a, idx, .{ .items = items, .scope = parent, .runtime = f.cx != null });
             },
             .@"if" => {
                 if (args.len < 2 or args.len > 3) return self.fail(at, "@if takes a condition and one or two branches", .{});
@@ -1551,8 +1554,11 @@ pub const State = struct {
             },
             1 => {
                 const c = self.pop();
-                const b = try self.boolOf(c, at);
-                if (b) |k| {
+                // decided while compiling when it's compile-time code or a
+                // compile-time condition; a runtime bool is a runtime if,
+                // both branches code, whatever it happens to be
+                if (f.cx == null or self.isCt(c.T)) {
+                    const k = try self.boolOf(f.cx, c, at);
                     if (!k and st.args.len == 2) return self.finish(i, try self.voidVal());
                     const branch = st.args[if (k) 1 else 2];
                     f.tag = .eval;
@@ -1666,12 +1672,15 @@ pub const State = struct {
     pub fn setMembers(self: *State, idx: TypeIdx, scope: *Scope, at: ?SrcRef) Error!bool {
         var ms: List(TypeMap.StructMember) = .empty;
         var rt = false;
+        // a block run by runtime code makes its runtime-typed members at
+        // runtime, whatever they happen to be
+        const in_rt = if (self.rt_structs.get(idx)) |src| src.runtime else false;
         var it = scope.names.iterator();
         while (it.next()) |e| {
             const v = e.value_ptr.* orelse continue;
             const t = deref(v.T);
             const field = v.T.decorators.@"&";
-            if (!known(v)) {
+            if (in_rt and !try self.reachesCt(t, 0) and try self.size(t) != 0) {
                 if (!field) return self.fail(at, "`{s}` is a runtime value: only a field can be made at runtime", .{e.key_ptr.*});
                 try self.checkRuntime(t, at);
                 rt = true;
@@ -1680,13 +1689,18 @@ pub const State = struct {
             }
             if (field and t.raw == .any and !self.isPtr(t)) return self.fail(at, "a field can't be @any()", .{});
             if (field and !self.isPtr(t) and self.building.contains(t.raw)) return self.fail(at, "that struct is still being defined", .{});
+            // nothing in it: nowhere it has to be read from
             const n = try self.size(t);
             const bytes = try self.mem(n);
-            @memcpy(bytes[0..n], v.loc.mem[0..n]);
+            if (n != 0) @memcpy(bytes[0..n], v.loc.mem[0..n]);
             try ms.append(self.a, .{ .type = t, .value = bytes, .name = e.key_ptr.*, .field = field });
         }
         try self.types.set(self.a, &self.decors, idx, .{ .@"struct" = ms.items });
         return rt;
+    }
+    /// a field made at runtime: runtime typed, in runtime code
+    fn rtField(self: *State, cx: ?*Version, t: Type) Error!bool {
+        return cx != null and !try self.reachesCt(t, 0) and try self.size(t) != 0;
     }
     /// a value of the struct from its block, run again: its fields are what
     /// the block bound them to this time
@@ -1698,20 +1712,20 @@ pub const State = struct {
         for (ms) |m| {
             if (!m.field) continue;
             const b = (scope.names.get(m.name) orelse continue) orelse continue;
-            if (!known(b)) {
+            if (try self.rtField(cx, m.type)) {
                 rt = true;
                 continue;
             }
             const fl = (try self.member(t, m.name)).?;
             const n = try self.size(m.type);
-            @memcpy(k.loc.mem[fl.off..][0..n], b.loc.mem[0..n]);
+            if (n != 0) @memcpy(k.loc.mem[fl.off..][0..n], b.loc.mem[0..n]);
         }
         if (!rt) return k;
         const r = try ops.copy(self, cx, regVal(cx orelse return self.fail(at, "a runtime value can't be used while compiling", .{}), try self.materialize(cx, k, at), t, false), at);
         for (ms) |m| {
             if (!m.field) continue;
             const b = (scope.names.get(m.name) orelse continue) orelse continue;
-            if (known(b)) continue;
+            if (!try self.rtField(cx, m.type)) continue;
             const fl = (try self.member(t, m.name)).?;
             _ = try ops.assign(self, cx, try self.subVal(cx, r, fl.off, m.type, at), b, at);
         }
@@ -1880,12 +1894,6 @@ pub const State = struct {
             v = try call.programFn(self, v);
             self.init.ret = try self.unq(t);
             try self.emit(self.init, .{ .ret = try self.materialize(self.init, v, null) });
-        } else if (!known(v)) {
-            const ver = self.init;
-            if (!(self.isCInt(t) or self.isPtr(t) or t.raw == .bool))
-                return self.fail(null, "the program gives a {f}, which can't be printed", .{fmt.fmtT(self, t)});
-            ver.ret = try self.unq(t);
-            try self.emit(ver, .{ .ret = try self.materialize(ver, v, null) });
         }
         if (self.init.ir.items.len == 0 or self.init.ir.items[self.init.ir.items.len - 1] != .ret)
             try self.emit(self.init, .{ .ret = cir.Reg_term });

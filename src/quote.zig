@@ -31,7 +31,6 @@ const call = @import("call.zig");
 const quote = @import("quote.zig");
 const fmt = @import("fmt.zig");
 const deref = State.deref;
-const known = State.known;
 const rd = State.rd;
 const readC = State.readC;
 const writeC = State.writeC;
@@ -91,7 +90,7 @@ pub fn stQuote(self: *State, i: usize) Error!void {
     const at = srcOf(f.node);
     if (f.step == 1) {
         const v = self.pop();
-        try st.results.put(self.a, st.jobs.items[st.k - 1], try toAst(self, v, at));
+        try st.results.put(self.a, st.jobs.items[st.k - 1], try toAst(self, f.cx, v, at));
     }
     if (st.k < st.jobs.items.len) {
         const job = st.jobs.items[st.k];
@@ -104,17 +103,19 @@ pub fn stQuote(self: *State, i: usize) Error!void {
 }
 
 /// what an unquote splices: asts, integers and strings
-pub fn toAst(self: *State, v: Val, at: ?SrcRef) Error!Ast {
+pub fn toAst(self: *State, cx: ?*Version, v: Val, at: ?SrcRef) Error!Ast {
     const t = deref(v.T);
     if ((t.raw == .ast or t.raw == .inlineast) and !self.isPtr(t)) return rd(Ast, v).*;
-    if (t.raw == .int and !self.isPtr(t) or (self.isCInt(t) and known(v))) {
+    // what's spliced is read while compiling
+    try self.readNow(cx, v, at);
+    if (t.raw == .int and !self.isPtr(t) or self.isCInt(t)) {
         var w: std.Io.Writer.Allocating = .init(self.a);
-        (try self.bigOf(v, at)).format(&w.writer) catch return error.OutOfMemory;
+        (try self.bigOf(cx, v, at)).format(&w.writer) catch return error.OutOfMemory;
         return self.synth(.num, w.written());
     }
-    if (self.entry(t)) |e| if (e == .arr and (e.arr.elem.raw == .uchar or e.arr.elem.raw == .schar) and known(v)) {
+    if (self.entry(t)) |e| if (e == .arr and (e.arr.elem.raw == .uchar or e.arr.elem.raw == .schar)) {
         var w: std.Io.Writer.Allocating = .init(self.a);
-        for (try self.strOf(v, at)) |ch| switch (ch) {
+        for (try self.strOf(cx, v, at)) |ch| switch (ch) {
             '"' => w.writer.writeAll("\\\"") catch return error.OutOfMemory,
             '\\' => w.writer.writeAll("\\\\") catch return error.OutOfMemory,
             '\n' => w.writer.writeAll("\\n") catch return error.OutOfMemory,

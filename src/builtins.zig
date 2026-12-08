@@ -30,7 +30,6 @@ const call = @import("call.zig");
 const quote = @import("quote.zig");
 const fmt = @import("fmt.zig");
 const deref = State.deref;
-const known = State.known;
 const rd = State.rd;
 const readC = State.readC;
 const writeC = State.writeC;
@@ -73,7 +72,7 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
         },
         .arr => {
             try want(self, vs, 2, b, at);
-            return self.finish(i, try self.typeVal(try self.arrOf(try self.usizeOf(vs[0], at), try self.typeOf(vs[1], at))));
+            return self.finish(i, try self.typeVal(try self.arrOf(try self.usizeOf(cx, vs[0], at), try self.typeOf(vs[1], at))));
         },
         .ptr => {
             try want(self, vs, 1, b, at);
@@ -135,7 +134,7 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
         },
         .opaqueType => {
             try want(self, vs, 1, b, at);
-            const name = try self.a.dupe(u8, try self.strOf(vs[0], at));
+            const name = try self.a.dupe(u8, try self.strOf(cx, vs[0], at));
             return self.finish(i, try self.typeVal(self.mk(try self.intern(.{ .@"opaque" = name }))));
         },
         .returntype => {
@@ -148,7 +147,7 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             if (cx) |ver| {
                 const loops = ver.body().loops;
                 if (loops == 0) return self.fail(at, "@repeat isn't in a loop", .{});
-                const target: usize = if (vs.len == 1) try self.usizeOf(vs[0], at) else loops;
+                const target: usize = if (vs.len == 1) try self.usizeOf(cx, vs[0], at) else loops;
                 if (target == 0 or target > loops) return self.fail(at, "@repeat names a loop it isn't in", .{});
                 const out: u32 = @intCast(loops - target);
                 // the blocks left on the way to that loop: their defers are
@@ -201,7 +200,7 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
                 return;
             }
             var serial: u32 = 0;
-            if (vs.len == 1) serial = @intCast(try self.usizeOf(vs[0], at)) else {
+            if (vs.len == 1) serial = @intCast(try self.usizeOf(cx, vs[0], at)) else {
                 var k = i;
                 while (k > 0) {
                     k -= 1;
@@ -230,16 +229,16 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             try want(self, vs, 1, b, at);
             const t = try self.typeOf(vs[0], at);
             if (b == .alloca and cx != null and !self.isCt(t) and f.scope.kind != .structure) {
-                const z = try self.newKnown(t);
+                const z = try self.newMem(t);
                 return self.finish(i, try ops.where(self, cx, z, false, at));
             }
-            const z = try self.newKnown(t);
+            const z = try self.newMem(t);
             return self.finish(i, try self.of(try self.ptrTo(t), usize, @intFromPtr(z.loc.mem)));
         },
         .free => return self.finish(i, try self.voidVal()),
         .zero => {
             try want(self, vs, 1, b, at);
-            return self.finish(i, try self.newKnown(try self.typeOf(vs[0], at)));
+            return self.finish(i, try self.newMem(try self.typeOf(vs[0], at)));
         },
         .len => {
             try want(self, vs, 1, b, at);
@@ -265,8 +264,8 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
                 // @get[ast, i, j]: items i up to j, as a call
                 const x = try self.astOf(vs[0], at);
                 const items: []const Ast = if (x == .call) x.call else &.{};
-                const lo = @min(try self.usizeOf(vs[1], at), items.len);
-                const hi = @min(@max(lo, try self.usizeOf(vs[2], at)), items.len);
+                const lo = @min(try self.usizeOf(cx, vs[1], at), items.len);
+                const hi = @min(@max(lo, try self.usizeOf(cx, vs[2], at)), items.len);
                 return self.finish(i, try self.astVal(.{ .call = items[lo..hi] }));
             }
             try want(self, vs, 2, b, at);
@@ -275,7 +274,7 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
         .ast_stringeq => {
             try want(self, vs, 2, b, at);
             const x = try self.astOf(vs[0], at);
-            const s = try self.strOf(vs[1], at);
+            const s = try self.strOf(cx, vs[1], at);
             return self.finish(i, try self.ctBoolVal(std.mem.eql(u8, try self.astText(x), s)));
         },
         .ast_string => {
@@ -300,11 +299,11 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
         },
         .id => {
             try want(self, vs, 1, b, at);
-            return self.finish(i, try self.astVal(try self.synth(.id, try self.a.dupe(u8, try self.strOf(vs[0], at)))));
+            return self.finish(i, try self.astVal(try self.synth(.id, try self.a.dupe(u8, try self.strOf(cx, vs[0], at)))));
         },
         .compileerror => {
             try want(self, vs, 1, b, at);
-            return self.fail(at, "{s}", .{try self.strOf(vs[0], at)});
+            return self.fail(at, "{s}", .{try self.strOf(cx, vs[0], at)});
         },
         .log => {
             for (vs) |v| std.debug.print("{f}\n", .{fmt.fmtV(self, v)});
@@ -334,7 +333,7 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             try want(self, vs, 2, b, at);
             const isType = deref(vs[0].T).raw == .type;
             const t = if (isType) try self.typeOf(vs[0], at) else deref(vs[0].T);
-            const k = try self.usizeOf(vs[1], at);
+            const k = try self.usizeOf(cx, vs[1], at);
             if (self.entry(t)) |e| if (e == .fnptr and b == .fieldtype) {
                 if (k >= e.fnptr.len) return self.fail(at, "{f} has no member {d}", .{ fmt.fmtT(self, t), k });
                 return self.finish(i, try self.typeVal(e.fnptr[k]));
@@ -378,7 +377,7 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             // it points into compile-time memory: it's compile time
             var rt = try self.arrOf(hit.args.len, try self.arrOf(2, voidp));
             rt.decorators.@"comptime" = true;
-            const r = try self.newKnown(rt);
+            const r = try self.newMem(rt);
             const slots: [*]align(1) usize = @ptrCast(r.loc.mem);
             for (hit.args, 0..) |a, k| {
                 slots[2 * k] = @intFromPtr((try self.typeVal(deref(a.T))).loc.mem);
@@ -394,12 +393,12 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
         },
         .path => {
             try want(self, vs, 1, b, at);
-            const rel = try self.strOf(vs[0], at);
+            const rel = try self.strOf(cx, vs[0], at);
             return self.finish(i, try self.strVal(try resolvePath(self, f.scope.dir, rel)));
         },
         .import => {
             try want(self, vs, 1, b, at);
-            const p = try self.a.dupe(u8, try self.strOf(vs[0], at));
+            const p = try self.a.dupe(u8, try self.strOf(cx, vs[0], at));
             if (self.files.get(p)) |e| switch (e) {
                 .busy => return self.fail(at, "{s} imports itself", .{p}),
                 .done => |v| return self.finish(i, v),
@@ -445,13 +444,13 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             try want(self, vs, 1, b, at);
             var it: ?*Scope = f.scope;
             while (it) |s| : (it = s.parent) if (s.kind == .func) return self.fail(at, "@cinclude is only allowed at the top level", .{});
-            try self.includes.append(self.a, try self.a.dupe(u8, try self.strOf(vs[0], at)));
+            try self.includes.append(self.a, try self.a.dupe(u8, try self.strOf(cx, vs[0], at)));
             return self.finish(i, try self.voidVal());
         },
         .cexpr => {
             try want(self, vs, 2, b, at);
             const t = try self.typeOf(vs[0], at);
-            const text = try self.a.dupe(u8, try self.strOf(vs[1], at));
+            const text = try self.a.dupe(u8, try self.strOf(cx, vs[1], at));
             const ver = cx orelse return self.fail(at, "@cexpr can't run at compile time", .{});
             if (t.raw != .void) try self.checkRuntime(t, at);
             const d = try self.newReg(ver, t);

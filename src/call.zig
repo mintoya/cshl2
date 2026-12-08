@@ -32,7 +32,6 @@ const call = @import("call.zig");
 const quote = @import("quote.zig");
 const fmt = @import("fmt.zig");
 const deref = State.deref;
-const known = State.known;
 const rd = State.rd;
 const readC = State.readC;
 const writeC = State.writeC;
@@ -119,7 +118,8 @@ pub fn keyOf(self: *State, st: *CallSt) Error![]const u8 {
 pub fn keyVal(self: *State, k: *List(u8), v: Val) Error!void {
     const t = deref(v.T);
     try k.appendSlice(self.a, std.mem.asBytes(&t));
-    if (!known(v)) return;
+    // compile-time parameters, or a call that runs while compiling: bytes
+    std.debug.assert(v.loc == .mem);
     switch (t.raw) {
         .int => {
             var w: std.Io.Writer.Allocating = .init(self.a);
@@ -277,7 +277,7 @@ pub fn stCall(self: *State, i: usize) Error!void {
             // doesn't run. a compile-time one runs, effects and all, as it would
             // anywhere: what it gives is what the rest is typed by
             if (!infer and st.sig == null and !st.program and underTypeof(self, i) and !self.isCt(R))
-                return self.finish(i, try self.newKnown(R));
+                return self.finish(i, try self.newMem(R));
             if (infer) {} else if (self.isCt(R) or (ret_raw == .void and !self.isPtr(R) and st.ccx == null)) {
                 st.mode = .ct;
                 // from runtime code, what goes in has to be compile time as
@@ -285,7 +285,6 @@ pub fn stCall(self: *State, i: usize) Error!void {
                 // doesn't matter
                 if (st.ccx != null) if (st.runtime_arg) |ra|
                     return self.fail(ra, "this is a runtime value, and the function it's given to runs while compiling", .{});
-                for (st.pvals.items) |v| if (!known(v)) return self.fail(at, "this function runs while compiling: its arguments have to be known", .{});
                 const vol = self.levels(R)[0].@"volatile" or (ret_raw == .void and !R.decorators.@"comptime");
                 if (!vol) {
                     // the result type made it run while compiling, so every
@@ -492,7 +491,7 @@ pub fn param(self: *State, st: *CallSt, name: []const u8, T0: Type, v: Val, at: 
 pub fn startSigCall(self: *State, i: usize, func: *Function, T: Type) Error!void {
     const ts = self.entry(T).?.fnptr;
     const args = try self.a.alloc(Arg, ts.len - 1);
-    for (ts[0 .. ts.len - 1], 0..) |t, k| args[k] = .{ .val = try self.newKnown(t) };
+    for (ts[0 .. ts.len - 1], 0..) |t, k| args[k] = .{ .val = try self.newMem(t) };
     try startCall(self, i, func, args, false);
     self.fr(i).p.call.sig = T;
 }
@@ -650,7 +649,6 @@ pub fn programFn(self: *State, v: Val) Error!Val {
     try self.run(0);
     const r = self.pop();
     if (!teq(deref(r.T), self.mk(.sint))) return self.fail(at, "the program's function gives an @sint(), the exit code, not a {f}", .{fmt.fmtT(self, r.T)});
-    if (known(r)) return self.fail(at, "the program's function runs at runtime", .{});
     try self.emit(caller, .{ .ret = try self.materialize(caller, r, at) });
     caller.done = true;
     self.main = caller;

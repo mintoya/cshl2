@@ -30,7 +30,6 @@ const call = @import("call.zig");
 const quote = @import("quote.zig");
 const fmt = @import("fmt.zig");
 const deref = State.deref;
-const known = State.known;
 const rd = State.rd;
 const readC = State.readC;
 const writeC = State.writeC;
@@ -114,7 +113,7 @@ pub fn get(self: *State, cx: ?*Version, x: Val, idx: Val, at: ?SrcRef) Error!Val
     const t = deref(x.T);
     if (t.raw == .ast or t.raw == .inlineast) {
         const a = try self.astOf(x, at);
-        const k = try self.usizeOf(idx, at);
+        const k = try self.usizeOf(cx, idx, at);
         // past the end (an atom has no items): nothing
         if (a != .call or k >= a.call.len) return self.astVal(.{ .nil = State.srcOf(a) orelse (try self.synth(.id, "")).id });
         return self.astVal(a.call[k]);
@@ -124,8 +123,9 @@ pub fn get(self: *State, cx: ?*Version, x: Val, idx: Val, at: ?SrcRef) Error!Val
     const es = try self.size(e.arr.elem);
     var et = e.arr.elem;
     if (t.decorators.@"comptime") et.decorators.@"comptime" = true;
-    if (known(idx) and (known(x) or deref(idx.T).raw == .int or true) and known(x)) {
-        const k = try self.usizeOf(idx, at);
+    // a place in compile-time memory, at an index worked out while compiling
+    if (x.loc == .mem and (cx == null or self.isCt(idx.T))) {
+        const k = try self.usizeOf(cx, idx, at);
         if (e.arr.len == 0) {
             // unsized: as far as the memory it's in goes
             const base = @intFromPtr(x.loc.mem);
@@ -190,7 +190,7 @@ pub fn construct(self: *State, t: Type, at: ?SrcRef) Error!Val {
     if (!self.isPtr(t)) if (self.building.get(t.raw)) |sc| {
         _ = try self.setMembers(t.raw, sc, at);
     };
-    const v = try self.newKnown(deref(t));
+    const v = try self.newMem(deref(t));
     if (self.entry(t)) |e| if (e == .@"struct") for (e.@"struct") |m| {
         if (!m.field) continue;
         const f = (try self.member(t, m.name)).?;
@@ -204,7 +204,7 @@ pub fn copy(self: *State, cx: ?*Version, v: Val, at: ?SrcRef) Error!Val {
     const t = deref(v.T);
     switch (v.loc) {
         .mem => |m| {
-            const n = try self.newKnown(t);
+            const n = try self.newMem(t);
             @memcpy(n.loc.mem[0..try self.size(t)], m[0..try self.size(t)]);
             return n;
         },
@@ -264,7 +264,7 @@ pub fn convert(self: *State, cx: ?*Version, v: Val, T: Type, at: ?SrcRef) Error!
     const uv = try self.unq(vt);
     const ut = try self.unq(T);
     if (teq(uv, ut)) {
-        if (T.decorators.@"comptime" and !known(v)) return self.fail(at, "a runtime value can't be compile time", .{});
+        if (T.decorators.@"comptime" and cx != null and !self.isCt(vt)) return self.fail(at, "a runtime value can't be compile time", .{});
         return retype(self, cx, v, T, at);
     }
     // arrays whose items differ only in being compile time
@@ -274,8 +274,7 @@ pub fn convert(self: *State, cx: ?*Version, v: Val, T: Type, at: ?SrcRef) Error!
         x.decorators.@"comptime" = false;
         y.decorators.@"comptime" = false;
         if (teq(x, y)) {
-            if (self.isCt(eb.arr.elem) and !known(v)) return self.fail(at, "a runtime value can't be compile time", .{});
-            if (!known(v) or !self.isCt(ea.arr.elem)) return retype(self, cx, v, T, at);
+            if (self.isCt(eb.arr.elem) and cx != null and !self.isCt(ea.arr.elem)) return self.fail(at, "a runtime value can't be compile time", .{});
             return retype(self, cx, v, T, at);
         }
     };
@@ -284,20 +283,20 @@ pub fn convert(self: *State, cx: ?*Version, v: Val, T: Type, at: ?SrcRef) Error!
         const b = State.rdInt(v);
         const x = b.toInt(i128) catch return self.fail(at, "{f} doesn't fit in a {f}", .{ b, fmt.fmtT(self, T) });
         if (!fitsC(ut, x)) return self.fail(at, "{f} doesn't fit in a {f}", .{ b, fmt.fmtT(self, T) });
-        const r = try self.newKnown(T);
+        const r = try self.newMem(T);
         writeC(ut, r.loc.mem, x);
         return r;
     }
     if (vint and (ut.raw == .bool and !self.isPtr(ut))) return self.fail(at, "an int isn't a bool", .{});
     if (self.isCInt(uv) and ut.raw == .int and !self.isPtr(ut)) {
-        if (!known(v)) return self.fail(at, "a runtime value can't be an @int()", .{});
-        return self.intVal(try self.bigOf(v, at));
+        if (cx != null) return self.fail(at, "a runtime value can't be an @int()", .{});
+        return self.intVal(try self.bigOf(cx, v, at));
     }
     const scalarV = self.isCInt(uv) or self.isPtr(uv) or (uv.raw == .bool and !self.isPtr(uv));
     const scalarT = self.isCInt(ut) or self.isPtr(ut) or (ut.raw == .bool and !self.isPtr(ut));
     if (scalarV and scalarT and !(uv.raw == .bool and self.isPtr(ut)) and !(ut.raw == .bool and self.isPtr(uv))) {
-        if (known(v)) {
-            const r = try self.newKnown(T);
+        if (cx == null or self.isCt(v.T)) {
+            const r = try self.newMem(T);
             const x: i128 = if (self.isPtr(uv)) @intCast(readPtr(v)) else readC(uv, v.loc.mem);
             if (self.isPtr(ut)) {
                 @as(*align(1) usize, @ptrCast(r.loc.mem)).* = @truncate(@as(u128, @bitCast(x)));
@@ -316,11 +315,15 @@ pub fn convert(self: *State, cx: ?*Version, v: Val, T: Type, at: ?SrcRef) Error!
 pub fn assign(self: *State, cx: ?*Version, dest: Val, src: Val, at: ?SrcRef) Error!Val {
     const dt = deref(dest.T);
     if (self.levels(dt)[0].@"const") return self.fail(at, "a const can't be assigned", .{});
+    // storage made while compiling is written while compiling: from runtime
+    // code only compile-time typed storage is, by compile-time code in it.
+    // whatever the value happens to be
+    if (dest.loc == .mem and cx != null and !self.isCt(dt))
+        return self.fail(at, "runtime code can't write storage made while compiling: make the storage at runtime (let in a function)", .{});
     const s = try convert(self, cx, src, dt, at);
     const n = try self.size(dt);
     switch (dest.loc) {
         .mem => |m| {
-            if (!known(s)) return self.fail(at, "a runtime value can't be stored in compile-time storage: make the storage at runtime (let)", .{});
             @memcpy(m[0..n], s.loc.mem[0..n]);
         },
         .reg => |r| {
@@ -448,7 +451,7 @@ pub fn binop(self: *State, cx: ?*Version, b: B, a0: Val, b0: Val, at: ?SrcRef) E
     const xint = tx.raw == .int and !self.isPtr(tx);
     const yint = ty.raw == .int and !self.isPtr(ty);
     if (xint and yint) {
-        const r = try bigBin(self, b, try self.bigOf(x, at), try self.bigOf(y, at), at);
+        const r = try bigBin(self, b, try self.bigOf(cx, x, at), try self.bigOf(cx, y, at), at);
         return ctIf(r, r.T.raw == .bool);
     }
     // an int meets a C value: it becomes one
@@ -466,10 +469,9 @@ pub fn binop(self: *State, cx: ?*Version, b: B, a0: Val, b0: Val, at: ?SrcRef) E
     // while compiling. two runtime values in runtime code are runtime code,
     // whatever is known about them
     const now = ct or cx == null;
-    if (now and !(known(x) and known(y))) return self.fail(at, "a runtime value can't be used while compiling", .{});
-    const both_known = now;
+    const now_both = now;
     // values that only exist while compiling compare by content
-    if (both_known and (b == .@"==" or b == .@"!=") and (self.isCt(tx) or !(self.isCInt(tx) or self.isPtr(tx) or tx.raw == .bool) or !teq(tx, ty))) {
+    if (now_both and (b == .@"==" or b == .@"!=") and (self.isCt(tx) or !(self.isCInt(tx) or self.isPtr(tx) or tx.raw == .bool) or !teq(tx, ty))) {
         if (!teq(tx, ty) and !(tx.raw == ty.raw and tx.raw.get_comptime() != null)) {
             if (self.isCInt(tx) and self.isCInt(ty)) return self.fail(at, "a {f} and a {f} don't compare: convert one", .{ fmt.fmtT(self, tx), fmt.fmtT(self, ty) });
             return ctIf(try self.boolVal(b == .@"!="), ct);
@@ -486,12 +488,12 @@ pub fn binop(self: *State, cx: ?*Version, b: B, a0: Val, b0: Val, at: ?SrcRef) E
         rt = tx;
     } else if (self.isCInt(tx) or self.isPtr(tx) or isBool) {
         if (!teq(tx, ty)) return self.fail(at, "a {f} and a {f} don't mix: convert one", .{ fmt.fmtT(self, tx), fmt.fmtT(self, ty) });
-    } else return self.fail(at, "{s} doesn't apply to a {f}{s}", .{ @tagName(b), fmt.fmtT(self, tx), if (both_known) "" else ": only scalars compare there" });
+    } else return self.fail(at, "{s} doesn't apply to a {f}{s}", .{ @tagName(b), fmt.fmtT(self, tx), if (now_both) "" else ": only scalars compare there" });
     if (isCmp(b) or logic) rt = self.mk(.bool);
     if (b == .@"<=>") rt = self.mk(.sint);
     if (ct) rt.decorators.@"comptime" = true;
-    if (both_known) {
-        const r = try self.newKnown(rt);
+    if (now_both) {
+        const r = try self.newMem(rt);
         if (self.isPtr(tx)) {
             const px: i128 = @intCast(readPtr(x));
             if (self.isPtr(ty)) {

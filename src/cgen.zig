@@ -259,7 +259,7 @@ const Gen = struct {
 };
 
 /// the C text of a known value to print, as the program prints it
-fn printKnown(s: *State, v: Val, w: *Writer) Error!void {
+fn printValue(s: *State, v: Val, w: *Writer) Error!void {
     var t: Writer.Allocating = .init(s.a);
     try t.writer.print("{f}", .{fmt.fmtV(s, v)});
     try w.writeAll("  puts(\"");
@@ -291,24 +291,14 @@ pub fn emit(s: *State, w: *Writer) Error!void {
 
     try fw.writeAll("int main(int argc, char **argv) {\n  (void)argc; (void)argv;\n");
     const p = s.program.?;
-    const pt = State.deref(p.T);
     if (s.main) |m| {
         if (s.main_self) {
             try fw.print("  return f{d}(cshl_init(){s});\n}}\n", .{ m.id, if (s.main_args) ", argc, (void *)argv" else "" });
         } else try fw.print("  cshl_init();\n  return f{d}({s});\n}}\n", .{ m.id, if (s.main_args) "argc, (void *)argv" else "" });
-    } else if (State.known(p)) {
-        try fw.writeAll("  cshl_init();\n");
-        try printKnown(s, p, fw);
-        try fw.writeAll("  return 0;\n}\n");
     } else {
-        try fw.print("  {s} v = cshl_init();\n", .{try g.ctype(s.init.ret)});
-        if (pt.raw == .bool and !s.isPtr(pt)) {
-            try fw.writeAll("  puts(v ? \"true\" : \"false\");\n");
-        } else if (s.isPtr(pt)) {
-            try fw.writeAll("  printf(\"%p\\n\", (void *)v);\n");
-        } else if (State.isSigned(pt)) {
-            try fw.writeAll("  printf(\"%lld\\n\", (long long)v);\n");
-        } else try fw.writeAll("  printf(\"%llu\\n\", (unsigned long long)v);\n");
+        // the top level is compile time: what it gives is its value, printed
+        try fw.writeAll("  cshl_init();\n");
+        try printValue(s, p, fw);
         try fw.writeAll("  return 0;\n}\n");
     }
 

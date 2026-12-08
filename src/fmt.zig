@@ -30,7 +30,6 @@ const call = @import("call.zig");
 const quote = @import("quote.zig");
 const fmt = @import("fmt.zig");
 const deref = State.deref;
-const known = State.known;
 const rd = State.rd;
 const readC = State.readC;
 const writeC = State.writeC;
@@ -137,7 +136,7 @@ pub const VFmt = struct {
         const s = x.s;
         const v = x.v;
         const t = deref(v.T);
-        if (!known(v)) return w.print("<runtime {f}>", .{fmtT(s, t)});
+        if (v.loc == .reg) return w.print("<runtime {f}>", .{fmtT(s, t)});
         if (s.isPtr(t)) return w.print("0x{x}", .{readPtr(v)});
         if (s.isCInt(t)) return w.print("{d}", .{readC(t, v.loc.mem)});
         switch (t.raw) {
