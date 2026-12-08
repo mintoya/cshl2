@@ -263,34 +263,28 @@ pub fn stCall(self: *State, i: usize) Error!void {
                 return self.pushEval(func.body, st.callee, null);
             }
             if (st.outline) return self.fail(at, "@outlineast takes a macro call", .{});
-            if (ret_raw == .any and !self.isPtr(R)) {
+            // an @any() result is its body's: in compile-time code, where
+            // everything is known, the body runs; otherwise it's a function
+            // like any other, whose result type is worked out by lowering it
+            const infer = ret_raw == .any and !self.isPtr(R);
+            if (infer and st.ccx == null) {
                 st.mode = .inl;
                 st.callee.ret = null;
                 f.step = 4;
-                // a function like any other, lowered as its own: it has what
-                // it's given, nothing else of the caller's. its code goes
-                // where it's called
-                const caller = st.ccx orelse return self.pushEval(func.body, st.callee, null);
-                const own = try self.new(Version, .{
-                    .id = caller.id,
-                    .func = func,
-                    .args = &.{},
-                    .ret = caller.ret,
-                    .base = caller.body(),
-                });
-                for (st.callee.names.values()) |*pv| if (pv.*) |*v| {
-                    if (v.loc == .reg and v.loc.reg.ver == caller) v.loc.reg.ver = own;
-                };
-                st.ver = own;
-                return self.pushEval(func.body, st.callee, own);
+                return self.pushEval(func.body, st.callee, null);
             }
             // in @typeof, a runtime function's type is its result type: it
             // doesn't run. a compile-time one runs, effects and all, as it would
             // anywhere: what it gives is what the rest is typed by
-            if (st.sig == null and !st.program and underTypeof(self, i) and !self.isCt(R))
+            if (!infer and st.sig == null and !st.program and underTypeof(self, i) and !self.isCt(R))
                 return self.finish(i, try self.newKnown(R));
-            if (self.isCt(R) or (ret_raw == .void and !self.isPtr(R) and st.ccx == null)) {
+            if (infer) {} else if (self.isCt(R) or (ret_raw == .void and !self.isPtr(R) and st.ccx == null)) {
                 st.mode = .ct;
+                // from runtime code, what goes in has to be compile time as
+                // it's given: whether a runtime value happens to be known
+                // doesn't matter
+                if (st.ccx != null) if (st.runtime_arg) |ra|
+                    return self.fail(ra, "this is a runtime value, and the function it's given to runs while compiling", .{});
                 for (st.pvals.items) |v| if (!known(v)) return self.fail(at, "this function runs while compiling: its arguments have to be known", .{});
                 const vol = self.levels(R)[0].@"volatile" or (ret_raw == .void and !R.decorators.@"comptime");
                 if (!vol) {
@@ -312,7 +306,7 @@ pub fn stCall(self: *State, i: usize) Error!void {
                 return self.pushEval(func.body, st.callee, null);
             }
             // a runtime function: this version of it, called
-            try self.checkRuntime(R, at);
+            if (!infer) try self.checkRuntime(R, at);
             if (st.sig) |sig| {
                 const ts = self.entry(sig).?.fnptr;
                 // a reference, in a parameter or the result, is one in both
@@ -323,8 +317,12 @@ pub fn stCall(self: *State, i: usize) Error!void {
             }
             st.mode = .ver;
             st.key = try keyOf(self, st);
-            if (func.versions.get(st.key)) |ver| {
+            // a @volatile(@any()) result is made each time, as a compile-time
+            // call's is: it isn't the same function each time
+            const fresh = infer and self.levels(R)[0].@"volatile";
+            if (if (fresh) null else func.versions.get(st.key)) |ver| {
                 st.ver = ver;
+                if (infer) return callInferred(self, i, ver, R.decorators.@"&", at);
                 if (st.sig != null) return emitFnptr(self, i);
                 return emitCall(self, i);
             }
@@ -334,13 +332,29 @@ pub fn stCall(self: *State, i: usize) Error!void {
                 const t = deref(v.T);
                 if (pt.decorators.@"&") try cargs.append(self.a, try self.ptrTo(t)) else try cargs.append(self.a, t);
             }
+            // an @any() result has a type of its own until the body gives the
+            // real one, as a struct is @this() before its block is done: that's
+            // @returntype() in the body, and what calls of it give meanwhile
+            var RV = R;
+            var ph: ?TypeIdx = null;
+            if (infer) {
+                const idx = try self.types.add(self.a, &self.decors, .{ .@"struct" = &.{} });
+                ph = idx;
+                RV = self.mk(idx);
+                RV.decorators.@"&" = R.decorators.@"&";
+                st.R = RV;
+            }
             // a reference result comes back as where it is
-            const ver = try self.newVersion(func, cargs.items, if (R.decorators.@"&") try self.ptrTo(deref(R)) else R);
-            try func.versions.put(self.a, st.key, ver);
+            const ver = try self.newVersion(func, cargs.items, if (RV.decorators.@"&") try self.ptrTo(deref(RV)) else RV);
+            if (ph) |idx| {
+                ver.pending = idx;
+                try self.pending.put(self.a, idx, ver);
+            } else ver.given = R;
+            if (!fresh) try func.versions.put(self.a, st.key, ver);
             st.ver = ver;
             const vs = try self.newScope(func.scope, .func, func.scope.dir);
             vs.seen = func.seq;
-            vs.ret = R;
+            vs.ret = RV;
             var argi: u8 = 0;
             for (func.params, st.ptypes.items, st.pvals.items) |p, pt, v| {
                 const name = p.call[1].id.gets();
@@ -405,6 +419,9 @@ pub fn stCall(self: *State, i: usize) Error!void {
                 .interp => return self.finish(i, try ops.convert(self, null, v, st.R, at)),
                 .ver => {
                     const ver = st.ver.?;
+                    if (ver.given == null) {
+                        if (try resolve(self, i, ver, v, at)) return;
+                    }
                     if (deref(st.R).raw == .void and !self.isPtr(st.R)) {
                         try self.emit(ver, .{ .ret = cir.Reg_term });
                     } else {
@@ -448,6 +465,7 @@ fn restItem(self: *State, st: *CallSt, v: Val, at: ?SrcRef) Error!void {
 /// has its own, as it is otherwise
 fn argParam(self: *State, i: usize, st: *CallSt, name: []const u8, T: Type, v: Val, at: ?SrcRef) Error!void {
     const f = self.fr(i);
+    if (st.runtime_arg == null and !self.isCt(v.T)) st.runtime_arg = at orelse srcOf(f.node);
     if (try userAs(self, st, T, v)) |x| {
         try st.ptypes.append(self.a, T);
         f.step = 6;
@@ -491,12 +509,8 @@ pub fn emitFnptr(self: *State, i: usize) Error!void {
     return self.finish(i, regVal(cx, d, st.sig.?, false));
 }
 
-pub fn emitCall(self: *State, i: usize) Error!void {
-    const f = self.fr(i);
-    const st = f.p.call;
-    const at = srcOf(f.node);
-    const ver = st.ver.?;
-    const cx = st.ccx.?;
+/// the call of ver in cx: the register its result is in
+fn callRegs(self: *State, st: *CallSt, ver: *Version, cx: *Version, at: ?SrcRef) Error!Reg {
     var args: List(Reg) = .empty;
     for (st.ptypes.items, st.pvals.items) |pt, v| {
         if (noArg(self, pt, v)) continue;
@@ -507,6 +521,83 @@ pub fn emitCall(self: *State, i: usize) Error!void {
     try self.emit(cx, .{ .@"fn" = .{ .fnid = ver.id, .d = fp } });
     const d = try self.newReg(cx, ver.ret);
     try self.emit(cx, .{ .call = .{ .@"fn" = fp, .d = d, .args = args.items.ptr } });
+    // its result type isn't known yet: these get it when it is
+    if (ver.given == null) {
+        try ver.pending_regs.append(self.a, .{ .ver = cx, .r = fp, .fnptr = true });
+        try ver.pending_regs.append(self.a, .{ .ver = cx, .r = d, .fnptr = false });
+    }
+    return d;
+}
+
+/// whether a version does anything when it's called
+fn hasCode(ver: *Version) bool {
+    for (ver.ir.items) |n| switch (n) {
+        .arg, .ret => {},
+        else => return true,
+    };
+    return false;
+}
+
+/// a call of an @any() result's version: what it gives once its body has
+/// given it, its own type meanwhile
+fn callInferred(self: *State, i: usize, ver: *Version, ref: bool, at: ?SrcRef) Error!void {
+    const st = self.fr(i).p.call;
+    if (ver.given) |g| {
+        st.R = g;
+        if (ver.ct_result) |r| {
+            if (hasCode(ver)) _ = try callRegs(self, st, ver, st.ccx.?, at);
+            return self.finish(i, if (ref) r else try ops.copy(self, null, r, at));
+        }
+        return emitCall(self, i);
+    }
+    var R = self.mk(ver.pending.?);
+    R.decorators.@"&" = ref;
+    st.R = R;
+    return emitCall(self, i);
+}
+
+/// the body of an @any() result's version gave v: its type is the result
+/// type, from now on and for the calls made meanwhile. true if the call is
+/// done (a compile-time result)
+fn resolve(self: *State, i: usize, ver: *Version, v: Val, at: ?SrcRef) Error!bool {
+    const st = self.fr(i).p.call;
+    const ph = ver.pending.?;
+    defer _ = self.pending.remove(ph);
+    const ref = st.R.decorators.@"&";
+    if (self.isCt(v.T)) {
+        if (ver.pending_regs.items.len != 0)
+            return self.fail(at, "this function gives a compile-time value, but it's called at runtime while it's lowered", .{});
+        // a reference stays one: what it refers to is the result
+        ver.ct_result = if (ref) v else try ops.copy(self, null, v, at);
+        ver.ret = self.mk(.void);
+        ver.given = self.mk(.void);
+        try self.emit(ver, .{ .ret = cir.Reg_term });
+        ver.done = true;
+        if (hasCode(ver)) _ = try callRegs(self, st, ver, st.ccx.?, at);
+        try self.finish(i, if (ref) v else try ops.copy(self, null, v, at));
+        return true;
+    }
+    const T = try self.unq(v.T);
+    if (T.raw == ph and !self.isPtr(T)) return self.fail(at, "this function's result is only ever its own result: it has no type", .{});
+    var G = T;
+    G.decorators.@"&" = ref;
+    ver.given = G;
+    ver.ret = if (ref) try self.ptrTo(T) else T;
+    for (ver.pending_regs.items) |p| {
+        const t = if (p.fnptr) try self.fnptrOf(ver.args, ver.ret) else ver.ret;
+        p.ver.body().regs.items[p.r] = deref(t);
+    }
+    st.R = G;
+    return false;
+}
+
+pub fn emitCall(self: *State, i: usize) Error!void {
+    const f = self.fr(i);
+    const st = f.p.call;
+    const at = srcOf(f.node);
+    const ver = st.ver.?;
+    const cx = st.ccx.?;
+    const d = try callRegs(self, st, ver, cx, at);
     if (deref(st.R).raw == .void and !self.isPtr(st.R)) return self.finish(i, try self.voidVal());
     // a reference result: d holds where it is
     return self.finish(i, regVal(cx, d, st.R, st.R.decorators.@"&"));

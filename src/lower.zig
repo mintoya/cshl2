@@ -49,6 +49,9 @@ pub const Val = struct {
     };
 };
 pub const RReg = struct { ver: *Version, r: Reg, ind: bool };
+/// a register typed by a result still being worked out; a function pointer
+/// to the version, or what a call of it gave
+pub const PendingReg = struct { ver: *Version, r: Reg, fnptr: bool };
 
 /// a cached call: what it gave, and what it was given
 pub const Cached = struct { val: Val, args: []const Val };
@@ -79,6 +82,15 @@ pub const Version = struct {
     /// an inlined call's own: a function of its own, whose code goes where
     /// it's called, into base's
     base: ?*Version = null,
+    /// an @any() result's: the type its result has until its body gives it,
+    /// as @this() is a struct's before its block is done
+    pending: ?TypeIdx = null,
+    /// registers that have that type, where they are: they get the real one
+    pending_regs: List(PendingReg) = .empty,
+    /// the result as the function gives it: the real type, & for a reference
+    given: ?Type = null,
+    /// a compile-time result: what each call of it gives
+    ct_result: ?Val = null,
     /// where its code and registers are
     pub fn body(v: *Version) *Version {
         return v.base orelse v;
@@ -123,6 +135,9 @@ pub const CallSt = struct {
     ver: ?*Version = null,
     vscope: ?*Scope = null,
     made: usize = 0,
+    /// an argument that was a runtime value as it was given, before its
+    /// parameter's type converted it
+    runtime_arg: ?SrcRef = null,
     /// a @var() parameter's element type, and what it has taken so far
     rest: ?Type = null,
     rest_items: List(Ast) = .empty,
@@ -148,7 +163,7 @@ pub const QuoteSt = struct {
     results: std.AutoHashMapUnmanaged(*const Ast, Ast) = .empty,
     k: usize = 0,
 };
-pub const StructSt = struct { idx: TypeIdx, items: []const Ast, i: usize = 0, construct: bool = false, using_into: ?*Scope = null };
+pub const StructSt = struct { idx: TypeIdx, items: []const Ast, i: usize = 0, construct: bool = false };
 /// a struct's block, kept when a field is made at runtime: x() runs it again
 pub const StructSrc = struct { items: []const Ast, scope: *Scope };
 pub const FileSt = struct { path: []const u8, items: []const Ast, i: usize = 0 };
@@ -233,6 +248,8 @@ pub const State = struct {
     building: std.AutoHashMapUnmanaged(TypeIdx, *Scope) = .empty,
     /// structs with fields made at runtime
     rt_structs: std.AutoHashMapUnmanaged(TypeIdx, StructSrc) = .empty,
+    /// @any() results still being worked out, and whose
+    pending: std.AutoHashMapUnmanaged(TypeIdx, *Version) = .empty,
     whendone: List(struct { node: Ast, scope: *Scope }) = .empty,
     /// for errors: the first name each struct and function was bound to,
     /// and where each struct was written
@@ -461,6 +478,7 @@ pub const State = struct {
     }
     pub fn layout(self: *State, t: Type) Error!types.Layout {
         if (self.isPtr(t)) return .of(*anyopaque);
+        if (self.pending.contains(t.raw)) return self.fail(null, "{f} isn't known yet: the function is still being lowered, so this can't use it", .{fmt.fmtT(self, t)});
         if (t.raw == .bool) return .{ .size = 1, .alignment = 1 };
         return t.layout(&self.decors, &self.types) catch
             self.fail(null, "{f} has no layout", .{fmt.fmtT(self, t)});
@@ -1636,10 +1654,6 @@ pub const State = struct {
         }
         if (st.construct) {
             const v = try self.constructed(f.cx, st.idx, f.scope, at);
-            if (st.using_into) |into| {
-                try ops.using(self, into, f.cx, v, at);
-                return self.finish(i, try self.voidVal());
-            }
             return self.finish(i, v);
         }
         const rt = try self.setMembers(st.idx, f.scope, at);
@@ -1844,12 +1858,13 @@ pub const State = struct {
 
     // ------------------------------------------------------------ the program
 
-    /// Evaluates the root file: its top level is the program's start, and
-    /// what it gives is the program.
+    /// Evaluates the root file: what it gives is the program. its top level
+    /// is compile-time code, as everything outside a function is: runtime
+    /// code is only ever in a function
     pub fn runRoot(self: *State, path: []const u8) Error!void {
         const items = try self.parseFile(path, null);
         const scope = try self.newScope(self.root, .file, std.fs.path.dirname(path) orelse ".");
-        try self.push(.{ .tag = .file, .node = .{ .call = &.{} }, .scope = scope, .cx = self.init, .base = 0, .p = .{ .file = try self.new(FileSt, .{ .path = path, .items = items }) } });
+        try self.push(.{ .tag = .file, .node = .{ .call = &.{} }, .scope = scope, .cx = null, .base = 0, .p = .{ .file = try self.new(FileSt, .{ .path = path, .items = items }) } });
         try self.files.put(self.a, path, .busy);
         try self.run(0);
         var v = self.pop();

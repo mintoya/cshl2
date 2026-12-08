@@ -100,6 +100,10 @@ pub const TFmt = struct {
 /// what made it and with what, else the name it was first bound to, else
 /// where it was written
 fn structName(s: *State, t: TypeIdx, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    if (s.pending.get(t)) |ver| {
+        const name = if (ver.func) |func| s.fn_names.get(func.id) orelse "<function>" else "<function>";
+        return w.print("the result of {s}", .{name});
+    }
     if (s.wherefrom.get(t)) |id| for (s.functions.items) |func| {
         if (func.id != id) continue;
         var it = func.cache.valueIterator();

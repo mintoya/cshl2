@@ -175,6 +175,10 @@ pub fn using(self: *State, s: *Scope, cx: ?*Version, v: Val, at: ?SrcRef) Error!
     const e = self.entry(t) orelse return self.fail(at, "@using takes a struct, not a {f}", .{fmt.fmtT(self, t)});
     if (e != .@"struct") return self.fail(at, "@using takes a struct, not a {f}", .{fmt.fmtT(self, t)});
     for (e.@"struct") |m| {
+        // what a struct defines comes in, not runtime state: a file gives a
+        // function that makes that, as an allocator is made
+        if (m.field and !self.isCt(m.type))
+            return self.fail(at, "@using brings in what a struct defines, and `{s}` is a runtime field: give a function that makes it instead", .{m.name});
         const f = (try self.member(t, m.name)).?;
         try self.bind(s, m.name, try memberOf(self, cx, v, t, f, at), at);
     }

@@ -375,7 +375,10 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             } else return self.fail(at, "{f} isn't what its function gave", .{fmt.fmtT(self, t)});
             // per argument a pointer to its type and one to its value: C shapes only
             const voidp = try self.ptrTo(self.mk(.void));
-            const r = try self.newKnown(try self.arrOf(hit.args.len, try self.arrOf(2, voidp)));
+            // it points into compile-time memory: it's compile time
+            var rt = try self.arrOf(hit.args.len, try self.arrOf(2, voidp));
+            rt.decorators.@"comptime" = true;
+            const r = try self.newKnown(rt);
             const slots: [*]align(1) usize = @ptrCast(r.loc.mem);
             for (hit.args, 0..) |a, k| {
                 slots[2 * k] = @intFromPtr((try self.typeVal(deref(a.T))).loc.mem);
@@ -413,16 +416,6 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             if (deref(vs[0].T).raw == .type and !self.isPtr(vs[0].T)) {
                 const t = try self.typeOf(vs[0], at);
                 if (!self.isStructT(t)) return self.fail(at, "@using takes a struct, not a {f}", .{fmt.fmtT(self, t)});
-                // fields are x()'s: made here when x makes them at runtime
-                if (self.rt_structs.get(t.raw)) |src| if (!self.building.contains(t.raw)) {
-                    const sc = try self.child(src.scope, .structure);
-                    sc.this = t.raw;
-                    const into = f.scope;
-                    f.scope = sc;
-                    self.vals.items.len = f.base;
-                    self.become(i, .strct, .{ .strct = try self.new(lower.StructSt, .{ .idx = t.raw, .items = src.items, .construct = true, .using_into = into }) });
-                    return;
-                };
                 try ops.using(self, f.scope, cx, try ops.construct(self, t, at), at);
                 return self.finish(i, try self.voidVal());
             }
