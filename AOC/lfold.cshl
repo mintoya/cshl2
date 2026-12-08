@@ -29,6 +29,14 @@ def sentinel =~ fn (v as comptime(any)) type {
   };
   Convert[r] = @struct{
     def to =~ conversions [
+      conversion(slice(T),un[p] {
+        let r = slice(T)();
+        r.ptr = p.p;
+        r.len =~ p:iterate()
+          |> lfold_(0 as ull,
+            un(a) in[a](_) a + 1);
+        r
+      })
     ];
     def from =~ conversions [
       conversion(@ptr(T), un[p]
@@ -91,12 +99,20 @@ def io = {
 
 
 
-fn [nargs as ii, args as @ptr@ptr(uc)] ii ~
-argslice(nargs,args)
-|>{
+fn [nargs as ii, args as @ptr@ptr(uc)] ii {
   def stdout = file.stdout();
   def alloc = stdAllocator();
-  def args = _;
+  def args = argslice(nargs,args);
+
+  def do_n =~ cl [] (n as any,f as any) any {
+    if n < 1 ({
+      @cexpr[void,"//b1"];
+    },{
+      @cexpr[void,"//b2"];
+      f(n - 1,f);
+    });
+  };
+  do_n(3 as ii,do_n,);
 
   args:iterate()
   |> each {
