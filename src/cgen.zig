@@ -13,6 +13,7 @@ const State = lower.State;
 const Version = lower.Version;
 const Val = lower.Val;
 const fmt = @import("fmt.zig");
+const astm = @import("ast.zig");
 
 pub const Error = lower.Error || Writer.Error;
 
@@ -21,6 +22,41 @@ const Gen = struct {
     decls: Writer.Allocating,
     names: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
     n: u32 = 0,
+    /// each file's line starts, for #line
+    lines: std.AutoHashMapUnmanaged(*const astm.FileItem, []const u32) = .empty,
+    /// the file and line C takes the next line to be at: null while it's the C file's own
+    at_src: ?*const astm.FileItem = null,
+    at_line: u32 = 0,
+
+    /// the line, from 1, that off is on
+    fn lineOf(g: *Gen, src: *const astm.FileItem, off: u32) Error!u32 {
+        const starts = g.lines.get(src) orelse blk: {
+            var l: List(u32) = .empty;
+            try l.append(g.s.a, 0);
+            for (src.disk.content, 0..) |ch, k| if (ch == '\n') try l.append(g.s.a, @intCast(k + 1));
+            try g.lines.put(g.s.a, src, l.items);
+            break :blk l.items;
+        };
+        var lo: usize = 0;
+        var hi: usize = starts.len;
+        while (hi - lo > 1) {
+            const mid = (lo + hi) / 2;
+            if (starts[mid] <= off) lo = mid else hi = mid;
+        }
+        return @intCast(lo + 1);
+    }
+
+    /// a #line before the next line when the source it's from isn't where C takes it to be
+    fn lineFor(g: *Gen, loc: *const astm.SrcRef, w: *Writer) Error!void {
+        if (loc.src.* != .disk) return;
+        const line = try g.lineOf(loc.src, loc.off);
+        if (g.at_src == loc.src and g.at_line == line) return;
+        try w.print("#line {d} \"", .{line});
+        try cString(w, loc.src.disk.filename);
+        try w.writeAll("\"\n");
+        g.at_src = loc.src;
+        g.at_line = line;
+    }
 
     fn key(t: Type) u64 {
         var x = t;
@@ -157,7 +193,15 @@ const Gen = struct {
         var loops: List(u32) = .empty;
         var nloops: u32 = 0;
         var depth: usize = 1;
-        for (v.ir.items) |n| {
+        g.at_src = null;
+        for (v.ir.items) |it| {
+            const n = it.node;
+            try g.lineFor(it.loc, w);
+            // one line each: C takes the next to be one further on
+            defer if (g.at_src != null) {
+                g.at_line += 1;
+                if (n == .c) g.at_line += @intCast(std.mem.count(u8, n.c.sring.ptr[0..n.c.sring.len], "\n"));
+            };
             switch (n) {
                 .endif, .endloop => depth -= 1,
                 .@"else" => depth -= 1,
@@ -258,6 +302,19 @@ const Gen = struct {
     }
 };
 
+/// s as it goes in a C string literal
+fn cString(w: *Writer, s: []const u8) Writer.Error!void {
+    for (s) |ch| switch (ch) {
+        '"' => try w.writeAll("\\\""),
+        '\\' => try w.writeAll("\\\\"),
+        else => if (ch < 32 or ch > 126) try w.print("\\{o:0>3}", .{ch}) else try w.writeByte(ch),
+    };
+}
+
+/// marks where C's own lines start again after a function's #lines:
+/// emit makes it a #line once it knows which line it's on
+const c_lines_again = "\x01\n";
+
 /// the C text of a known value to print, as the program prints it
 fn printValue(s: *State, v: Val, w: *Writer) Error!void {
     var t: Writer.Allocating = .init(s.a);
@@ -272,7 +329,8 @@ fn printValue(s: *State, v: Val, w: *Writer) Error!void {
     try w.writeAll("\");\n");
 }
 
-pub fn emit(s: *State, w: *Writer) Error!void {
+/// c_name: the C file's name, for #line back to its own lines
+pub fn emit(s: *State, w: *Writer, c_name: []const u8) Error!void {
     var g: Gen = .{ .s = s, .decls = .init(s.a) };
     var funcs: Writer.Allocating = .init(s.a);
     const fw = &funcs.writer;
@@ -283,11 +341,11 @@ pub fn emit(s: *State, w: *Writer) Error!void {
         try protos.writer.print("static {s};\n", .{sig});
         try fw.print("static {s} {{\n", .{sig});
         try g.body(v, fw);
-        try fw.writeAll("}\n");
+        try fw.writeAll("}\n" ++ c_lines_again);
     }
     try fw.print("static {s} {{\n", .{try g.signature(s.init, "cshl_init")});
     try g.body(s.init, fw);
-    try fw.writeAll("}\n");
+    try fw.writeAll("}\n" ++ c_lines_again);
 
     try fw.writeAll("int main(int argc, char **argv) {\n  (void)argc; (void)argv;\n");
     const p = s.program.?;
@@ -302,9 +360,11 @@ pub fn emit(s: *State, w: *Writer) Error!void {
         try fw.writeAll("  return 0;\n}\n");
     }
 
-    try w.writeAll("#include <string.h>\n#include <stdio.h>\n");
+    var head: Writer.Allocating = .init(s.a);
+    const hw = &head.writer;
+    try hw.writeAll("#include <string.h>\n#include <stdio.h>\n");
     for (s.includes.items) |inc| {
-        if (inc.len > 0 and (inc[0] == '<' or inc[0] == '"')) try w.print("#include {s}\n", .{inc}) else try w.print("#include <{s}>\n", .{inc});
+        if (inc.len > 0 and (inc[0] == '<' or inc[0] == '"')) try hw.print("#include {s}\n", .{inc}) else try hw.print("#include <{s}>\n", .{inc});
     }
     // rom as words, so a word can hold an address in rom: cshl_rom + target
     const ws = @sizeOf(usize);
@@ -312,23 +372,37 @@ pub fn emit(s: *State, w: *Writer) Error!void {
     var relocs: std.AutoHashMapUnmanaged(u64, u64) = .empty;
     defer relocs.deinit(s.a);
     for (s.rom_relocs.items) |r| try relocs.put(s.a, r.at, r.target);
-    try w.print("typedef union {{ unsigned char b[{d}]; const void *p; }} cshl_rom_word;\n", .{ws});
-    try w.print("static const cshl_rom_word cshl_rom_w[{d}] __attribute__((aligned(16))) = {{", .{nwords});
+    try hw.print("typedef union {{ unsigned char b[{d}]; const void *p; }} cshl_rom_word;\n", .{ws});
+    try hw.print("static const cshl_rom_word cshl_rom_w[{d}] __attribute__((aligned(16))) = {{", .{nwords});
     for (0..nwords) |k| {
-        if (k != 0) try w.writeAll(",");
+        if (k != 0) try hw.writeAll(",");
         if (relocs.get(k * ws)) |t| {
-            try w.print("{{.p = (const unsigned char *)cshl_rom_w + {d}}}", .{t});
+            try hw.print("{{.p = (const unsigned char *)cshl_rom_w + {d}}}", .{t});
             continue;
         }
-        try w.writeAll("{.b = {");
+        try hw.writeAll("{.b = {");
         for (0..ws) |j| {
             const i = k * ws + j;
-            try w.print("{s}{d}", .{ if (j == 0) "" else ",", if (i < s.rom.items.len) s.rom.items[i] else 0 });
+            try hw.print("{s}{d}", .{ if (j == 0) "" else ",", if (i < s.rom.items.len) s.rom.items[i] else 0 });
         }
-        try w.writeAll("}}");
+        try hw.writeAll("}}");
     }
-    try w.writeAll("};\n#define cshl_rom ((const unsigned char *)cshl_rom_w)\n");
-    try w.writeAll(g.decls.written());
-    try w.writeAll(protos.written());
-    try w.writeAll(funcs.written());
+    try hw.writeAll("};\n#define cshl_rom ((const unsigned char *)cshl_rom_w)\n");
+    try hw.writeAll(g.decls.written());
+    try hw.writeAll(protos.written());
+    try w.writeAll(head.written());
+    // the functions, each followed by its C lines' own numbers again
+    var line: usize = std.mem.count(u8, head.written(), "\n") + 1;
+    var it = std.mem.splitScalar(u8, funcs.written(), '\n');
+    var first = true;
+    while (it.next()) |l| {
+        if (!first) try w.writeByte('\n');
+        if (!first) line += 1;
+        first = false;
+        if (l.len == 1 and l[0] == 1) {
+            try w.print("#line {d} \"", .{line + 1});
+            try cString(w, c_name);
+            try w.writeAll("\"");
+        } else try w.writeAll(l);
+    }
 }

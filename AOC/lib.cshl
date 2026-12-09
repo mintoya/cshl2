@@ -11,23 +11,13 @@ def file = @struct{
   def stdout =~ fn [] FILEPTR ~ @cexpr[FILEPTR,"stdout"];
   def stdin  =~ fn [] FILEPTR ~ @cexpr[FILEPTR,"stdin"];
   def stderr  =~ fn [] FILEPTR ~ @cexpr[FILEPTR,"stderr"];
-  def write  =~ fn [file as FILEPTR, msg as any] any ~
-    fwrite(file,match @typeof(msg) [
-      slice(const uc)       |> {bitcast(slice(uc)) msg},
-      const slice(const uc) |> {bitcast(slice(uc)) msg},
-      slice(uc) |> {msg},
-      uc        |> {
-        let l = slice(uc)();
-        l.ptr =~ @where msg;
-        l.len = 1;
-        l
-      },
-      else      |> {slice(uc).array @where msg},
-    ]);
   def error =~ fn [e as err_t] void {
-    write(stderr(),"error: ");
-    write(stderr(),ErrorName(e));
-    write(stderr(),"\n");
+    let fw = io.FileWriter.init(stderr());
+    def w = fw:writer();
+    w:write("error: ");
+    w:write(ErrorName(e));
+    w:write("\n");
+    w:flush();
   };
 };
 
@@ -41,7 +31,7 @@ def parseint =~ fn [s as slice(uc)] !ull tries(ull){
       });
   result
 };
-def formatint =~ fn [file as FILEPTR, i as ull] !void {
+def formatint =~ fn [w as io.writer, i as ull] !void {
   let buf = @arr[20, uc]();
   let pos = @len[buf] as ull;
   let v = i;
@@ -51,14 +41,9 @@ def formatint =~ fn [file as FILEPTR, i as ull] !void {
     v = v / (10 as ull);
     if v != (0 as ull) (@repeat());
   };
-  def w =~
-    slice(uc).array @where buf 
-    |> _:sub(pos, 20 as ull)
-    |> fwrite(file,_);
-
-  ifas(!void) w:is(err_t) (
-    w:get(err_t),{}
-  )
+  slice(uc).array @where buf
+  |> _:sub(pos, 20 as ull)
+  |> w:write(_)
 };
 
 @struct{

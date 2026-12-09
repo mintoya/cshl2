@@ -380,6 +380,8 @@ pub fn stCall(self: *State, i: usize) Error!void {
                 .macro => {
                     const x = try self.astOf(v, at);
                     if (st.outline) return self.finish(i, try self.astVal(x));
+                    // the first call's: a macro's own calls are its text
+                    if (f.site == null) f.site = try lower.Span.of(self.a, f.node);
                     f.tag = .eval;
                     f.node = x;
                     f.scope = st.caller;
@@ -530,7 +532,7 @@ fn callRegs(self: *State, st: *CallSt, ver: *Version, cx: *Version, at: ?SrcRef)
 
 /// whether a version does anything when it's called
 fn hasCode(ver: *Version) bool {
-    for (ver.ir.items) |n| switch (n) {
+    for (ver.ir.items) |n| switch (n.node) {
         .arg, .ret => {},
         else => return true,
     };

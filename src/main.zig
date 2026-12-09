@@ -95,9 +95,11 @@ pub fn main(init: std.process.Init) !void {
 
 /// The file, lowered to C.
 fn compile(s: *lower.State, path: []const u8) ![]const u8 {
+    // the C file build writes it to, for #line back to its own lines
+    const c_name = try std.fmt.allocPrint(s.a, ".zig-cache/cshl-c/{s}.c", .{std.fs.path.stem(path)});
     try s.runRoot(path);
     var out: std.Io.Writer.Allocating = .init(s.a);
-    cgen.emit(s, &out.writer) catch |e| switch (e) {
+    cgen.emit(s, &out.writer, c_name) catch |e| switch (e) {
         error.WriteFailed => return error.OutOfMemory,
         else => |x| return x,
     };

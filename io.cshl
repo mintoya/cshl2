@@ -101,8 +101,99 @@ def carry =~ fn [a as ast] inline {
   }
 };
 
+// writer and reader: what to write to and read from, whatever is behind them
+def io = @struct{
+  def WriterV = @struct{
+    let f = @fnptr[
+      [@ptr(@this()),slice(const uc),/*flush*/bool],
+      !void
+    ]();
+  };
+  def ReaderV = @struct{
+    let f = @fnptr[
+      [@ptr(@this()),slice(uc),/*flush*/bool],
+      !ull
+    ]();
+  };
+  def writer = @struct{
+    let v = @ptr(WriterV)();
+    def Self = @this();
+    def toslice =~ fn [msg as any] slice(const uc) ~  match @typeof(msg) [
+      slice(uc)             |> {bitcast(slice(const uc)) msg},
+      slice(const uc)       |> {msg},
+      const slice(const uc) |> {bitcast(slice(const uc)) msg},
+      uc    |> {cons(slice(const uc)) [ptr =~ @where msg, len = 1]},
+      else  |> {bitcast(slice(const uc)) slice(uc).array(@where msg)},
+    ];
+    def write =~ fn [self as Self, msg as any] !void {
+      (@at self.v).f(self.v,toslice(msg),false)
+    };
+    def flush =~ fn [self as Self] !void {
+      (@at self.v).f(self.v,slice(const uc)(),true)
+    };
+    undef toslice;
+  };
+  def reader = @struct{
+    let v = @ptr(ReaderV)();
+    def Self = @this();
+    def read =~ fn [self as Self, buff as @refT(slice uc)] !void tries(void){
+      let nl =~ try 
+        (@at self.v).f(self.v,buff,false);
+      buff.len = nl;
+      // maybe it should be nullable?
+    };
+    // def flush =~ fn [self as Self] !void {
+    // };
+  };
+  // a WriterV over a FILE: base first, so f's pointer is the whole thing
+  def FileWriter = @struct{
+    let base = WriterV();
+    let file = FILEPTR();
+    def Self = @this();
+    def W = writer;
+    def f =~ fn [p as @ptr(WriterV), msg as slice(const uc), flush as bool] !void {
+      def self = @at(p as @ptr(Self));
+      if flush (
+        if @c().fflush(ii,self.file) != 0 (
+          (!void).of ioErrors.io as err_t,
+          (!void).of {}),
+        {
+          def r = fwrite(self.file, bitcast(slice(uc)) msg);
+          if r:is(err_t) ((!void).of r:get(err_t), (!void).of {})
+        })
+    };
+    def init =~ fn [file as FILEPTR] Self {
+      let r = Self();
+      r.base.f = f as @typeof(r.base.f);
+      r.file = file;
+      r
+    };
+    def writer =~ fn [self as @refT(Self)] W 
+      cons(W) [v = @where(self.base),];
+  };
+  // a ReaderV over a FILE: f gives how many bytes it read, 0 at the end
+  def FileReader = @struct{
+    let base = ReaderV();
+    let file = FILEPTR();
+    def Self = @this();
+    def R = reader;
+    def f =~ fn [p as @ptr(ReaderV), buff as slice(uc), flush as bool] !ull {
+      def self = @at(p as @ptr(Self));
+      fread(self.file, buff)
+    };
+    def init =~ fn [file as FILEPTR] Self cons(Self) [
+      base =~ cons() [f = f],
+      file = file,
+    ];
+    def reader =~ fn [self as @refT(Self)] R cons(R) [
+      v = @where(self.base)
+    ];
+  };
+};
+
 @struct {
   def carry = carry;
+  def io = io;
   def fwrite = fwrite;
   def fread = fread;
   def filemodes = filemodes;

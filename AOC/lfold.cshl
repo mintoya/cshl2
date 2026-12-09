@@ -9,7 +9,7 @@
 @using @import @path "../test/lib/sentinel.cshl";
 @using @import @path "lib.cshl";
 
-def cstr = sentinel@zero(comptime uc);
+def cstr =~ sentinel@zero(comptime uc);
 def argslice =~ fn (
   nargs as ii,
   args as @ptr@ptr(uc)
@@ -18,40 +18,33 @@ def argslice =~ fn (
   ptr = args,
 ];
 
-def io = {
-  def Writer = @struct{
-    let f = @fnptr[
-      [@ptr(@this()),slice(const uc),/*flush*/bool],
-      !void
-    ]();
-  };
-  def Reader = @struct{
-    let f = @fnptr[
-      [@ptr(@this()),slice(uc),/*flush*/bool],
-      !void
-    ]();
-  };
-  @struct{
-  }
-};
-
-
 fn [nargs as ii, args as @ptr@ptr(uc)] ii {
-  def stdout = file.stdout();
-  def alloc = stdAllocator();
   def args = argslice(nargs,args);
+  let out = io.FileWriter.init(file.stdout()):writer();
+  let err = io.FileWriter.init(file.stderr()):writer();
+  let inp = io.FileReader.init(file.stdin()):reader();
+  tries(void){
+    def alloc = stdAllocator();
 
-  args:iterate()
-  |> each {
-    file.write(stdout,"-: ");
-    file.write(stdout,_ as slice(const uc));
-    file.write(stdout,"\n");
-  };
-  flatmap(
-    args:iterate(),
-    un(_) _:iterate())
-  |> each file.write(stdout,_);
-  file.write(stdout,"\n");
-  file.write(stdout,"-----------------\n");
-  0
+    try out:write("what is your name?\n:");
+    let buffer =~ slice(uc).array @where @arr[100,uc]();
+    try inp:read(buffer);
+
+    try out:write("\nhello ");
+    try out:write(buffer);
+    try out:write("\n");
+
+    def filename =(@where "log.log\0") as @ptr(uc);
+
+    let log =~ try fopen(filename, filemodes.append);
+    defer fclose(log);
+    let logio = io.FileWriter.init(log):writer();
+    undef log;
+    try logio:write("said hello to:\t");
+    try logio:write(buffer);
+    try logio:flush();
+
+
+  } |> ifas(ii) (_:is err_t) 
+    ({err:write(ErrorName _:get(err_t)); 1 },0)
 }

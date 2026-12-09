@@ -11,7 +11,8 @@
 
 fn [] ii ~ {
   def alloc = stdAllocator();
-  def out = file.stdout();
+  let stdout = io.FileWriter.init(file.stdout());
+  def out = stdout:writer();
   def filename =~ (@where "day1.txt\0") as @ptr(uc);
   tries(void){
     def handle =~ try fopen(filename, filemodes.read);
@@ -42,29 +43,29 @@ fn [] ii ~ {
 
     ordered:iterate() |> each {
       try formatint(out,_.key);
-      try file.write(out," -> ");
+      try out:write(" -> ");
       try formatint(out,_.val);
-      try file.write(out,"\n");
+      try out:write("\n");
     };
     
     try lit.err;
 
-    try file.write(out,"the answer is: ");
+    try out:write("the answer is: ");
     try formatint(out,
       ordered:get(0).key*
       ordered:get(1).key*
       ordered:get(2).key
     );
-    try file.write(out,"\n");
+    try out:write("\n");
 
     def it =~ forever() 
     |> until_ (fn [_ as ull] bool _ > 5)
     |> each {
       try formatint(out,_);
-      try file.write(out,"\n");
+      try out:write("\n");
     };
 
-    try file.write(out,"bye world\n");
+    try out:write("bye world\n");
   } |> orelse {
     file.error(_:get(err_t));
     @c.exit(void,1 as uc);

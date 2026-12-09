@@ -9,6 +9,9 @@ const List = std.ArrayList;
 const astm = @import("ast.zig");
 const Ast = astm.Ast;
 const SrcRef = astm.SrcRef;
+/// where IR made before any code is lowered is: nowhere, in no file
+const nowhere_file: astm.FileItem = .{ .memory = .empty };
+const nowhere: SrcRef = .{ .src = &nowhere_file, .off = 0, .len = 0 };
 const FileItem = astm.FileItem;
 const parse = @import("parse.zig");
 const types = @import("types.zig");
@@ -63,6 +66,10 @@ pub const Function = struct {
     body: Ast,
     scope: *Scope,
     loc: ?SrcRef,
+    /// where it's defined as it was written: through the macros that made it
+    def_at: ?SrcRef = null,
+    /// its parameters', result's and body's text, once it's needed
+    span: ?Span = null,
     /// when it was made: an @unbind after this doesn't hide a name from it
     seq: u64 = 0,
     cache: std.StringHashMapUnmanaged(Cached) = .empty,
@@ -75,7 +82,8 @@ pub const Version = struct {
     func: ?*Function,
     args: []const Type,
     ret: Type,
-    ir: List(IrNode) = .empty,
+    /// each node with where in the source the code it came from is written
+    ir: List(irm.Ir) = .empty,
     regs: List(Type) = .empty,
     done: bool = false,
     loops: u32 = 0,
@@ -198,6 +206,45 @@ pub const Frame = struct {
     step: u32 = 0,
     base: u32,
     p: P = .none,
+    /// a macro call's frame, once it's evaluating what the macro gave: the
+    /// call as it was written, so code the macro wrote is put there
+    site: ?Span = null,
+};
+
+/// the text a node was written as: in each file its leaves are in, from
+/// the first to the end of the last. A macro's template can hold what was
+/// given to it, written somewhere else
+pub const Span = struct {
+    ranges: []const Range,
+    pub const Range = struct { src: *const astm.FileItem, start: u32, end: u32 };
+    pub fn of(a: Allocator, node: Ast) Error!?Span {
+        var l: List(Range) = .empty;
+        try widen(a, &l, node);
+        if (l.items.len == 0) return null;
+        return .{ .ranges = l.items };
+    }
+    fn widen(a: Allocator, l: *List(Range), node: Ast) Error!void {
+        switch (node) {
+            .nil, .str, .num, .id => |x| {
+                for (l.items) |*r| if (r.src == x.src) {
+                    r.start = @min(r.start, x.off);
+                    r.end = @max(r.end, x.off + x.len);
+                    return;
+                };
+                try l.append(a, .{ .src = x.src, .start = x.off, .end = x.off + x.len });
+            },
+            .call => |items| for (items) |it| try widen(a, l, it),
+        }
+    }
+    /// where the call is: where its first leaf's file has it
+    pub fn at(self: Span) SrcRef {
+        const r = self.ranges[0];
+        return .{ .src = r.src, .off = r.start, .len = r.end - r.start };
+    }
+    fn has(self: Span, x: SrcRef) bool {
+        for (self.ranges) |r| if (r.src == x.src) return x.off >= r.start and x.off < r.end;
+        return false;
+    }
 };
 
 /// whether s is a function's: blocks inside one are, a struct's or a
@@ -239,6 +286,8 @@ pub const State = struct {
     allocs_sorted: bool = true,
     alloc_seq: u64 = 0,
     frames: List(Frame) = .empty,
+    /// the last place emitted IR was written: a node after it in the same place shares it
+    last_loc: ?*const SrcRef = null,
     vals: List(Val) = .empty,
     root: *Scope = undefined,
     files: std.StringHashMapUnmanaged(FileEntry) = .empty,
@@ -723,7 +772,57 @@ pub const State = struct {
         return @intCast(ver.body().regs.items.len - 1);
     }
     pub fn emit(self: *State, ver: *Version, n: IrNode) Error!void {
-        try ver.body().ir.append(self.a, n);
+        try ver.body().ir.append(self.a, .{ .loc = try self.irLoc(ver), .node = n });
+    }
+    /// where the code being lowered is written: the innermost frame that's
+    /// in a file on disk, a block by the statement it's at; code a macro
+    /// wrote is where the macro was called, what was given to it is where
+    /// it was written. Only ver's own frames: a function's code is its own
+    fn irLoc(self: *State, ver: *Version) Error!*const SrcRef {
+        var r = self.written(ver);
+        // a function's code is in its own text, or where it's defined: what's
+        // made for it from elsewhere (its arguments, conversions) is there
+        if (ver.func) |func| {
+            if (func.span == null) func.span = try Span.of(self.a, .{ .call = &.{ .{ .call = func.params }, func.ret, func.body } });
+            if (r == null or func.span == null or !func.span.?.has(r.?)) r = func.def_at orelse r;
+        }
+        const x = r orelse return self.last_loc orelse &nowhere;
+        if (self.last_loc) |l| if (l.src == x.src and l.off == x.off) return l;
+        const p = try self.a.create(SrcRef);
+        p.* = x;
+        self.last_loc = p;
+        return p;
+    }
+    /// where the innermost frame's code was written, as cx's: the innermost
+    /// frame on disk, a block by the statement it's at; what a macro wrote is
+    /// where the macro was called, what was given to it is where it was
+    /// written. Only frames running as cx, up to the call that's making it
+    fn written(self: *State, cx: ?*Version) ?SrcRef {
+        var at: ?SrcRef = null;
+        var k = self.frames.items.len;
+        while (k > 0) {
+            k -= 1;
+            const f = self.frames.items[k];
+            if (f.cx != cx) break;
+            if (cx) |v| if (f.tag == .call) if (f.p.call.ver) |cv| if (cv == v) break;
+            if (f.site) |s| if (at == null or !s.has(at.?)) {
+                at = s.at();
+            };
+            if (at != null) continue;
+            const r = if (f.tag == .block) blk: {
+                const st = f.p.blk;
+                // defers run last first: the one running is at di
+                if (st.in_defers) {
+                    if (st.di >= st.defers.items.len) continue;
+                    break :blk srcOf(st.defers.items[st.di]) orelse continue;
+                }
+                if (st.i == 0 or st.i > st.items.len) continue;
+                break :blk srcOf(st.items[st.i - 1]) orelse continue;
+            } else srcOf(f.node) orelse continue;
+            if (r.src.* != .disk or std.mem.startsWith(u8, r.src.disk.filename, "<")) continue;
+            at = r;
+        }
+        return at;
     }
     pub fn regVal(ver: *Version, r: Reg, t: Type, ind: bool) Val {
         return .{ .T = t, .loc = .{ .reg = .{ .ver = ver, .r = r, .ind = ind } } };
@@ -1315,6 +1414,7 @@ pub const State = struct {
                     .body = args[2],
                     .scope = f.scope,
                     .loc = at,
+                    .def_at = self.written(f.cx),
                     .seq = self.seq + 1,
                 });
                 self.seq += 1;
@@ -1895,7 +1995,7 @@ pub const State = struct {
             self.init.ret = try self.unq(t);
             try self.emit(self.init, .{ .ret = try self.materialize(self.init, v, null) });
         }
-        if (self.init.ir.items.len == 0 or self.init.ir.items[self.init.ir.items.len - 1] != .ret)
+        if (self.init.ir.items.len == 0 or self.init.ir.items[self.init.ir.items.len - 1].node != .ret)
             try self.emit(self.init, .{ .ret = cir.Reg_term });
         self.init.done = true;
         self.program = v;

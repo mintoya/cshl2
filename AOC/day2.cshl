@@ -14,12 +14,6 @@ def una =~
     fn [body as ast] inline '(
       fn [`name as any] any \`body));
 
-def in =~
-  fn [caps as @var(ast)] inline '(
-    fn [name as ast] inline '(
-      fn [body as ast] inline '(
-        cl `caps (\`name as any) any \\`body)));
-
 fn [] ii {
   def fname =~ @where "day2.txt\0" |> _ as @ptr(uc);
   tries(void){
@@ -39,8 +33,10 @@ fn [] ii {
       postinc(next,1);
     };
 
-    try formatint(file.stdout(),next - 1);
-    try file.write(file.stdout(),"\n");
+    let stdout = io.FileWriter.init(file.stdout());
+    def out = stdout:writer();
+    try formatint(out,next - 1);
+    try out:write("\n");
     try it.err;
   } |> if _:is(err_t) {
     file.error(_:get(err_t));
