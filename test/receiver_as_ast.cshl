@@ -1,0 +1,35 @@
+@using @import @path "test/lib/meta.cshl";
+// x:m(args) and x(args) by x's (): x is evaluated once and bound to a fresh
+// name where the call is; a macro taking `this as ast` gets that name, so its
+// expansion can use x there, and any number of arguments forward as asts
+def callable_n =~ fn [g as any] type @struct{
+  def call = g;
+  `'@bind[`@id("()"), fn [this as ast, xs as @var(ast)] inline '((\`this).call(..\`xs))];
+};
+def add3 =~ fn [a as ull, b as ull, c as ull] ull a + b + c;
+def Box = @struct{
+  let n = ull();
+  def twice =~ fn [this as ast] inline '((`this).n * 2);
+  def get =~ fn [this as @this()] ull this.n;
+  def named =~ fn [this as ast, name as ast] inline '(def `name = (`this).n);
+  def bad =~ fn [this as ast] inline '((`this).nope);
+};
+def made =~ fn [] Box { let b = Box(); b.n = 5 as ull; b };
+// a method call in a struct's body leaves no name in it, but what a macro
+// called that way defines is the struct's
+def S = @struct{
+  def a = 1;
+  def k = Box():get();
+  Box():named(m);
+  // a call @compiles gives up on is in @compiles' own scope: nothing left
+  def failed = @compiles(Box():bad());
+};
+def run =~ fn [] ull {
+  let f = callable_n(add3)();
+  f(1 as ull, 2 as ull, 3 as ull) + made():twice() + S.m
+};
+@if[(@len(S) == 4) and (S.failed == false), {}, @compileerror("a method call left a name in a struct, or lost the macro's")];
+// the program: what runs at runtime, checked; it exits 0 when it all holds
+fn [] ii {
+  if run() == 16 (0 as ii, 1 as ii)
+}

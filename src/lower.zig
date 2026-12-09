@@ -209,6 +209,8 @@ pub const Frame = struct {
     /// a macro call's frame, once it's evaluating what the macro gave: the
     /// call as it was written, so code the macro wrote is put there
     site: ?Span = null,
+    /// a method call's receiver name: unbound when the call is done
+    unbind: ?struct { scope: *Scope, name: []const u8 } = null,
 };
 
 /// the text a node was written as: in each file its leaves are in, from
@@ -1100,6 +1102,12 @@ pub const State = struct {
         {
             v = regVal(ver, try self.materialize(ver, v, srcOf(f.node)), v.T, false);
         };
+        if (f.unbind) |u| {
+            // as @unbind: functions made during the call still see it
+            self.seq += 1;
+            try u.scope.hidden.put(self.a, u.name, .{ .seq = self.seq, .val = u.scope.names.get(u.name).?.? });
+            try u.scope.names.put(self.a, u.name, null);
+        }
         self.vals.items.len = f.base;
         self.frames.items.len = i;
         try self.vals.append(self.a, v);
@@ -1378,7 +1386,7 @@ pub const State = struct {
                     const fv = Val{ .T = m.m.type, .loc = .{ .mem = @constCast(m.m.value) } };
                     if (deref(fv.T).raw != .Fn) return self.fail(at, "`()` isn't a function", .{});
                     const all = try self.a.alloc(Arg, args.len + 1);
-                    all[0] = .{ .val = callee };
+                    all[0] = try self.recvArg(i, callee);
                     @memcpy(all[1..], args);
                     return call.startCall(self, i, self.functions.items[rd(u32, fv).*], all, false);
                 }
@@ -1880,6 +1888,18 @@ pub const State = struct {
         }
         return self.finish(i, try self.astVal(.{ .call = st.out.items }));
     }
+    /// x:m(args), or x(args) by x's (): x, already evaluated, as a fresh name
+    /// bound to it where the call is. A macro gets that name, an ast that
+    /// means x there; anything else gets x itself; x is evaluated once
+    pub fn recvArg(self: *State, i: usize, recv: Val) Error!Arg {
+        const f = self.fr(i);
+        self.serial += 1;
+        const id = try self.synth(.id, try std.fmt.allocPrint(self.a, "self_{d}", .{self.serial}));
+        try self.bind(f.scope, id.id.gets(), recv, srcOf(f.node));
+        // only for the call: in a struct's block it would be a member
+        f.unbind = .{ .scope = f.scope, .name = id.id.gets() };
+        return .{ .ast = id };
+    }
     pub fn stMethod(self: *State, i: usize) Error!void {
         const f = self.fr(i);
         const st = f.p.method;
@@ -1907,7 +1927,7 @@ pub const State = struct {
         }
         const fv = Val{ .T = m.m.type, .loc = .{ .mem = @constCast(m.m.value) } };
         const args = try self.a.alloc(Arg, st.args.len + 1);
-        args[0] = .{ .val = recv };
+        args[0] = try self.recvArg(i, recv);
         for (st.args, 0..) |x, k| args[k + 1] = .{ .ast = x };
         if (deref(fv.T).raw != .Fn) return self.fail(at, "{s} isn't a function", .{st.name});
         return call.startCall(self, i, self.functions.items[rd(u32, fv).*], args, false);
