@@ -15,6 +15,8 @@
   def comptime  = @comptime;
   def volatile  = @volatile;
   def ch =~ fn (a as @arr[1,uc]) uc @get[a,0];
+  def comptime_assert =~ fn [c as comptime(bool)] comptime(void) 
+    if c ({}, @compileerror("assertion failed"));
   def bitcast =~ fn (t as type) any ~ fn (a as any) t {
     if @sizeof@typeof(a) != @sizeof(t) 
       (@compileerror"bitcast to different sized value");
@@ -81,24 +83,39 @@
     }
   };
   ` '@bind[`@id("|>"), pipe];
-  def cons =~ fn [in as ast] inline {
-    def res = @gensym(result);
-    def T = @get[in,0];
-    def assign_dot =~ fn [expr as ast] ast {
-      if @ast_stringeq(@get[expr,0],"=") ({},
-        @compileerror("expected set statement"));
-      def is_block = (@len[@get[expr,2]] > 1) and @ast_stringeq[@get[@get[expr,2],0],"[]"];
-      if is_block (
-        '{( (`@id("."))[`res,`@get[expr,1]]) =~cons @typeof( (`@id("."))[`res,`@get[expr,1]]) `@get[expr,2]} ,
-        '{((`@id("."))[`res,`@get[expr,1]]) = `@get[expr,2]}
-      )
-    };
+
+  def cons =~ fn [T as @var(ast)] any fn [list as ast] inline {
+    T =~ if @ast_stringeq(@get[T,0],"[]") and (@len[T] == 1) (
+      '_cons_currrent_type_,@get[T,1]);
+    def r = @gensym(r);
     '{
-      let `res = (`T)();
-      ..`@apply(assign_dot,@get[in,1]);
-      `res
+      let `r = (`T)();
+      ..`(@apply(un(a) {
+        if @ast_stringeq(@get[a,0],"=") ({
+            def st = @get[a,2];
+            def piece = @get[a,1];
+            '{
+              def _cons_currrent_type_ = @typeof(
+                (\`r).(\`piece)
+              );
+              (\`r).(\`piece) = (\`st) as _cons_currrent_type_;
+            }
+          },
+          '@compileerror("expected assignment statement"))
+      }, list));
+      `r
     }
   };
+  def un =~ 
+    fn [name as ast] inline '(
+      fn [body as ast] inline '(
+        fn (`name as any) any \`body));
+  def in =~
+    fn [caps as @var(ast)] inline '(
+      fn [name as ast] inline '(
+        fn [body as ast] inline '(
+          cl `caps (\`name as any) any \\`body)));
+
   @using @import @path "fn.cshl";
   @using @import @path "if.cshl";
   @using @import @path "match.cshl";

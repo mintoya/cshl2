@@ -31,7 +31,7 @@ def Error =~ fn [mem as any] volatile(comptime(err_t)) {
   def str =~ comptime slice(const uc)|();
   str.ptr =~ @where mem;
   str.len =~ @len mem;
-  cons err_t [val = Errorl(str) as us]
+  cons(err_t) [val = Errorl(str) as us]
 };
 
 // runtime code reads the list through this: as it is once compiling is done

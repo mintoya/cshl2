@@ -3,9 +3,6 @@
 @cinclude "stdlib.h";
 
 def voidp = @ptr(void);
-def comptime_assert =~ fn [c as comptime(bool)] comptime(void) {
-  if c ({}, @compileerror("assertion failed"));
-};
 
 def Allocator_inner = @struct{
   let call = @fnptr[[@refT(@this()),ull,ull,voidp],voidp]();
@@ -116,7 +113,6 @@ def comptime_alloc =~ fn [] any {
 
 @struct{
   def voidp = voidp;
-  def comptime_assert = comptime_assert;
   def Allocator_inner = Allocator_inner;
   def Allocator = Allocator;
   def stdAllocator = stdAllocator;

@@ -1,0 +1,52 @@
+@using @import @path "slice.cshl";
+@using @import @path "meta.cshl";
+
+@using @import @path "iter.cshl";
+def sentinel =~ fn (v as comptime(any)) type {
+  def T = @unqualified(@typeof(v));
+  def r = @struct{
+    let p = @ptr(const T)();
+    def Sentinel = v;
+    def item = T;
+    def iterate =~ un(_)_;
+  };
+  Convert[r] = @struct{
+    def to =~ conversions [
+      conversion(slice(T), un[p] cons(slice(T)) [
+        ptr = p.p,
+        len =~ p:iterate()
+          |> lfold_(0 as ull, un(a) in[a](_) a + 1),
+      ]),
+      conversion(slice(const T), un[p] cons(slice(const T)) [
+        ptr = p.p,
+        len =~ p:iterate()
+          |> lfold_(0 as ull, un(a) in[a](_) a + 1),
+      ]),
+    ];
+    def from =~ conversions [
+      conversion(@ptr(T), un[p]
+        cons(r) [p = p]),
+    ];
+  };
+  Iterable[r] = @struct{
+    def next =~ fn [self as @refT(r)] ?T {
+      let arr =~ self.p as @ptr(@arr[0,T]);
+      ifas(?T) @get[@at arr,0] == r.Sentinel 
+        (null,{
+          def r = @get[@at arr,0];
+          self.p =~ @where @get[@at arr,1];
+          r
+        })
+    };
+  };
+  Equality[r] = @struct{
+    def eq =~ fn [self as r, other as r] bool
+      self.p == other.p;
+  };
+  comptime_assert (@sizeof r) == (@sizeof r.p);
+  r
+};
+
+@struct{
+  def sentinel = sentinel;
+}
