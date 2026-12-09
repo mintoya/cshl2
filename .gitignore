@@ -4,3 +4,6 @@
 /tree-sitter-cshl/src
 /tree-sitter-cshl/cshl.so
 /nohup.out
+*.log
+*chsl.c
+*cshl.c.out
