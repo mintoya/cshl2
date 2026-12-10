@@ -541,6 +541,18 @@ pub const State = struct {
         r.decorators.decor = try self.decors.getOrSet(self.a, lv);
         return r;
     }
+    /// t as a part of what has c's own-level qualifiers: a member or item
+    /// of something const or volatile is too, as in C
+    pub fn partOf(self: *State, c: Type, t: Type) Error!Type {
+        const q = self.levels(c)[0];
+        if (!q.@"const" and !q.@"volatile") return t;
+        const lv = self.levels(t);
+        if ((lv[0].@"const" or !q.@"const") and (lv[0].@"volatile" or !q.@"volatile")) return t;
+        const n = try self.a.dupe(Decor, lv);
+        n[0].@"const" = n[0].@"const" or q.@"const";
+        n[0].@"volatile" = n[0].@"volatile" or q.@"volatile";
+        return self.withLevels(t, n);
+    }
     pub fn isPtr(self: *State, t: Type) bool {
         return self.levels(t).len > 1;
     }
@@ -1168,13 +1180,13 @@ pub const State = struct {
     }
     /// the T at byte off inside v
     pub fn subVal(self: *State, cx: ?*Version, v: Val, off: usize, t: Type, at: ?SrcRef) Error!Val {
-        var ft = t;
+        var ft = try self.partOf(v.T, t);
         ft.decorators.@"&" = v.T.decorators.@"&";
         // a place in compile-time memory: the bytes there
         if (v.loc == .mem) return .{ .T = ft, .loc = .{ .mem = v.loc.mem + off } };
         const ver = cx orelse return self.fail(at, "a runtime value can't be used while compiling", .{});
         const p = try self.addrOf(cx, v, at);
-        const pt = try self.ptrTo(deref(t));
+        const pt = try self.ptrTo(deref(ft));
         if (off == 0) return regVal(ver, try self.castReg(ver, p, pt), ft, true);
         const bp = try self.castReg(ver, p, try self.ptrTo(self.mk(.uchar)));
         const o = try self.constReg(ver, self.mk(.ulonglong), @intCast(off));

@@ -89,7 +89,7 @@ def filtered =~ fn [I as type, F as type] type {
       let res = @returntype().of(null);
       // a zero filter has nothing under it. otherwise: goes again past each
       // item f says no to
-      if (self.inner as ull) == (0 as ull) ({}, @loop {
+      if (self.inner as ull) == (0 as ull) ({}, loop {
         def v = Iterable[I].next(@at self.inner);
         if v:is(@typeof(null)) ({}, {
           def x = narrow(v, I.item);
@@ -161,7 +161,7 @@ def flatmap =~ fn [iter as any,f as any] any {
   Iterable[rT] = @struct{
     def next =~ fn [self as @refT(rT)] ?(innermost_type) {
       let yield = null as @returntype();
-      @loop{
+      loop {
         let break = false;
         if self.started == false ({
           def ns = firstnext(self.parent);
@@ -197,7 +197,7 @@ def each =~ fn [a as ast] inline {
   def iter = @gensym(iter);
   '{
     let `iter = (_);
-    @loop {
+    loop {
       def `item = Iterable[@typeof(`iter)].next(`iter);
       if (`item):is(@typeof(null)) ({}, {
         def `r =~
@@ -220,8 +220,6 @@ def lfold =~ fn (iter as any, start as any, folder as any) any {
   };
   state
 };
-def lfold_ =~ fn [start as ast,f as ast] inline '(lfold(_,`start,`f));
-
 
 @struct{
   def Iterable = Iterable;
@@ -242,5 +240,4 @@ def lfold_ =~ fn [start as ast,f as ast] inline '(lfold(_,`start,`f));
   def map_ = map_;
   def filter_ = filter_;
   def until_ = until_;
-  def lfold_ = lfold_;
 }

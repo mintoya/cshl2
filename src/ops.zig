@@ -105,7 +105,7 @@ pub fn get(self: *State, cx: ?*Version, x: Val, idx: Val, at: ?SrcRef) Error!Val
     const e = self.entry(t) orelse return self.fail(at, "@get takes an array or an ast, not a {f}", .{fmt.fmtT(self, t)});
     if (e != .arr) return self.fail(at, "@get takes an array or an ast, not a {f}", .{fmt.fmtT(self, t)});
     const es = try self.size(e.arr.elem);
-    var et = e.arr.elem;
+    var et = try self.partOf(t, e.arr.elem);
     if (t.decorators.@"comptime") et.decorators.@"comptime" = true;
     // a place in compile-time memory, at an index worked out while compiling
     if (x.loc == .mem and (cx == null or self.isCt(idx.T))) {
