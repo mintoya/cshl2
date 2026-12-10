@@ -1,4 +1,4 @@
-@using @import @path "test/lib/meta.cshl";
+@using @import @path "lib/meta.cshl";
 // @whereargs(T): what made T was given, each a pointer to its type and a pointer to its value
 def pair =~ fn [A as type, n as comptime(ull)] type @struct{ let a = @zero(A); };
 def P = pair(uc, 3 as comptime(ull));

@@ -1,4 +1,4 @@
-@using @import @path "test/lib/meta.cshl";
+@using @import @path "lib/meta.cshl";
 // x:m(args) and x(args) by x's (): x is evaluated once and bound to a fresh
 // name where the call is; a macro taking `this as ast` gets that name, so its
 // expansion can use x there, and any number of arguments forward as asts

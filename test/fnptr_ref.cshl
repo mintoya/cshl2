@@ -1,4 +1,4 @@
-@using @import @path "test/lib/meta.cshl";
+@using @import @path "lib/meta.cshl";
 // a function pointer can take and give references, and x:f(args) calls a
 // function pointer x holds with x first, as C's x->f(x, args)
 def Counter = @struct{

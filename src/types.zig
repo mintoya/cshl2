@@ -94,7 +94,7 @@ pub const BuiltinTypes = enum(u8) {
     @"struct", // (B) creates namespace for  B, whatever is boudn to a referance becomes a runtime sized member of result type, otherwise, it's a compile time member, see @bind and bind.cshl
     this, // () within a struct, refers to the  type being created
     Fn, // () type of all functions, signature cannot be determined until it's called
-    opaqueType, // (str) type of a c type with the name str
+    opaqueType, // (str) type of a c type with the name str; its size, alignment and members are what the @cincludes say, if they say
     @"fn", // ([..params],R,body) a function; params are `name as T`. if R is comptime it's cached and doesnt run if the args match, if R is volatile , it always runs, useful for things like compile time maps of type to something else
     returntype, //()  type of currrent function's result, not allowed  for a function that retuns any (as that is circular dependancy)
     @"if", //
@@ -148,9 +148,8 @@ pub const BuiltinTypes = enum(u8) {
     unbind,
     path,
     cinclude,
-    cexpr, // (T, str) the C text str as a T, with @void() a statement; str is any compile-time string, so code can build it
     regname, // (V) the name of the register holding V in the C output, as a compile-time string, for building @cexpr text; a compile-time V is put in a register first. only means something in the function version it was taken in
-    c, // () C's global names: @c().name as T reads the C variable `name` as a T (a place, so it can be assigned); @c().name(T, ..args) calls `name(args)` giving a T. emitted by name, so a macro used like a name or a call works; runtime only
+    c, // (T, X) the expression X as C, giving a T (@void() for a statement): a name the language has bound is its value, any other name is C's; operators are C's; a call to a C name is a C call, a call to anything bound is the language's and its value goes in; an ast the language gives is C text, so ('name) is C's name where the language has one. runtime only, but for T a type: then X is a C type (struct stat, size_t, unsigned long), with the @cincludes so far, and a struct or union is @opaqueType of its C name
     @"+",
     @"-",
     @"*",
@@ -381,6 +380,15 @@ pub const TypeMap = struct {
             .arr => {},
         }
         self.entries.items[i] = .{ new, entryLayout(new, decors, self) };
+    }
+    /// an opaque type's layout, as C has it
+    pub fn setLayout(self: *Self, idx: TypeIdx, l: Layout) void {
+        self.entries.items[@backingInt(idx) - first][1] = l;
+    }
+    /// the layout worked out again, now what it's made of may have one
+    pub fn relayout(self: *Self, decors: *const DecorMap, idx: TypeIdx) void {
+        const e = &self.entries.items[@backingInt(idx) - first];
+        e[1] = entryLayout(e[0], decors, self);
     }
     fn owned(alloc: std.mem.Allocator, entry: Entry) !Entry {
         return switch (entry) {

@@ -1,7 +1,7 @@
-@using @import @path "test/lib/bind.cshl";
-@using @import @path "test/lib/fn.cshl";
-@using @import @path "test/lib/if.cshl";
-@using @import @path "test/lib/types.cshl";
+@using @import @path "lib/bind.cshl";
+@using @import @path "lib/fn.cshl";
+@using @import @path "lib/if.cshl";
+@using @import @path "lib/types.cshl";
 
 def using_return =~ fn [body as ast] inline {
  let returned = @gensym(returned);

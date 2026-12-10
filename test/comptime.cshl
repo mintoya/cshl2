@@ -1,5 +1,5 @@
-@using @import @path "test/lib/bind.cshl";
-@using @import @path "test/lib/fn.cshl";
+@using @import @path "lib/bind.cshl";
+@using @import @path "lib/fn.cshl";
 
 def t = @struct{let v = 5;};
 

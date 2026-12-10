@@ -1,5 +1,5 @@
-@using @import @path "test/lib/meta.cshl";
-@using @import @path "test/lib/slice.cshl";
+@using @import @path "lib/meta.cshl";
+@using @import @path "lib/slice.cshl";
 // a runtime function giving a @refT(T) gives where the T is: writing to its
 // result writes there
 (fn [] ull {

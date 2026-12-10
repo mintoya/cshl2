@@ -1,5 +1,5 @@
-@using @import @path "test/lib/meta.cshl";
-@using @import @path "test/lib/errors.cshl";
+@using @import @path "lib/meta.cshl";
+@using @import @path "lib/errors.cshl";
 // ErrorName reads Errors_list through an address: an error made after its
 // first runtime call still has its name
 def a = Error"first";
