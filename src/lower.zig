@@ -419,6 +419,9 @@ pub const State = struct {
     vals: List(Val) = .empty,
     root: *Scope = undefined,
     files: std.StringHashMapUnmanaged(FileEntry) = .empty,
+    /// a file's text by its whole path, read in place of what's on disk: an
+    /// editor's unsaved buffers
+    sources: std.StringHashMapUnmanaged([]const u8) = .empty,
     includes: List([]const u8) = .empty,
     /// what the includes declare: C types, for @c(type, X) and @opaqueType
     cinfo: cinfo.CInfo = .{},
@@ -443,6 +446,10 @@ pub const State = struct {
     /// a compile-time block -> where its copy is in rom: one copy, one address
     rom_placed: std.AutoHashMapUnmanaged(usize, u64) = .empty,
     diag: Diag = .{},
+    /// what @log was given, where, and how it got there: one each time it ran
+    logs: List(Diag) = .empty,
+    /// whether @log prints as it runs, too: ccshl's, not cshl-lsp's
+    print_logs: bool = true,
     serial: u32 = 0,
     /// orders functions being made and names being unbound
     seq: u64 = 0,
@@ -486,7 +493,7 @@ pub const State = struct {
     /// where each call on the stack was made, innermost first, each once;
     /// and where a file's own code ran into another's (a macro's expansion
     /// is the macro's file's code, run in the statement that used it)
-    fn trace(self: *State, at: ?SrcRef) []const SrcRef {
+    pub fn trace(self: *State, at: ?SrcRef) []const SrcRef {
         var r: List(SrcRef) = .empty;
         var last: ?*const astm.FileItem = if (at) |x| x.src else null;
         var k = self.frames.items.len;
@@ -1727,8 +1734,12 @@ pub const State = struct {
 
     pub fn parseFile(self: *State, path: []const u8, at: ?SrcRef) Error![]const Ast {
         const file = try self.a.create(FileItem);
-        file.* = FileItem.fromfileAlloc(self.a, self.io, try self.a.dupeSentinel(u8, path, 0)) catch
-            return self.fail(at, "can't read {s}", .{path});
+        const name = try self.a.dupeSentinel(u8, path, 0);
+        file.* = if (self.sources.get(path)) |text|
+            .{ .disk = .{ .filename = name, .content = text } }
+        else
+            FileItem.fromfileAlloc(self.a, self.io, name) catch
+                return self.fail(at, "can't read {s}", .{path});
         var d: parse.Diagnostic = .{};
         const tree = parse.parse(self.a, file, &d) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,

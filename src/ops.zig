@@ -51,9 +51,27 @@ const BargsSt = lower.BargsSt;
 const FileSt = lower.FileSt;
 const MethodSt = lower.MethodSt;
 
-/// v's address. in a struct's block a known value stays known: a field's
-/// default
-pub fn where(self: *State, cx: ?*Version, v: Val, in_struct: bool, at: ?SrcRef) Error!Val {
+/// v as a value: a reference gives what it refers to now, a copy, since the
+/// place can change after; any other value is one already, and nothing
+/// changes it
+pub fn value(self: *State, cx: ?*Version, v: Val, at: ?SrcRef) Error!Val {
+    if (v.T.decorators.@"&") return copy(self, cx, v, at);
+    return v;
+}
+
+/// a place holding v: a reference is one; any other value is only a value,
+/// so it's put in new storage of its own
+pub fn placeOf(self: *State, cx: ?*Version, v: Val, at: ?SrcRef) Error!Val {
+    if (v.T.decorators.@"&") return v;
+    var c = try copy(self, cx, v, at);
+    c.T.decorators.@"&" = true;
+    return c;
+}
+
+/// v's address: a reference's is where it refers to, any other value's is
+/// a copy's. in a struct's block a known value stays known: a field's default
+pub fn where(self: *State, cx: ?*Version, val: Val, in_struct: bool, at: ?SrcRef) Error!Val {
+    const v = try placeOf(self, cx, val, at);
     const t = deref(v.T);
     const pt = try self.ptrTo(t);
     switch (v.loc) {
@@ -133,9 +151,9 @@ pub fn get(self: *State, cx: ?*Version, x: Val, idx: Val, at: ?SrcRef) Error!Val
 }
 
 pub fn memberOf(self: *State, cx: ?*Version, v: ?Val, t: Type, m: Field, at: ?SrcRef) Error!Val {
-    const value = Val{ .T = m.T, .loc = .{ .mem = @constCast(m.m.value) } };
-    if (!m.m.field) return value;
-    const x = v orelse return copy(self, cx, value, at);
+    const value_ = Val{ .T = m.T, .loc = .{ .mem = @constCast(m.m.value) } };
+    if (!m.m.field) return value_;
+    const x = v orelse return value_;
     _ = t;
     return self.subVal(cx, x, m.off, m.T, at);
 }
@@ -223,27 +241,20 @@ pub fn convert(self: *State, cx: ?*Version, v: Val, T: Type, at: ?SrcRef) Error!
             return self.fail(at, "a {f} doesn't match {f}", .{ fmt.fmtT(self, vt), fmt.fmtT(self, T) });
         if (T.decorators.@"comptime" and !self.isCt(v.T))
             return self.fail(at, "a {f} isn't compile time", .{fmt.fmtT(self, vt)});
-        if (T.decorators.@"&") {
-            var r = v;
-            r.T.decorators.@"&" = true;
-            return r;
-        }
-        return copy(self, cx, v, at);
+        if (T.decorators.@"&") return placeOf(self, cx, v, at);
+        return value(self, cx, v, at);
     }
-    // a reference to an ast takes the caller's value itself
-    if (T.decorators.@"&" and T.raw == .ast and self.levels(T).len == 1) {
-        var r = v;
-        r.T.decorators.@"&" = true;
-        return r;
-    }
+    // a reference to an ast takes the caller's ast, whatever it's typed
+    if (T.decorators.@"&" and T.raw == .ast and self.levels(T).len == 1)
+        return placeOf(self, cx, v, at);
     if (T.decorators.@"&") {
         if (!teq(try self.unq(vt), try self.unq(deref(T))))
             return self.fail(at, "a {f} can't be a {f}", .{ fmt.fmtT(self, vt), fmt.fmtT(self, T) });
-        var r = v;
+        var r = try placeOf(self, cx, v, at);
         r.T = T;
         return r;
     }
-    if (teq(vt, T)) return copy(self, cx, v, at);
+    if (teq(vt, T)) return value(self, cx, v, at);
     const uv = try self.unq(vt);
     const ut = try self.unq(T);
     if (teq(uv, ut)) {

@@ -1,0 +1,10 @@
+@using @import @path "lib/meta.cshl";
+// def binds a value: @where of it is a copy's address, so writing there
+// leaves the name as it was; a let is a reference, and @where of it is its own
+def a = 5;
+def b =~ @at @where a;
+b = 0;
+let c = 5;
+def d =~ @at @where c;
+d = 0;
+(a == 5) and (b == 0) and (c == 0)

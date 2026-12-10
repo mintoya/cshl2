@@ -85,11 +85,11 @@
   ` '@bind[`@id("|>"), pipe];
 
   def cons =~ fn [T as @var(ast)] any fn [list as ast] inline {
-    T =~ if @ast_stringeq(@get[T,0],"[]") and (@len[T] == 1) (
+    def Ty =~ if @ast_stringeq(@get[T,0],"[]") and (@len[T] == 1) (
       '_cons_currrent_type_,@get[T,1]);
     def r = @gensym(r);
     '{
-      let `r = (`T)();
+      let `r = (`Ty)();
       ..`(@apply(un(a) {
         if @ast_stringeq(@get[a,0],"=") ({
             def st = @get[a,2];

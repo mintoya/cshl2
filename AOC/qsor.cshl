@@ -11,7 +11,6 @@ def qsort_t = @c(type, qsort_t);
 fn [] ii {
   def qsort = @c(qsort_t,qsort);
   let alloc = stdAllocator();
-
   let l = list(uc)();
   defer l:deinit(alloc);
 

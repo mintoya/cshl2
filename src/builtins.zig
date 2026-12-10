@@ -306,7 +306,13 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             return self.fail(at, "{s}", .{try self.strOf(cx, vs[0], at)});
         },
         .log => {
-            for (vs) |v| std.debug.print("{f}\n", .{fmt.fmtV(self, v)});
+            var text: std.Io.Writer.Allocating = .init(self.a);
+            for (vs, 0..) |v, k| {
+                if (k != 0) text.writer.writeByte('\n') catch return error.OutOfMemory;
+                text.writer.print("{f}", .{fmt.fmtV(self, v)}) catch return error.OutOfMemory;
+            }
+            try self.logs.append(self.a, .{ .msg = text.written(), .at = at, .trace = self.trace(at) });
+            if (self.print_logs) std.debug.print("{s}\n", .{text.written()});
             return self.finish(i, try self.voidVal());
         },
         .sizeof, .alignof => {
@@ -477,6 +483,9 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
         },
         .@"=" => {
             try want(self, vs, 2, b, at);
+            // only a reference is a place: any other value is only a value
+            if (!vs[0].T.decorators.@"&")
+                return self.fail(at, "a {f} isn't a reference: only a reference can be assigned (let makes one)", .{fmt.fmtT(self, deref(vs[0].T))});
             return self.finish(i, try ops.assign(self, cx, vs[0], vs[1], at));
         },
         .@"+", .@"-", .@"*", .@"/", .@"%", .@"==", .@"!=", .@"<", .@">", .@"<=", .@">=", .@"<=>", .@"and", .@"or", .xor, .band, .bor, .bxor, .shl, .shr => {

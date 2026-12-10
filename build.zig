@@ -77,6 +77,31 @@ pub fn build(b: *std.Build) void {
 
     b.installArtifact(exe);
 
+    // the compiler as a library, for the tools around it
+    const cshl = b.createModule(.{
+        .root_source_file = b.path("src/cshl.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "ir_c", .module = ir_module },
+            .{ .name = "options", .module = options.createModule() },
+        },
+    });
+    if (c_types) cshl.addImport("aro", aro);
+    const lsp = b.addExecutable(.{
+        .name = "cshl-lsp",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("lsp/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "cshl", .module = cshl },
+                .{ .name = "clap", .module = b.dependency("clap", .{}).module("clap") },
+            },
+        }),
+    });
+    b.installArtifact(lsp);
+
     const run_step = b.step("run", "Run the app");
 
     const run_cmd = b.addRunArtifact(exe);

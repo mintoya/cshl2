@@ -293,7 +293,7 @@ pub fn stCall(self: *State, i: usize) Error!void {
                     var k: List(u8) = .empty;
                     for (st.pvals.items) |v| try keyVal(self, &k, v);
                     st.key = k.items;
-                    if (func.cache.get(st.key)) |hit| return self.finish(i, if (R.decorators.@"&") hit.val else try ops.copy(self, null, hit.val, at));
+                    if (func.cache.get(st.key)) |hit| return self.finish(i, hit.val);
                 }
                 st.made = self.types.entries.items.len;
                 f.step = 4;
@@ -403,7 +403,7 @@ pub fn stCall(self: *State, i: usize) Error!void {
                         if (st.key.len != 0) {
                             // the arguments as they were given, for @whereargs
                             const args = try self.a.alloc(Val, st.pvals.items.len);
-                            for (st.pvals.items, args) |pv, *a| a.* = try ops.copy(self, null, pv, at);
+                            for (st.pvals.items, args) |pv, *a| a.* = try ops.value(self, null, pv, at);
                             try func.cache.put(self.a, st.key, .{ .val = r, .args = args });
                         }
                     }
@@ -413,9 +413,7 @@ pub fn stCall(self: *State, i: usize) Error!void {
                         if (isUser(t.raw) and n - (@intFromEnum(TypeIdx.Fn) + 1) >= st.made and !self.wherefrom.contains(t.raw))
                             try self.wherefrom.put(self.a, t.raw, func.id);
                     }
-                    // a reference stays one: what it refers to is the result
-                    if (st.R.decorators.@"&") return self.finish(i, r);
-                    return self.finish(i, try ops.copy(self, null, r, at));
+                    return self.finish(i, r);
                 },
                 .interp => return self.finish(i, try ops.convert(self, null, v, st.R, at)),
                 .ver => {
@@ -547,7 +545,7 @@ fn callInferred(self: *State, i: usize, ver: *Version, ref: bool, at: ?SrcRef) E
         st.R = g;
         if (ver.ct_result) |r| {
             if (hasCode(ver)) _ = try callRegs(self, st, ver, st.ccx.?, at);
-            return self.finish(i, if (ref) r else try ops.copy(self, null, r, at));
+            return self.finish(i, r);
         }
         return emitCall(self, i);
     }
@@ -569,13 +567,13 @@ fn resolve(self: *State, i: usize, ver: *Version, v: Val, at: ?SrcRef) Error!boo
         if (ver.pending_regs.items.len != 0)
             return self.fail(at, "this function gives a compile-time value, but it's called at runtime while it's lowered", .{});
         // a reference stays one: what it refers to is the result
-        ver.ct_result = if (ref) v else try ops.copy(self, null, v, at);
+        ver.ct_result = if (ref) v else try ops.value(self, null, v, at);
         ver.ret = self.mk(.void);
         ver.given = self.mk(.void);
         try self.emit(ver, .{ .ret = cir.Reg_term });
         ver.done = true;
         if (hasCode(ver)) _ = try callRegs(self, st, ver, st.ccx.?, at);
-        try self.finish(i, if (ref) v else try ops.copy(self, null, v, at));
+        try self.finish(i, ver.ct_result.?);
         return true;
     }
     const T = try self.unq(v.T);

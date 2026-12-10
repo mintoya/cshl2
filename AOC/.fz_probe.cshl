@@ -1,0 +1,73 @@
+@using @import @path "../test/lib/meta.cshl";
+@using @import @path "../test/lib/omap.cshl";
+@using @import @path "../test/lib/slice.cshl";
+@using @import @path "../test/lib/list.cshl";
+@using @import @path "../test/lib/iter.cshl";
+@using @import @path "../test/lib/alloc.cshl";
+@using @import @path "../io.cshl";
+@using @import @path "../test/lib/errors.cshl";
+@using @import @path "lib.cshl";
+
+
+fn [] ii ~ {
+  def alloc = stdAllocator();
+  let stdout = io.FileWriter.init(file.stdout());
+  def out = stdout:writer();
+  def filename =~ (@where "day1.txt\0") as @ptr(uc);
+  tries(void){
+    def handle =~ try fopen(filename, filemodes.read);
+    defer fclose(handle);
+
+    let numbers = omap(ull,ull,`@id"<=>")();
+    defer numbers:deinit(alloc);
+
+    def lit = lineiterator(@get["\n",0]).init(alloc, handle);
+    defer lit:deinit();
+
+    lit |> each {
+      def n =~ try parseint(_);
+      numbers:put(
+        alloc,
+        n,
+        (numbers:get(n) |> orelse 0 as ull) + 1
+      );
+    };
+
+    def ordered =~ alloc:alloc(numbers.entries.len,numbers.Entry)
+      |> {_:cpyg(numbers.entries:view());_}
+      |> {_:sort(
+        fn [a as any,b as any] any
+          (a.val <=> b.val) * (0 - 1));
+        _};
+    defer alloc:dealloc(ordered);
+
+    ordered:iterate() |> each {
+      try formatint(out,_.key);
+      try out:write(" -> ");
+      try formatint(out,_.val);
+      try out:write("\n");
+    };
+    
+    try lit.err;
+
+    try out:write("the answer is: ");
+    try formatint(out,
+      ordered:get(0).key*
+      ordered:get(1).key*
+      ordered:get(2).key
+    );
+    try out:write("\n");
+
+    def it =~ forever() 
+    |> each {
+      try formatint(out,_);
+      try out:write("\n");
+    };
+
+    try out:write("bye world\n");
+  } |> orelse {
+    file.error(_:get(err_t));
+    @c(void, exit(1 as uc));
+  };
+  0 as ii
+}

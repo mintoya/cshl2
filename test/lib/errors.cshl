@@ -13,7 +13,7 @@ def Errors_list_type =~ comptime @struct{
     `@id"<=>"
   )();
 };
-def Errors_list =~ Errors_list_type();
+let Errors_list =~ Errors_list_type();
 
 
 def Errorl =~ fn [str as slice(const uc)] (comptime(ull)) {
@@ -28,7 +28,7 @@ def Errorl =~ fn [str as slice(const uc)] (comptime(ull)) {
     |> _ + 1
 };
 def Error =~ fn [mem as any] volatile(comptime(err_t)) {
-  def str =~ comptime slice(const uc)|();
+  let str =~ comptime slice(const uc)|();
   str.ptr =~ @where mem;
   str.len =~ @len mem;
   cons(err_t) [val = Errorl(str) as us]
