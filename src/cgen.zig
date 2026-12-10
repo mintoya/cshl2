@@ -65,6 +65,12 @@ const Gen = struct {
         return @as(u64, @intFromEnum(x.raw)) << 32 | @as(u32, @bitCast(x.decorators));
     }
 
+    /// whether pointer t points at something volatile
+    fn volPointee(g: *Gen, t: Type) bool {
+        if (!g.s.isPtr(t)) return false;
+        return g.s.levels(t)[1].@"volatile";
+    }
+
     /// t's C spelling, as a declaration's type; typedefs it needs go first
     fn ctype(g: *Gen, t0: Type) Error![]const u8 {
         const s = g.s;
@@ -210,9 +216,11 @@ const Gen = struct {
             for (0..depth) |_| try w.writeAll("  ");
             switch (n) {
                 .mov => |m| if (m.size != 0) {
-                    const dst: []const u8 = if (m.kind == cir.MOV_VP or m.kind == cir.MOV_PP) "" else "&";
-                    const src: []const u8 = if (m.kind == cir.MOV_PV or m.kind == cir.MOV_PP) "" else "&";
-                    try w.print("memcpy({s}r{d}, {s}r{d}, {d});\n", .{ dst, m.r, src, m.l, m.size });
+                    const dp = m.kind == cir.MOV_VP or m.kind == cir.MOV_PP;
+                    const sp = m.kind == cir.MOV_PV or m.kind == cir.MOV_PP;
+                    // through a pointer to what's volatile: every access happens
+                    const vol = (dp and g.volPointee(v.regs.items[m.r])) or (sp and g.volPointee(v.regs.items[m.l]));
+                    try w.print("{s}({s}r{d}, {s}r{d}, {d});\n", .{ if (vol) "cshl_vcpy" else "memcpy", if (dp) "" else "&", m.r, if (sp) "" else "&", m.l, m.size });
                 } else try w.writeAll(";\n"),
                 .rom => |r| {
                     const len = try s.size(v.regs.items[r.d]);
@@ -363,6 +371,23 @@ pub fn emit(s: *State, w: *Writer, c_name: []const u8) Error!void {
     var head: Writer.Allocating = .init(s.a);
     const hw = &head.writer;
     try hw.writeAll("#include <string.h>\n#include <stdio.h>\n");
+    // memcpy where one side is volatile: each access happens, as wide as the
+    // value when it's a machine word's size (a hardware register is read and
+    // written whole)
+    try hw.writeAll(
+        \\static inline void cshl_vcpy(volatile void *d, const volatile void *s, size_t n) {
+        \\  switch (n) {
+        \\  case 1: *(volatile unsigned char *)d = *(const volatile unsigned char *)s; return;
+        \\  case 2: *(volatile unsigned short *)d = *(const volatile unsigned short *)s; return;
+        \\  case 4: *(volatile unsigned int *)d = *(const volatile unsigned int *)s; return;
+        \\  case 8: *(volatile unsigned long long *)d = *(const volatile unsigned long long *)s; return;
+        \\  }
+        \\  volatile unsigned char *dd = d;
+        \\  const volatile unsigned char *ss = s;
+        \\  while (n--) *dd++ = *ss++;
+        \\}
+        \\
+    );
     for (s.includes.items) |inc| {
         if (inc.len > 0 and (inc[0] == '<' or inc[0] == '"')) try hw.print("#include {s}\n", .{inc}) else try hw.print("#include \"{s}\"\n", .{inc});
     }
