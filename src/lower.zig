@@ -1057,8 +1057,9 @@ pub const State = struct {
                 const word: *align(1) usize = @ptrCast(self.rom.items[w.off..][0..@sizeOf(usize)]);
                 const addr = word.*;
                 if (addr == 0) continue;
-                const blk = self.allocOf(addr) orelse
-                    return self.fail(at, "a compile-time address that isn't compile-time memory can't be used at runtime", .{});
+                // an address that isn't compile-time memory is the running
+                // program's (hardware, say): it stays the number it is
+                const blk = self.allocOf(addr) orelse continue;
                 if (w.off % @sizeOf(usize) != 0) return self.fail(at, "an address in rom has to be aligned", .{});
                 const g = try placed.getOrPut(self.a, blk.base);
                 if (!g.found_existing) {
