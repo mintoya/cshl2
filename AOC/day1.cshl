@@ -68,7 +68,7 @@ fn [] ii ~ {
     try out:write("bye world\n");
   } |> orelse {
     file.error(_:get(err_t));
-    @c.exit(void,1 as uc);
+    @c(void, exit(1 as uc));
   };
   0 as ii
 }

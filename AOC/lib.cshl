@@ -8,9 +8,9 @@
 @using @import @path "../test/lib/errors.cshl";
 
 def file = @struct{
-  def stdout =~ fn [] FILEPTR ~ @cexpr[FILEPTR,"stdout"];
-  def stdin  =~ fn [] FILEPTR ~ @cexpr[FILEPTR,"stdin"];
-  def stderr  =~ fn [] FILEPTR ~ @cexpr[FILEPTR,"stderr"];
+  def stdout =~ fn [] FILEPTR ~ @c(FILEPTR, 'stdout);
+  def stdin  =~ fn [] FILEPTR ~ @c(FILEPTR, 'stdin);
+  def stderr  =~ fn [] FILEPTR ~ @c(FILEPTR, 'stderr);
   def error =~ fn [e as err_t] void {
     let fw = io.FileWriter.init(stderr());
     def w = fw:writer();

@@ -15,20 +15,14 @@ def FILE = @opaqueType("FILE");
 // C's plain char, what its string functions take: uc is unsigned char
 def cchar = @opaqueType("char");
 def FILEPTR = @ptr(FILE);
-def fwrite_raw =~ fn [file as FILEPTR,buffer as slice(uc)] ull {
-  fn [ _ as @ptr[any],__ as ull,___ as ull ,____ as FILEPTR ] ull {
-    @cexpr[ull,"fwrite(a0,a1,a2,a3)"]
-  }|(buffer.ptr,@sizeof(uc),buffer.len,file)
-};
-def fread_raw =~ fn [file as FILEPTR,buffer as slice(uc)] ull {
-  fn [ _ as @ptr[any],__ as ull,___ as ull ,____ as FILEPTR ] ull {
-    @cexpr[ull,"fread(a0,a1,a2,a3)"]
-  }|(buffer.ptr,@sizeof(uc),buffer.len,file)
-};
+def fwrite_raw =~ fn [file as FILEPTR,buffer as slice(uc)] ull
+  @c(ull, ('fwrite)(buffer.ptr, @sizeof(uc) as ull, buffer.len, file));
+def fread_raw =~ fn [file as FILEPTR,buffer as slice(uc)] ull
+  @c(ull, ('fread)(buffer.ptr, @sizeof(uc) as ull, buffer.len, file));
 def fread =~ fn [file as FILEPTR,buffer as slice(uc)] !ull {
-  @c().clearerr(void,file);
+  @c(void, clearerr(file));
   def n = fread_raw(file,buffer);
-  if @c().ferror(ii,file) != 0 (
+  if @c(ii, ferror(file)) != 0 (
     (!ull).of ioErrors.io as err_t,
     (!ull).of n)
 };
@@ -60,13 +54,14 @@ def fopen =~ fn [filename as @ptr(uc),mode as filemode] !FILEPTR {
     else |>
       (@where "rb+\0") as @ptr(uc),
   ];
-  def result = @c().fopen(FILEPTR,filename as @ptr(cchar),mode as @ptr(cchar));
+  // this fopen is the name here: C's is quoted
+  def result = @c(FILEPTR, ('fopen)(filename as @ptr(cchar), mode as @ptr(cchar)));
   if (result as ull) == 0 (
     @returntype().of ioErrors.open as err_t,
     @returntype().of result)
 };
 def fclose =~ fn [ptr as FILEPTR] !void {
-  def r = @c().fclose(ii,ptr);
+  def r = @c(ii, ('fclose)(ptr));
   if r != 0 (
     @returntype().of ioErrors.close as err_t,
     @returntype().of {})
@@ -154,7 +149,7 @@ def io = @struct{
     def f =~ fn [p as @ptr(WriterV), msg as slice(const uc), flush as bool] !void {
       def self = @at(p as @ptr(Self));
       if flush (
-        if @c().fflush(ii,self.file) != 0 (
+        if @c(ii, fflush(self.file)) != 0 (
           (!void).of ioErrors.io as err_t,
           (!void).of {}),
         {
@@ -231,8 +226,8 @@ def io = @struct{
     rT
   };
   def lineiterator =~ fn [delim as @comptime(uc)] type {
-    @using @import @path "../test/lib/alloc.cshl";
-    @using @import @path "../test/lib/list.cshl";
+    @using @import @path "test/lib/alloc.cshl";
+    @using @import @path "test/lib/list.cshl";
     def rT = @struct{
       def item = slice(uc);
       def delim = delim;

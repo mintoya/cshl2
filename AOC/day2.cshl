@@ -40,7 +40,7 @@ fn [] ii {
     try it.err;
   } |> if _:is(err_t) {
     file.error(_:get(err_t));
-    @c().exit(void,1 as uc);
+    @c(void, exit(1 as uc));
   };
   0
 }

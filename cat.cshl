@@ -14,7 +14,7 @@ fn [arglen as ii,args as @ptr@ptr[uc]] ii {
 
   def file = argsl:get(1);
   let buff =~ slice(uc).array @where @arr[1024,uc]();
-  def stdout = @cexpr[FILEPTR,"stdout"];
+  def stdout = @c(FILEPTR, stdout);
 
   fopen(
     file,
