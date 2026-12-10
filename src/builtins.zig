@@ -253,7 +253,7 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
                     .arr => |x| return self.finish(i, try self.intOf(x.len)),
                     .@"struct" => |ms| return self.finish(i, try self.intOf(ms.len)),
                     .fnptr => |ts| return self.finish(i, try self.intOf(ts.len)),
-                    else => {},
+                    .@"opaque" => return self.finish(i, try self.intOf(try self.cinfo.memberCount(self, tt))),
                 };
             }
             if (self.entry(t)) |e| if (e == .arr) return self.finish(i, try self.intOf(e.arr.len));
@@ -447,24 +447,10 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             try self.includes.append(self.a, try self.a.dupe(u8, try self.strOf(cx, vs[0], at)));
             return self.finish(i, try self.voidVal());
         },
-        .cexpr => {
-            try want(self, vs, 2, b, at);
-            const t = try self.typeOf(vs[0], at);
-            const text = try self.a.dupe(u8, try self.strOf(cx, vs[1], at));
-            const ver = cx orelse return self.fail(at, "@cexpr can't run at compile time", .{});
-            if (t.raw != .void) try self.checkRuntime(t, at);
-            const d = try self.newReg(ver, t);
-            try self.emit(ver, .{ .c = .{ .d = d, .sring = .{ .len = text.len, .ptr = text.ptr } } });
-            return self.finish(i, if (t.raw == .void and !self.isPtr(t)) try self.voidVal() else regVal(ver, d, t, false));
-        },
         .regname => {
             try want(self, vs, 1, b, at);
             const r = try self.materialize(cx, vs[0], at);
             return self.finish(i, try self.strVal(try std.fmt.allocPrint(self.a, "r{d}", .{r})));
-        },
-        .c => {
-            try want(self, vs, 0, b, at);
-            return self.finish(i, try ops.cNameVal(self, ""));
         },
         .@"." => {
             try want(self, vs, 2, b, at);
@@ -482,11 +468,6 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
         },
         .as => {
             try want(self, vs, 2, b, at);
-            if (deref(vs[0].T).raw == .builtin and rd(B, vs[0]).* == .c) {
-                const name = ops.cName(vs[0]);
-                const t = try self.typeOf(vs[1], at);
-                return self.finish(i, try ops.cVariable(self, cx, name, t, at));
-            }
             const T = try self.typeOf(vs[1], at);
             if (deref(vs[0].T).raw == .Fn and !self.isPtr(vs[0].T)) if (self.entry(T)) |e| if (e == .fnptr) {
                 if (cx == null) return self.fail(at, "a function pointer only exists at runtime", .{});
@@ -509,9 +490,9 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
 pub fn resolvePath(self: *State, dir: []const u8, rel: []const u8) Error![]const u8 {
     // one file, one path: files are kept by it, so ./a/../b and b are one import
     if (std.fs.path.isAbsolute(rel)) return std.fs.path.resolve(self.a, &.{rel});
-    const p = try std.fs.path.resolve(self.a, &.{ dir, rel });
-    if (std.Io.Dir.cwd().access(self.io, p, .{})) |_| return p else |_| {}
-    // a path from where the compiler runs, as a root file's own are
-    if (std.Io.Dir.cwd().access(self.io, rel, .{})) |_| return std.fs.path.resolve(self.a, &.{rel}) else |_| {}
-    return p;
+    // relative to the file it's written in, wherever the compiler runs;
+    // whole, so it names the file wherever it's used
+    if (std.fs.path.isAbsolute(dir)) return std.fs.path.resolve(self.a, &.{ dir, rel });
+    const cwd = std.process.currentPathAlloc(self.io, self.a) catch return self.fail(null, "can't tell where the compiler runs", .{});
+    return std.fs.path.resolve(self.a, &.{ cwd, dir, rel });
 }

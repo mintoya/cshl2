@@ -26,6 +26,7 @@ const call = @import("call.zig");
 const quote = @import("quote.zig");
 const fmt = @import("fmt.zig");
 const irm = @import("ir.zig");
+const cinfo = @import("cinfo.zig");
 const IrNode = irm.IrNode;
 const Reg = IrNode.Reg;
 const cir = irm.c;
@@ -180,7 +181,132 @@ pub const CompSt = struct { ir_len: usize, regs_len: usize, loops: u32, arg: Ast
 pub const ApplySt = struct { f: Val, items: []const Ast, out: List(Ast) = .empty, k: usize = 1 };
 pub const BargsSt = struct { b: B, args: []const Ast, syntax: u32 = 0, k: usize = 0 };
 pub const MethodSt = struct { name: []const u8, args: []const Ast };
-pub const CcallSt = struct { name: []const u8, args: []const Ast, k: usize = 0, fp: ?Val = null };
+/// a call through a @fnptr, or @c(T, X): args are what's evaluated first,
+/// for @c T and then the parts of X that are the language's
+pub const CcallSt = struct { args: []const Ast, k: usize = 0, fp: ?Val = null, c: ?Ast = null, collected: bool = false };
+
+/// @c's expression: what's C's is written as it is, what's the language's
+/// is evaluated (collect, in order) and written as its register (write, in
+/// the same order)
+const CParts = struct {
+    s: *State,
+    scope: *Scope,
+    at: ?SrcRef,
+    found: List(Ast) = .empty,
+    text: *List(u8) = undefined,
+    vals: []const Val = &.{},
+    cx: ?*Version = null,
+    k: usize = 0,
+    /// writing an ast the language gave: all of it is C's
+    quoted: bool = false,
+    /// writing a C type: words side by side are one name, `struct stat`
+    type_name: bool = false,
+
+    const ops_c = [_][2][]const u8{
+        .{ "+", "+" },     .{ "-", "-" },     .{ "*", "*" },    .{ "/", "/" },   .{ "%", "%" },
+        .{ "==", "==" },   .{ "!=", "!=" },   .{ "<", "<" },    .{ ">", ">" },   .{ "<=", "<=" },
+        .{ ">=", ">=" },   .{ "and", "&&" },  .{ "or", "||" },  .{ "band", "&" }, .{ "bor", "|" },
+        .{ "bxor", "^" },  .{ "shl", "<<" },  .{ "shr", ">>" }, .{ "=", "=" },
+    };
+    fn cOp(x: Ast) ?[]const u8 {
+        if (x != .id) return null;
+        for (ops_c) |o| if (std.mem.eql(u8, x.id.gets(), o[0])) return o[1];
+        return null;
+    }
+    fn bound(p: *CParts, name: []const u8) bool {
+        if (p.quoted) return false;
+        // a builtin is always the language's
+        if (name.len > 0 and name[0] == '@') return true;
+        const v = State.find(p.scope, name) orelse return false;
+        return v != null;
+    }
+    /// whether x is the language's, evaluated whole
+    fn isOurs(p: *CParts, x: Ast) bool {
+        if (p.quoted) return false;
+        return switch (x) {
+            .id => |r| p.bound(r.gets()),
+            // a quote, and a member of the language's value, are the language's
+            .call => |c| c.len == 2 and State.isId(c[0], "'") or c.len == 3 and State.isId(c[0], ".") and p.isOurs(c[1]) or
+                c.len > 0 and c[0] == .id and cOp(c[0]) == null and
+                !State.isId(c[0], "[]") and !State.isId(c[0], ".") and p.bound(c[0].id.gets()) or
+                (c.len > 0 and c[0] == .call and c[0].call.len > 0 and State.isId(c[0].call[0], ":")),
+            else => false,
+        };
+    }
+    fn collect(p: *CParts, x: Ast) Error!void {
+        if (p.isOurs(x)) return p.found.append(p.s.a, x);
+        if (x != .call) return;
+        const c = x.call;
+        if (c.len == 0) return;
+        if (State.isId(c[0], ".")) return p.collect(c[1]);
+        // a C name called: its arguments; anything else: its parts
+        const from: usize = if (c[0] == .id) 1 else 0;
+        for (c[from..]) |y| try p.collect(y);
+    }
+    fn write(p: *CParts, x: Ast) Error!void {
+        const s = p.s;
+        const t = p.text;
+        if (p.isOurs(x)) {
+            const v = p.vals[p.k];
+            p.k += 1;
+            // an ast is code: written as C, the way to say C's name where
+            // the language has one: ('fopen)(path, mode)
+            const vt = State.deref(v.T);
+            if ((vt.raw == .ast or vt.raw == .inlineast) and !s.isPtr(vt)) {
+                const was = p.quoted;
+                p.quoted = true;
+                defer p.quoted = was;
+                return p.write(State.rd(Ast, v).*);
+            }
+            const r = try s.materialize(p.cx, v, p.at);
+            return t.print(s.a, "r{d}", .{r});
+        }
+        switch (x) {
+            .id, .num => |r| try t.appendSlice(s.a, r.gets()),
+            .str => |r| try t.print(s.a, "\"{s}\"", .{r.gets()}),
+            .nil => return s.fail(p.at, "@c's expression has nothing here", .{}),
+            .call => |c| {
+                if (c.len == 0) return s.fail(p.at, "@c's expression has an empty call", .{});
+                if (State.isId(c[0], "[]")) {
+                    if (c.len != 2) return s.fail(p.at, "@c's expression has a list: in C, ( ) holds one expression", .{});
+                    try t.append(s.a, '(');
+                    try p.write(c[1]);
+                    return t.append(s.a, ')');
+                }
+                if (State.isId(c[0], ".")) {
+                    if (c.len != 3 or c[2] != .id) return s.fail(p.at, "@c's expression has a . without a member name", .{});
+                    try t.append(s.a, '(');
+                    try p.write(c[1]);
+                    return t.print(s.a, ").{s}", .{c[2].id.gets()});
+                }
+                if (cOp(c[0])) |op| {
+                    if (c.len < 3) return s.fail(p.at, "@c's expression has {s} with one side", .{op});
+                    try t.append(s.a, '(');
+                    for (c[1..], 0..) |y, k| {
+                        if (k > 0) try t.print(s.a, " {s} ", .{op});
+                        try p.write(y);
+                    }
+                    return t.append(s.a, ')');
+                }
+                if (p.type_name) {
+                    for (c, 0..) |y, k| {
+                        if (k > 0) try t.append(s.a, ' ');
+                        try p.write(y);
+                    }
+                    return;
+                }
+                // a call: of a C name, or of what C's expression gives
+                try p.write(c[0]);
+                try t.append(s.a, '(');
+                for (c[1..], 0..) |y, k| {
+                    if (k > 0) try t.appendSlice(s.a, ", ");
+                    try p.write(y);
+                }
+                try t.append(s.a, ')');
+            },
+        }
+    }
+};
 
 pub const P = union(enum) {
     none,
@@ -294,6 +420,10 @@ pub const State = struct {
     root: *Scope = undefined,
     files: std.StringHashMapUnmanaged(FileEntry) = .empty,
     includes: List([]const u8) = .empty,
+    /// what the includes declare: C types, for @c(type, X) and @opaqueType
+    cinfo: cinfo.CInfo = .{},
+    /// the zig whose `zig cc` compiles the C
+    zig: []const u8 = "zig",
     wherefrom: std.AutoHashMapUnmanaged(TypeIdx, u32) = .empty,
     /// structs whose blocks are running, and their scopes
     building: std.AutoHashMapUnmanaged(TypeIdx, *Scope) = .empty,
@@ -531,8 +661,31 @@ pub const State = struct {
         if (self.isPtr(t)) return .of(*anyopaque);
         if (self.pending.contains(t.raw)) return self.fail(null, "{f} isn't known yet: the function is still being lowered, so this can't use it", .{fmt.fmtT(self, t)});
         if (t.raw == .bool) return .{ .size = 1, .alignment = 1 };
-        return t.layout(&self.decors, &self.types) catch
-            self.fail(null, "{f} has no layout", .{fmt.fmtT(self, t)});
+        return t.layout(&self.decors, &self.types) catch {
+            // what C has the layout of: asked for now, then again
+            if (try self.cLayout(t, 0)) if (t.layout(&self.decors, &self.types)) |l| return l else |_| {};
+            return self.fail(null, "{f} has no layout", .{fmt.fmtT(self, t)});
+        };
+    }
+    /// gives t, or what t is made of, the layout C has for it; whether any
+    /// changed
+    fn cLayout(self: *State, t: Type, depth: u8) Error!bool {
+        if (depth > 16) return false;
+        const e = self.entry(t) orelse return false;
+        var changed = false;
+        switch (e) {
+            .@"opaque" => |n| if (try self.cinfo.layoutOf(self, n)) |l| {
+                self.types.setLayout(t.raw, l);
+                return true;
+            },
+            .arr => |a| changed = try self.cLayout(a.elem, depth + 1),
+            .@"struct" => |ms| for (ms) |m| {
+                if (m.field and try self.cLayout(m.type, depth + 1)) changed = true;
+            },
+            .fnptr => {},
+        }
+        if (changed) self.types.relayout(&self.decors, t.raw);
+        return changed;
     }
     pub fn size(self: *State, t: Type) Error!usize {
         if (self.isCt(t) and t.raw.get_comptime() == null) {
@@ -578,6 +731,8 @@ pub const State = struct {
     pub const Field = struct { off: usize, T: Type, m: *const TypeMap.StructMember, index: usize };
     pub fn member(self: *State, t: Type, name: []const u8) Error!?Field {
         const e = self.entry(t) orelse return null;
+        // C's: what it's made of is C's to say
+        if (e == .@"opaque") return self.cinfo.member(self, t, name, 0);
         if (e != .@"struct") return null;
         var off: usize = 0;
         for (e.@"struct", 0..) |*m, k| {
@@ -594,6 +749,7 @@ pub const State = struct {
     }
     pub fn memberAt(self: *State, t: Type, k: usize) Error!?Field {
         const e = self.entry(t) orelse return null;
+        if (e == .@"opaque") return self.cinfo.member(self, t, null, k);
         if (e != .@"struct" or k >= e.@"struct".len) return null;
         return self.member(t, e.@"struct"[k].name);
     }
@@ -1351,15 +1507,7 @@ pub const State = struct {
         const t = deref(callee.T);
         if (!self.isPtr(t)) switch (t.raw) {
             .builtin => {
-                const b = rd(B, callee).*;
-                if (b == .c) {
-                    const name = ops.cName(callee);
-                    if (name.len == 0) return self.fail(at, "@c() is used as @c().name", .{});
-                    const asts = try self.argAsts(args, at);
-                    self.become(i, .ccall, .{ .ccall = try self.new(CcallSt, .{ .name = name, .args = asts }) });
-                    return;
-                }
-                return self.startBuiltin(i, b, try self.argAsts(args, at));
+                return self.startBuiltin(i, rd(B, callee).*, try self.argAsts(args, at));
             },
             .Fn => {
                 return call.startCall(self, i, self.functions.items[rd(u32, callee).*], args, false);
@@ -1379,7 +1527,7 @@ pub const State = struct {
             },
             else => if (self.entry(t) != null and self.entry(t).? == .fnptr) {
                 const asts = try self.argAsts(args, at);
-                self.become(i, .ccall, .{ .ccall = try self.new(CcallSt, .{ .name = "", .args = asts, .fp = callee }) });
+                self.become(i, .ccall, .{ .ccall = try self.new(CcallSt, .{ .args = asts, .fp = callee }) });
                 return;
             } else if (self.isStructT(t)) {
                 if (try self.member(t, "()")) |m| {
@@ -1430,6 +1578,11 @@ pub const State = struct {
                 return self.finish(i, try self.fnVal(func.id));
             },
             .@"{}" => return self.startBlock(i, args, true),
+            .c => {
+                if (args.len != 2) return self.fail(at, "@c takes a type and an expression", .{});
+                // T first: what in X is the language's depends on it
+                self.become(i, .ccall, .{ .ccall = try self.new(CcallSt, .{ .args = args[0..1], .c = args[1] }) });
+            },
             .@"struct" => {
                 if (args.len != 1) return self.fail(at, "@struct takes a block", .{});
                 const blk = args[0];
@@ -1920,7 +2073,7 @@ pub const State = struct {
             const fp = try ops.memberOf(self, f.cx, recv, t, m, at);
             if (self.entry(deref(fp.T))) |e| if (e == .fnptr) {
                 try self.vals.append(self.a, recv);
-                self.become(i, .ccall, .{ .ccall = try self.new(CcallSt, .{ .name = "", .args = st.args, .fp = fp }) });
+                self.become(i, .ccall, .{ .ccall = try self.new(CcallSt, .{ .args = st.args, .fp = fp }) });
                 return;
             };
             return self.fail(at, "{s} isn't a function", .{st.name});
@@ -1943,19 +2096,36 @@ pub const State = struct {
         }
         const vs = self.vals.items[f.base..];
         if (st.fp) |fp| return self.callFnptr(i, fp, vs, at);
-        if (vs.len == 0) return self.fail(at, "a C call is @c().name(T, ..args)", .{});
         const t = try self.typeOf(vs[0], at);
-        const ver = f.cx orelse return self.fail(at, "C functions can't run at compile time", .{});
+        if (!st.collected) {
+            st.collected = true;
+            // in a C type every word is C's; else the language's parts
+            // are evaluated next, in order
+            if (!(t.raw == .type and !self.isPtr(t))) {
+                var parts: CParts = .{ .s = self, .scope = f.scope, .at = at };
+                try parts.collect(st.c.?);
+                if (parts.found.items.len > 0) {
+                    const all = try self.a.alloc(Ast, parts.found.items.len + 1);
+                    all[0] = st.args[0];
+                    @memcpy(all[1..], parts.found.items);
+                    st.args = all;
+                    return self.stCcall(i);
+                }
+            }
+        }
+        if (t.raw == .type and !self.isPtr(t)) {
+            // a C type: nothing runs, so this is compile time too
+            var text: List(u8) = .empty;
+            var parts: CParts = .{ .s = self, .scope = f.scope, .text = &text, .vals = vs[1..], .cx = f.cx, .at = at, .quoted = true, .type_name = true };
+            try parts.write(st.c.?);
+            const ct = (try self.cinfo.lookup(self, text.items, at)) orelse return self.fail(at, "the @cincludes have no type `{s}`", .{text.items});
+            return self.finish(i, try self.typeVal(ct));
+        }
+        const ver = f.cx orelse return self.fail(at, "@c is C: it only runs at runtime", .{});
         if (t.raw != .void) try self.checkRuntime(t, at);
         var text: List(u8) = .empty;
-        try text.appendSlice(self.a, st.name);
-        try text.append(self.a, '(');
-        for (vs[1..], 0..) |v, k| {
-            if (k != 0) try text.appendSlice(self.a, ", ");
-            const r = try self.materialize(f.cx, v, at);
-            try text.print(self.a, "r{d}", .{r});
-        }
-        try text.append(self.a, ')');
+        var parts: CParts = .{ .s = self, .scope = f.scope, .text = &text, .vals = vs[1..], .cx = f.cx, .at = at };
+        try parts.write(st.c.?);
         const d = try self.newReg(ver, t);
         try self.emit(ver, .{ .c = .{ .d = d, .sring = .{ .len = text.items.len, .ptr = text.items.ptr } } });
         return self.finish(i, if (t.raw == .void and !self.isPtr(t)) try self.voidVal() else regVal(ver, d, t, false));

@@ -51,29 +51,6 @@ const BargsSt = lower.BargsSt;
 const FileSt = lower.FileSt;
 const MethodSt = lower.MethodSt;
 
-pub fn cNameVal(self: *State, name: []const u8) Error!Val {
-    const m = try self.mem(16 + @sizeOf([]const u8));
-    m[0] = @intFromEnum(B.c);
-    @as(*align(1) []const u8, @ptrCast(m + 16)).* = name;
-    return .{ .T = self.mk(.builtin), .loc = .{ .mem = m } };
-}
-
-pub fn cName(v: Val) []const u8 {
-    return @as(*align(1) const []const u8, @ptrCast(v.loc.mem + 16)).*;
-}
-
-pub fn cVariable(self: *State, cx: ?*Version, name: []const u8, t: Type, at: ?SrcRef) Error!Val {
-    const ver = cx orelse return self.fail(at, "a C variable only exists at runtime", .{});
-    try self.checkRuntime(t, at);
-    const pt = try self.ptrTo(t);
-    const d = try self.newReg(ver, pt);
-    const text = try std.fmt.allocPrint(self.a, "&({s})", .{name});
-    try self.emit(ver, .{ .c = .{ .d = d, .sring = .{ .len = text.len, .ptr = text.ptr } } });
-    var rt = t;
-    rt.decorators.@"&" = true;
-    return regVal(ver, d, rt, true);
-}
-
 /// v's address. in a struct's block a known value stays known: a field's
 /// default
 pub fn where(self: *State, cx: ?*Version, v: Val, in_struct: bool, at: ?SrcRef) Error!Val {
@@ -100,6 +77,13 @@ pub fn atPtr(self: *State, cx: ?*Version, p: Val, src: ?SrcRef) Error!Val {
         .mem => {
             const addr = readPtr(p);
             if (addr == 0) return self.fail(src, "@at of a null pointer", .{});
+            // only compile-time memory can be read while compiling: any
+            // other address is the running program's
+            if (self.allocOf(addr) == null) {
+                if (cx == null) return self.fail(src, "@at of an address that isn't compile-time memory: what's there only exists when the program runs", .{});
+                const r = try self.materialize(cx, p, src);
+                return regVal(cx.?, r, pt, true);
+            }
             return .{ .T = pt, .loc = .{ .mem = @ptrFromInt(addr) } };
         },
         .reg => {
@@ -158,7 +142,6 @@ pub fn memberOf(self: *State, cx: ?*Version, v: ?Val, t: Type, m: Field, at: ?Sr
 
 pub fn dot(self: *State, cx: ?*Version, x: Val, name: []const u8, at: ?SrcRef) Error!Val {
     const t = deref(x.T);
-    if (t.raw == .builtin and !self.isPtr(t) and rd(B, x).* == .c) return cNameVal(self, name);
     if (t.raw == .type and !self.isPtr(t)) {
         const tt = try self.typeOf(x, at);
         const m = (try self.member(tt, name)) orelse return self.fail(at, "{f} has no member {s}", .{ fmt.fmtT(self, tt), name });

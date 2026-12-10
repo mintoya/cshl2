@@ -31,6 +31,34 @@ pub fn build(b: *std.Build) void {
     const run_ir_tests = b.addRunArtifact(ir_tests);
     b.step("test-ir", "Test the C-derived instruction types").dependOn(&run_ir_tests.step);
 
+    // C types (@c(type, X), an @opaqueType's layout and members) come from
+    // Aro, the C frontend that comes with zig; without them the compiler
+    // doesn't build Aro at all, so it doesn't follow Aro's or zig's API
+    const c_types = b.option(bool, "c-types", "Read C's types through Aro (default: true)") orelse true;
+    const options = b.addOptions();
+    options.addOption(bool, "c_types", c_types);
+    // the two modules Aro imports are what zig's own build gives it
+    const aro_build = b.addOptions();
+    aro_build.addOption(bool, "enable_tracy", false);
+    aro_build.addOption(bool, "enable_tracy_allocation", false);
+    aro_build.addOption(bool, "enable_tracy_callstack", false);
+    aro_build.addOption(bool, "debug_allocations", false);
+    const aro_defaults = b.addOptions();
+    aro_defaults.addOption([]const u8, "linker", "ld");
+    aro_defaults.addOption([]const u8, "sysroot", "");
+    aro_defaults.addOption([]const u8, "rtlib", "compiler-rt");
+    aro_defaults.addOption([]const u8, "unwindlib", "libgcc");
+    aro_defaults.addOption([]const u8, "gcc_install_prefix", "");
+    const aro = b.createModule(.{
+        .root_source_file = b.graph.path(.zig_lib, "compiler/aro/aro.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "build_options", .module = aro_build.createModule() },
+            .{ .name = "system_defaults", .module = aro_defaults.createModule() },
+        },
+    });
+
     const exe = b.addExecutable(.{
         .name = "ccshl",
         .root_module = b.createModule(.{
@@ -40,9 +68,12 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "ir_c", .module = ir_module },
                 .{ .name = "clap", .module = b.dependency("clap", .{}).module("clap") },
+                .{ .name = "options", .module = options.createModule() },
             },
         }),
     });
+
+    if (c_types) exe.root_module.addImport("aro", aro);
 
     b.installArtifact(exe);
 

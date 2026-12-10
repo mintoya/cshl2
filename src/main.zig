@@ -62,6 +62,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const s = try lower.State.create(arena, init.io);
+    s.zig = zig;
     const code = compile(s, path) catch |err| switch (err) {
         error.CompileError => {
             reportDiag(s, path);
@@ -173,6 +174,7 @@ fn testFile(init: std.process.Init, a: std.mem.Allocator, path: []const u8, name
     const first = src[0 .. std.mem.indexOfScalar(u8, src, '\n') orelse src.len];
     const expect_err: ?[]const u8 = if (std.mem.startsWith(u8, first, "// error: ")) first["// error: ".len..] else null;
     const s = try lower.State.create(a, init.io);
+    s.zig = zig;
     const code = compile(s, path) catch |err| switch (err) {
         error.CompileError => {
             if (expect_err) |e| {

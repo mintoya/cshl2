@@ -364,7 +364,7 @@ pub fn emit(s: *State, w: *Writer, c_name: []const u8) Error!void {
     const hw = &head.writer;
     try hw.writeAll("#include <string.h>\n#include <stdio.h>\n");
     for (s.includes.items) |inc| {
-        if (inc.len > 0 and (inc[0] == '<' or inc[0] == '"')) try hw.print("#include {s}\n", .{inc}) else try hw.print("#include <{s}>\n", .{inc});
+        if (inc.len > 0 and (inc[0] == '<' or inc[0] == '"')) try hw.print("#include {s}\n", .{inc}) else try hw.print("#include \"{s}\"\n", .{inc});
     }
     // rom as words, so a word can hold an address in rom: cshl_rom + target
     const ws = @sizeOf(usize);

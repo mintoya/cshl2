@@ -1,0 +1,328 @@
+//! What C declares. `zig cc -E` expands the program's @cincludes, with the
+//! same headers and defines as the C output is compiled with; Aro, the C
+//! frontend that comes with zig, parses that in-process. Done when first
+//! needed, and again when the list of includes grows.
+//!
+//! C's types are the compiler's: ints are themselves, pointers, arrays and
+//! function pointers are made of what they hold, and a struct, union or
+//! anything else with a name in C is @opaqueType of that name, so the C
+//! output says `struct stat` and it is C's own. What an opaque type is made
+//! of (its size, alignment and members) is C's, asked for here when the
+//! compiler needs it, whoever wrote the @opaqueType.
+const std = @import("std");
+const options = @import("options");
+/// only when built with C types: Aro and zig's API move
+const aro = if (options.c_types) @import("aro") else struct {};
+const lower = @import("lower.zig");
+const types = @import("types.zig");
+const SrcRef = @import("ast.zig").SrcRef;
+const State = lower.State;
+const Error = lower.Error;
+const QualType = aro.QualType;
+const Type = types.Type;
+
+/// a member of an opaque type, as C has it
+const Raw = struct { name: []const u8, off: usize, qt: QualType };
+
+pub const CInfo = if (options.c_types) AroInfo else NoInfo;
+
+/// built with -Dc-types=false: C has no types to give. @c(type, X) is an
+/// error, and an @opaqueType has no layout or members
+const NoInfo = struct {
+    pub fn lookup(_: *NoInfo, s: *State, _: []const u8, at: ?SrcRef) Error!?Type {
+        return s.fail(at, "this compiler was built without C types (-Dc-types=false)", .{});
+    }
+    pub fn layoutOf(_: *NoInfo, _: *State, _: []const u8) Error!?types.Layout {
+        return null;
+    }
+    pub fn member(_: *NoInfo, _: *State, _: Type, _: ?[]const u8, _: usize) Error!?State.Field {
+        return null;
+    }
+    pub fn memberCount(_: *NoInfo, _: *State, _: Type) Error!usize {
+        return 0;
+    }
+};
+
+const AroInfo = struct {
+    comp: ?*aro.Compilation = null,
+    tree: ?*aro.Tree = null,
+    /// how many @cincludes the parse saw
+    seen: usize = std.math.maxInt(usize),
+    /// what each opaque type made here is, by its C name
+    names: std.StringHashMapUnmanaged(QualType) = .empty,
+    /// an opaque type's members, flattened through unnamed ones
+    raws: std.AutoHashMapUnmanaged(types.TypeIdx, []const Raw) = .empty,
+    /// the ones asked for, kept: a Field points at its member
+    fields: std.AutoHashMapUnmanaged(struct { types.TypeIdx, usize }, State.Field) = .empty,
+
+    /// the type a C type name names: C's words for its ints, "struct x",
+    /// "union x", "enum x" or a typedef. null when C has no type by that name
+    pub fn lookup(c: *CInfo, s: *State, name: []const u8, at: ?SrcRef) Error!?Type {
+        // C's own words for its types
+        const words = [_]struct { []const u8, QualType }{
+            .{ "void", .void },                     .{ "_Bool", .bool },               .{ "char", .char },
+            .{ "signed char", .schar },             .{ "unsigned char", .uchar },      .{ "short", .short },
+            .{ "unsigned short", .ushort },         .{ "int", .int },                  .{ "unsigned", .uint },
+            .{ "unsigned int", .uint },             .{ "long", .long },                .{ "unsigned long", .ulong },
+            .{ "long long", .long_long },           .{ "unsigned long long", .ulong_long },
+        };
+        try c.parse(s, at);
+        for (words) |w| if (std.mem.eql(u8, w[0], name)) return try c.toType(s, w[1], null, null, at);
+        const qt = (try c.find(s, name)) orelse return null;
+        return try c.toType(s, qt, name, null, at);
+    }
+
+    /// the C type a C type name names: "struct x", "union x", "enum x" or
+    /// a typedef; what an opaque type made here is first
+    fn find(c: *CInfo, s: *State, name: []const u8) Error!?QualType {
+        if (c.names.get(name)) |qt| return qt;
+        _ = s;
+        const comp = c.comp.?;
+        const tree = c.tree.?;
+        const tag: ?[]const u8 = for ([_][]const u8{ "struct ", "union ", "enum " }) |p| {
+            if (std.mem.startsWith(u8, name, p)) break name[p.len..];
+        } else null;
+        var best: ?QualType = null;
+        for (tree.root_decls.items) |i| switch (i.get(tree)) {
+            .struct_decl, .union_decl, .enum_decl => |d| if (tag) |t| {
+                if (std.mem.eql(u8, recordName(comp, d.container_qt), t) and std.mem.startsWith(u8, name, kindOf(comp, d.container_qt)))
+                    return d.container_qt;
+            },
+            .struct_forward_decl, .union_forward_decl, .enum_forward_decl => |d| if (tag) |t| {
+                if (std.mem.eql(u8, recordName(comp, d.container_qt), t) and std.mem.startsWith(u8, name, kindOf(comp, d.container_qt)))
+                    best = d.container_qt;
+            },
+            .typedef => |d| if (tag == null and std.mem.eql(u8, tree.tokSlice(d.name_tok), name)) return d.qt,
+            else => {},
+        };
+        return best;
+    }
+
+    /// size and alignment of the opaque type with this C name, if C has it
+    pub fn layoutOf(c: *CInfo, s: *State, name: []const u8) Error!?types.Layout {
+        try c.parse(s, null);
+        const qt = (try c.find(s, name)) orelse return null;
+        const comp = c.comp.?;
+        const size = qt.sizeofOrNull(comp) orelse return null;
+        return .{ .size = size, .alignment = @intCast(qt.alignof(comp)) };
+    }
+
+    /// the k'th member of the opaque type t, or the one named name
+    pub fn member(c: *CInfo, s: *State, t: Type, name: ?[]const u8, k: usize) Error!?State.Field {
+        const raws = try c.membersOf(s, t);
+        const at: usize = if (name) |n| for (raws, 0..) |r, j| {
+            if (std.mem.eql(u8, r.name, n)) break j;
+        } else return null else k;
+        if (at >= raws.len) return null;
+        if (c.fields.get(.{ t.raw, at })) |f| return f;
+        const r = raws[at];
+        const opaque_name = s.types.get(t.raw).@"opaque";
+        // a member whose type has no name: C can still say it
+        const ctx = try std.fmt.allocPrint(s.a, "__typeof__((({s} *)0)->{s})", .{ opaque_name, r.name });
+        const ft = try c.toType(s, r.qt, null, ctx, null);
+        const m = try s.a.create(types.TypeMap.StructMember);
+        m.* = .{ .type = ft, .value = "".ptr, .name = r.name };
+        const f: State.Field = .{ .off = r.off, .T = ft, .m = m, .index = at };
+        try c.fields.put(s.a, .{ t.raw, at }, f);
+        return f;
+    }
+    pub fn memberCount(c: *CInfo, s: *State, t: Type) Error!usize {
+        return (try c.membersOf(s, t)).len;
+    }
+
+    fn membersOf(c: *CInfo, s: *State, t: Type) Error![]const Raw {
+        if (c.raws.get(t.raw)) |r| return r;
+        try c.parse(s, null);
+        var out: std.ArrayList(Raw) = .empty;
+        if (try c.find(s, s.types.get(t.raw).@"opaque")) |qt| if (qt.getRecord(c.comp.?)) |rec|
+            try c.flatten(s, &out, rec, 0);
+        try c.raws.put(s.a, t.raw, out.items);
+        return out.items;
+    }
+    fn flatten(c: *CInfo, s: *State, out: *std.ArrayList(Raw), rec: aro.Type.Record, base: usize) Error!void {
+        const comp = c.comp.?;
+        if (rec.layout == null) return;
+        for (rec.fields) |f| {
+            // a bitfield isn't at a byte: C reads it, and so isn't a member here
+            if (f.bit_width.unpack() != null) continue;
+            const off = base + f.layout.offset_bits / 8;
+            if (f.name_tok == 0) {
+                // an unnamed struct or union: its members are this one's
+                if (f.qt.getRecord(comp)) |inner| try c.flatten(s, out, inner, off);
+                continue;
+            }
+            try out.append(s.a, .{ .name = f.name.lookup(comp), .off = off, .qt = f.qt });
+        }
+    }
+
+    /// the compiler's type for a C type. name is what C calls it, if it was
+    /// asked for by name; else a nameless struct or union is named by its
+    /// typedef, or by ctx, C text of its type
+    fn toType(c: *CInfo, s: *State, qt0: QualType, name0: ?[]const u8, ctx: ?[]const u8, at: ?SrcRef) Error!Type {
+        const comp = c.comp.?;
+        // qualifiers, through typedefs; the nearest typedef names a record
+        var cst = false;
+        var vol = false;
+        var res = false;
+        var named: ?[]const u8 = name0;
+        var qt = qt0;
+        while (true) {
+            cst = cst or qt.@"const";
+            vol = vol or qt.@"volatile";
+            res = res or qt.restrict;
+            switch (qt.type(comp)) {
+                .typeof => |t| qt = t.base,
+                .typedef => |t| {
+                    if (named == null) named = t.name.lookup(comp);
+                    qt = t.base;
+                },
+                else => break,
+            }
+        }
+        var t = try c.bare(s, qt, named orelse ctx, at);
+        if (cst or vol or res) {
+            const lv = try s.a.dupe(types.Decor, s.levels(t));
+            if (cst) lv[0].@"const" = true;
+            if (vol) lv[0].@"volatile" = true;
+            if (res and lv.len > 1) lv[0].@"*" = .restrict;
+            t = try s.withLevels(t, lv);
+        }
+        return t;
+    }
+
+    fn bare(c: *CInfo, s: *State, qt: QualType, named: ?[]const u8, at: ?SrcRef) Error!Type {
+        const comp = c.comp.?;
+        switch (qt.type(comp)) {
+            .void => return s.mk(.void),
+            .bool => return s.mk(.bool),
+            .int => |i| return s.mk(switch (i) {
+                // C's char is neither signed char nor unsigned char
+                .char => return c.opaqueType(s, "char", qt),
+                .schar => .schar,
+                .uchar => .uchar,
+                .short => .sshort,
+                .ushort => .ushort,
+                .int => .sint,
+                .uint => .uint,
+                .long => .slong,
+                .ulong => .ulong,
+                .long_long => .slonglong,
+                .ulong_long => .ulonglong,
+                else => return c.no(s, qt, "is no C int type here", at),
+            }),
+            // an enum is its integer type
+            .@"enum" => |e| return if (e.tag) |tag| c.toType(s, tag, null, null, at) else s.mk(.uint),
+            .pointer => |p| {
+                if (p.child.base(comp).type == .func) return c.func(s, p.child, at);
+                return s.ptrTo(try c.toType(s, p.child, null, null, at));
+            },
+            .array => |arr| switch (arr.len) {
+                .fixed, .static => |n| return s.arrOf(n, try c.toType(s, arr.elem, null, null, at)),
+                else => return c.no(s, qt, "has no length", at),
+            },
+            .func => return c.func(s, qt, at),
+            .@"struct", .@"union" => |rec| {
+                const kind = if (qt.type(comp) == .@"struct") "struct " else "union ";
+                const name = if (!rec.isAnonymous(comp))
+                    try std.fmt.allocPrint(s.a, "{s}{s}", .{ kind, rec.name.lookup(comp) })
+                else
+                    named orelse return c.no(s, qt, "has no name C knows it by", at);
+                return c.opaqueType(s, name, qt);
+            },
+            else => return c.no(s, qt, "has no type here", at),
+        }
+    }
+
+    fn func(c: *CInfo, s: *State, qt: QualType, at: ?SrcRef) Error!Type {
+        const f = qt.base(c.comp.?).type.func;
+        if (f.kind != .normal) return c.no(s, qt, "takes any arguments: it has no @fnptr", at);
+        const args = try s.a.alloc(Type, f.params.len);
+        for (f.params, args) |p, *a| a.* = try c.toType(s, p.qt, null, null, at);
+        return s.fnptrOf(args, try c.toType(s, f.return_type, null, null, at));
+    }
+
+    /// @opaqueType(name), which is qt, with its layout when C has one
+    fn opaqueType(c: *CInfo, s: *State, name: []const u8, qt: QualType) Error!Type {
+        const idx = try s.intern(.{ .@"opaque" = name });
+        try c.names.put(s.a, s.types.get(idx).@"opaque", qt);
+        if (qt.sizeofOrNull(c.comp.?)) |size|
+            s.types.setLayout(idx, .{ .size = size, .alignment = @intCast(qt.alignof(c.comp.?)) });
+        return s.mk(idx);
+    }
+
+    fn no(c: *CInfo, s: *State, qt: QualType, why: []const u8, at: ?SrcRef) Error {
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        qt.print(c.comp.?, &w) catch {};
+        return s.fail(at, "C's {s} {s}", .{ w.buffered(), why });
+    }
+
+    fn parse(c: *CInfo, s: *State, at: ?SrcRef) Error!void {
+        const includes = s.includes.items;
+        if (c.tree != null and c.seen == includes.len) return;
+        const a = s.a;
+        const io = s.io;
+        // what the C output starts with: see cgen
+        var src: std.ArrayList(u8) = .empty;
+        try src.appendSlice(a, "#include <string.h>\n#include <stdio.h>\n");
+        for (includes) |inc| {
+            if (inc.len > 0 and (inc[0] == '<' or inc[0] == '"'))
+                try src.print(a, "#include {s}\n", .{inc})
+            else
+                try src.print(a, "#include \"{s}\"\n", .{inc});
+        }
+        const dir = ".zig-cache/cshl-c";
+        const in_path = dir ++ "/ctype.c";
+        const out_path = dir ++ "/ctype.i";
+        const cwd = std.Io.Dir.cwd();
+        cwd.createDirPath(io, dir) catch return s.fail(at, "can't make " ++ dir, .{});
+        cwd.writeFile(io, .{ .sub_path = in_path, .data = src.items }) catch return s.fail(at, "can't write " ++ in_path, .{});
+        // the flags the C output is compiled with: see main
+        const cc = std.process.run(a, io, .{ .argv = &.{ s.zig, "cc", "-std=gnu11", "-w", "-E", "-P", "-o", out_path, in_path } }) catch
+            return s.fail(at, "can't run {s} cc", .{s.zig});
+        if (!cc.term.success()) return s.fail(at, "the @cincludes didn't preprocess:\n{s}", .{cc.stderr});
+
+        const comp = try a.create(aro.Compilation);
+        const diags = try a.create(aro.Diagnostics);
+        diags.* = .{ .output = .ignore };
+        comp.* = aro.Compilation.init(.{ .gpa = a, .arena = a, .io = io, .diagnostics = diags, .environ_map = null }) catch
+            return error.OutOfMemory;
+        const d = try a.create(aro.Driver);
+        d.* = .{ .comp = comp, .diagnostics = diags, .aro_name = "aro" };
+        var macros: std.ArrayList(u8) = .empty;
+        var discard_buf: [256]u8 = undefined;
+        var discarding: std.Io.Writer.Discarding = .init(&discard_buf);
+        // already expanded: no includes
+        _ = d.parseArgs(&discarding.writer, &macros, &.{ "aro", "-std=gnu11", "-nostdinc", out_path }) catch
+            return s.fail(at, "aro didn't take its arguments", .{});
+        if (d.inputs.items.len != 1) return s.fail(at, "aro didn't take its input", .{});
+        const builtin = comp.generateBuiltinMacros(.include_system_defines) catch return s.fail(at, "aro's builtin macros failed", .{});
+        const pp = try a.create(aro.Preprocessor);
+        pp.* = aro.Preprocessor.init(comp, .{ .base_file = d.inputs.items[0].id }) catch return error.OutOfMemory;
+        pp.preprocessSources(.{ .main = d.inputs.items[0], .builtin = builtin }) catch return s.fail(at, "aro couldn't read the @cincludes", .{});
+        const tree = try a.create(aro.Tree);
+        tree.* = aro.Parser.parse(pp) catch return s.fail(at, "aro couldn't parse the @cincludes", .{});
+        c.comp = comp;
+        c.tree = tree;
+        c.seen = includes.len;
+        // what was looked up is looked up again, in the new parse
+        c.names = .empty;
+        c.raws = .empty;
+        c.fields = .empty;
+    }
+};
+
+fn recordName(comp: *const aro.Compilation, qt: QualType) []const u8 {
+    return switch (qt.base(comp).type) {
+        .@"struct", .@"union" => |r| r.name.lookup(comp),
+        .@"enum" => |e| e.name.lookup(comp),
+        else => "",
+    };
+}
+fn kindOf(comp: *const aro.Compilation, qt: QualType) []const u8 {
+    return switch (qt.base(comp).type) {
+        .@"struct" => "struct ",
+        .@"union" => "union ",
+        else => "enum ",
+    };
+}
