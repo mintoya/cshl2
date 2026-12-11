@@ -194,6 +194,11 @@ pub fn construct(self: *State, t: Type, at: ?SrcRef) Error!Val {
     const v = try self.newMem(deref(t));
     if (self.entry(t)) |e| if (e == .@"struct") for (e.@"struct") |m| {
         if (!m.field) continue;
+        if (m.storage) |storage| {
+            @memcpy(v.loc.mem[storage.offset..][0..storage.size], storage.value[0..storage.size]);
+            continue;
+        }
+        if (m.offset != null) continue;
         const f = (try self.member(t, m.name)).?;
         @memcpy(v.loc.mem[f.off..][0..try self.size(m.type)], m.value[0..try self.size(m.type)]);
     };

@@ -62,7 +62,7 @@ const Gen = struct {
         var x = t;
         x.decorators.@"&" = false;
         x.decorators.@"comptime" = false;
-        return @as(u64, @intFromEnum(x.raw)) << 32 | @as(u32, @bitCast(x.decorators));
+        return @as(u64, @backingInt(x.raw)) << 32 | @as(u32, @bitCast(x.decorators));
     }
 
     /// whether pointer t points at something volatile
@@ -135,6 +135,38 @@ const Gen = struct {
                     const bare = try std.fmt.allocPrint(a, "t{d}", .{id});
                     name = try std.fmt.allocPrint(a, "{s}{s}", .{ quals, bare });
                     try g.names.put(a, key(t), name);
+                    // Shared construction storage may expose overlapping
+                    // views. Its C representation must allocate those bytes
+                    // once, rather than allocate a C field for every name.
+                    var sequential: usize = 0;
+                    var sequential_alignment: u16 = 1;
+                    var shared = false;
+                    for (ms) |m| {
+                        if (!m.field or s.isCt(m.type)) continue;
+                        const l = try s.layout(m.type);
+                        sequential_alignment = @max(sequential_alignment, l.alignment);
+                        sequential = std.mem.alignForward(usize, sequential, l.alignment);
+                        if (m.offset) |off| if (off != sequential) {
+                            shared = true;
+                        };
+                        sequential += l.size;
+                    }
+                    const storage_layout = try s.layout(t);
+                    if (sequential_alignment != storage_layout.alignment or
+                        std.mem.alignForward(usize, sequential, sequential_alignment) != storage_layout.size) shared = true;
+                    if (shared) {
+                        // one block of bytes, aligned as C99 can: by a union
+                        // with every type that's viewed in it
+                        var views: List(u8) = .empty;
+                        for (ms, 0..) |m, k| {
+                            if (!m.field or s.isCt(m.type)) continue;
+                            if ((try s.size(m.type)) != 0) try views.print(a, " {s} f{d};", .{ try g.ctype(m.type), k });
+                            if (m.storage) |st| if (st.type) |bt| if (!s.isCt(bt) and (try s.size(bt)) != 0)
+                                try views.print(a, " {s} s{d};", .{ try g.ctype(bt), k });
+                        }
+                        try g.decls.writer.print("struct {s} {{ union {{ unsigned char storage[{d}];{s} }} u; }};\n", .{ bare, storage_layout.size, views.items });
+                        return name;
+                    }
                     var fields: List(u8) = .empty;
                     for (ms, 0..) |m, k| {
                         if (!m.field or s.isCt(m.type)) continue;

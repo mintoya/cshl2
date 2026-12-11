@@ -1,0 +1,7 @@
+// error: extends beyond its backing storage
+@using @import @path "lib/meta.cshl";
+def S = @struct{
+  let byte = 0 as uc;
+  def word = @at((@where byte) as @ptr(ull));
+};
+S

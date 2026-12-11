@@ -1,0 +1,13 @@
+@using @import @path "lib/meta.cshl";
+// a struct's fields are the storage its block makes: a reference to storage
+// from outside stays a reference, and belongs to the type
+let counter = 1 as ii;
+def S = @struct{
+  let own = 2 as ii;
+  def outside = counter;
+};
+comptime_assert(@sizeof(S) == @sizeof(ii));
+S.outside = 5 as ii;
+let s = S();
+s.outside = s.outside + (1 as ii);
+(counter == 6) and (s.own == 2)

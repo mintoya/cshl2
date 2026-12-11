@@ -340,6 +340,17 @@ pub const TypeMap = struct {
         /// a field takes space in every value, with `value` as its default;
         /// anything else belongs to the type, and `value` is the value
         field: bool = true,
+        /// Location in the instance, derived from construction storage.
+        /// Null is the ordinary sequential layout used by synthetic types.
+        offset: ?usize = null,
+        /// Present once per backing allocation, on its first exposed name.
+        storage: ?struct {
+            offset: usize,
+            size: usize,
+            alignment: u16,
+            type: ?Type,
+            value: [*]const u8,
+        } = null,
     };
     pub const Entry = union(enum) {
         @"struct": []const StructMember,
@@ -413,8 +424,13 @@ pub const TypeMap = struct {
         for (members) |m| {
             if (!m.field) continue;
             const l = (try m.type.layout(decors, types));
-            size = std.mem.alignForward(usize, size, l.alignment) + l.size;
+            const off = m.offset orelse std.mem.alignForward(usize, size, l.alignment);
+            size = @max(size, off + l.size);
             alignment = @max(alignment, l.alignment);
+            if (m.storage) |storage| {
+                size = @max(size, storage.offset + storage.size);
+                alignment = @max(alignment, storage.alignment);
+            }
         }
         return .{ .size = std.mem.alignForward(usize, size, alignment), .alignment = alignment };
     }

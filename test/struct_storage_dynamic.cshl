@@ -1,0 +1,11 @@
+// error: a struct member needs a fixed offset in its storage
+@using @import @path "lib/meta.cshl";
+fn [] ii {
+  let index = @c(ull, 1);
+  def S = @struct{
+    let data = @arr[3, ii]();
+    def selected = @get[data, index];
+  };
+  let s = S();
+  s.selected
+}

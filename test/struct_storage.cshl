@@ -1,0 +1,106 @@
+@using @import @path "lib/meta.cshl";
+
+// Names expose construction storage, including typed and interior views.
+def Shared = @struct{
+  let a = 5 as ii;
+  def b = a;
+  def unsigned = @at((@where a) as @ptr(ui));
+};
+comptime_assert(@sizeof(Shared) == @sizeof(ii));
+let ct = Shared();
+ct.b = 9 as ii;
+comptime_assert(ct.a == (9 as ii));
+comptime_assert(ct.unsigned == (9 as ui));
+let ct_copy = ct;
+ct_copy.a = 12 as ii;
+comptime_assert(ct_copy.b == (12 as ii));
+comptime_assert(ct.b == (9 as ii));
+
+def Parts = @struct{
+  let data = @arr[3, ii]();
+  def middle = @get[data, 1];
+};
+comptime_assert(@sizeof(Parts) == 3 * @sizeof(ii));
+
+def Nested = @struct{
+  let part = Shared();
+  def alias = part.b;
+  let tail = 17 as ii;
+};
+comptime_assert(@sizeof(Nested) == 2 * @sizeof(ii));
+
+// Even if only a view is exposed, the backing allocation stays intact.
+def Hidden = @struct{
+  let data = @arr[3, ii]();
+  @get[data, 2] = 91 as ii;
+  def head = @get[data, 0];
+  undef data;
+};
+comptime_assert(@sizeof(Hidden) == 3 * @sizeof(ii));
+
+def Separate = @struct{
+  let a = 5 as ii;
+  let b = a;
+};
+comptime_assert(@sizeof(Separate) == 2 * @sizeof(ii));
+def ByteView = @struct{
+  let word = 0 as ull;
+  def byte = @at((@where word) as @ptr(uc));
+  undef word;
+};
+comptime_assert(@sizeof(ByteView) == @sizeof(ull));
+
+def PointerView = @struct{
+  let pointer = @where("hi");
+  def bits = @at((@where pointer) as @ptr(ull));
+  undef pointer;
+};
+
+fn [] ii {
+  let pv = PointerView();
+  def text = @at(pv.bits as @ptr(@arr[2, uc]));
+  let separate = Separate();
+  separate.b = 8 as ii;
+  let byteview = ByteView();
+  byteview.byte = 7 as uc;
+  let x = Shared();
+  x.b = 21 as ii;
+  let y = x;
+  y.unsigned = 33 as ui;
+  let parts = Parts();
+  parts.middle = 42 as ii;
+  let nested = Nested();
+  nested.alias = 18 as ii;
+
+  // Runtime construction: a and its typed view trace back to one register.
+  let seed = 54 as ii;
+  def Runtime = @struct{
+    let a = seed;
+    def b = a;
+    def unsigned = @at((@where a) as @ptr(ui));
+  };
+  let array_seed = @arr[3, ii]();
+  @get[array_seed, 2] = 83 as ii;
+  def RuntimeParts = @struct{
+    let data = array_seed;
+    def middle = @get[data, 1];
+  };
+  let rp = RuntimeParts();
+  rp.middle = 24 as ii;
+  let hidden = Hidden();
+  def hidden_data = @at((@where hidden.head) as @ptr(@arr[3, ii]));
+  let r = Runtime();
+  r.b = 61 as ii;
+  let rcopy = r;
+  rcopy.unsigned = 72 as ui;
+  if (@get[text, 0] == ch"h") and (@get[text, 1] == ch"i")
+    and (separate.a == 5) and (separate.b == 8) and (byteview.byte == (7 as uc))
+    and (@get[rp.data, 1] == 24) and (@get[rp.data, 2] == 83)
+    and (@get[hidden_data, 2] == 91)
+    and ((@where x.a) == (@where x.b))
+    and (x.a == 21) and (x.b == 21) and (y.a == 33) and (y.b == 33)
+    and (@get[parts.data, 1] == 42)
+    and (nested.part.a == 18) and (nested.tail == 17)
+    and (r.a == 61) and (rcopy.b == 72)
+    and (@sizeof(Runtime) == @sizeof(ii)) (0 as ii, 1 as ii)
+}
