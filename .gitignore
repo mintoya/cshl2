@@ -7,3 +7,4 @@
 *.log
 *chsl.c
 *cshl.c.out
+/AOC/splitter.cshl.c

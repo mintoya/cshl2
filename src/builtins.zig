@@ -442,6 +442,30 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             try f.scope.names.put(self.a, x.id.gets(), null);
             return self.finish(i, try self.voidVal());
         },
+        .c => {
+            if (vs.len == 0) return self.fail(at, "@c takes a type, then its C in parts", .{});
+            const t = try self.typeOf(vs[0], at);
+            const is_type = t.raw == .type and !self.isPtr(t);
+            // the parts in order, all C text: a value is in it as @regname(v)
+            var text: std.ArrayList(u8) = .empty;
+            for (vs[1..]) |v| try text.appendSlice(self.a, cText(self, v) orelse
+                return self.fail(at, "@c's parts are C text, not a {f}: a value goes in as @regname(v)", .{fmt.fmtT(self, State.deref(v.T))}));
+            if (is_type) {
+                // nothing runs, so this is compile time too
+                const ct = (try self.cinfo.lookup(self, text.items, at)) orelse return self.fail(at, "the @cincludes have no type `{s}`", .{text.items});
+                return self.finish(i, try self.typeVal(ct));
+            }
+            const ver = cx orelse return self.fail(at, "@c is C: it only runs at runtime", .{});
+            if (t.raw != .void) try self.checkRuntime(t, at);
+            const d = try self.newReg(ver, t);
+            try self.emit(ver, .{ .c = .{ .d = d, .sring = .{ .len = text.items.len, .ptr = text.items.ptr } } });
+            return self.finish(i, if (t.raw == .void and !self.isPtr(t)) try self.voidVal() else regVal(ver, d, t, false));
+        },
+        .regname => {
+            try want(self, vs, 1, b, at);
+            const r = try self.materialize(cx, vs[0], at);
+            return self.finish(i, try self.strVal(try std.fmt.allocPrint(self.a, "r{d}", .{r})));
+        },
         .cinclude => {
             try want(self, vs, 1, b, at);
             var it: ?*Scope = f.scope;
@@ -495,4 +519,13 @@ pub fn resolvePath(self: *State, dir: []const u8, rel: []const u8) Error![]const
     if (std.fs.path.isAbsolute(dir)) return std.fs.path.resolve(self.a, &.{ dir, rel });
     const cwd = std.process.currentPathAlloc(self.io, self.a) catch return self.fail(null, "can't tell where the compiler runs", .{});
     return std.fs.path.resolve(self.a, &.{ cwd, dir, rel });
+}
+
+/// v's text, when it's a compile-time string
+fn cText(self: *State, v: Val) ?[]const u8 {
+    const t = State.deref(v.T);
+    if (v.loc != .mem or self.isPtr(t)) return null;
+    const e = self.entry(t) orelse return null;
+    if (e != .arr or e.arr.elem.raw != .uchar or self.isPtr(e.arr.elem) or !self.isCt(e.arr.elem)) return null;
+    return v.loc.mem[0..e.arr.len];
 }

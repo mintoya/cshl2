@@ -184,132 +184,8 @@ pub const CompSt = struct { ir_len: usize, regs_len: usize, loops: u32, arg: Ast
 pub const ApplySt = struct { f: Val, items: []const Ast, out: List(Ast) = .empty, k: usize = 1 };
 pub const BargsSt = struct { b: B, args: []const Ast, syntax: u32 = 0, k: usize = 0 };
 pub const MethodSt = struct { name: []const u8, args: []const Ast };
-/// a call through a @fnptr, or @c(T, X): args are what's evaluated first,
-/// for @c T and then the parts of X that are the language's
-pub const CcallSt = struct { args: []const Ast, k: usize = 0, fp: ?Val = null, c: ?Ast = null, collected: bool = false };
-
-/// @c's expression: what's C's is written as it is, what's the language's
-/// is evaluated (collect, in order) and written as its register (write, in
-/// the same order)
-const CParts = struct {
-    s: *State,
-    scope: *Scope,
-    at: ?SrcRef,
-    found: List(Ast) = .empty,
-    text: *List(u8) = undefined,
-    vals: []const Val = &.{},
-    cx: ?*Version = null,
-    k: usize = 0,
-    /// writing an ast the language gave: all of it is C's
-    quoted: bool = false,
-    /// writing a C type: words side by side are one name, `struct stat`
-    type_name: bool = false,
-
-    const ops_c = [_][2][]const u8{
-        .{ "+", "+" },     .{ "-", "-" },     .{ "*", "*" },    .{ "/", "/" },   .{ "%", "%" },
-        .{ "==", "==" },   .{ "!=", "!=" },   .{ "<", "<" },    .{ ">", ">" },   .{ "<=", "<=" },
-        .{ ">=", ">=" },   .{ "and", "&&" },  .{ "or", "||" },  .{ "band", "&" }, .{ "bor", "|" },
-        .{ "bxor", "^" },  .{ "shl", "<<" },  .{ "shr", ">>" }, .{ "=", "=" },
-    };
-    fn cOp(x: Ast) ?[]const u8 {
-        if (x != .id) return null;
-        for (ops_c) |o| if (std.mem.eql(u8, x.id.gets(), o[0])) return o[1];
-        return null;
-    }
-    fn bound(p: *CParts, name: []const u8) bool {
-        if (p.quoted) return false;
-        // a builtin is always the language's
-        if (name.len > 0 and name[0] == '@') return true;
-        const v = State.find(p.scope, name) orelse return false;
-        return v != null;
-    }
-    /// whether x is the language's, evaluated whole
-    fn isOurs(p: *CParts, x: Ast) bool {
-        if (p.quoted) return false;
-        return switch (x) {
-            .id => |r| p.bound(r.gets()),
-            // a quote, and a member of the language's value, are the language's
-            .call => |c| c.len == 2 and State.isId(c[0], "'") or c.len == 3 and State.isId(c[0], ".") and p.isOurs(c[1]) or
-                c.len > 0 and c[0] == .id and cOp(c[0]) == null and
-                !State.isId(c[0], "[]") and !State.isId(c[0], ".") and p.bound(c[0].id.gets()) or
-                (c.len > 0 and c[0] == .call and c[0].call.len > 0 and State.isId(c[0].call[0], ":")),
-            else => false,
-        };
-    }
-    fn collect(p: *CParts, x: Ast) Error!void {
-        if (p.isOurs(x)) return p.found.append(p.s.a, x);
-        if (x != .call) return;
-        const c = x.call;
-        if (c.len == 0) return;
-        if (State.isId(c[0], ".")) return p.collect(c[1]);
-        // a C name called: its arguments; anything else: its parts
-        const from: usize = if (c[0] == .id) 1 else 0;
-        for (c[from..]) |y| try p.collect(y);
-    }
-    fn write(p: *CParts, x: Ast) Error!void {
-        const s = p.s;
-        const t = p.text;
-        if (p.isOurs(x)) {
-            const v = p.vals[p.k];
-            p.k += 1;
-            // an ast is code: written as C, the way to say C's name where
-            // the language has one: ('fopen)(path, mode)
-            const vt = State.deref(v.T);
-            if ((vt.raw == .ast or vt.raw == .inlineast) and !s.isPtr(vt)) {
-                const was = p.quoted;
-                p.quoted = true;
-                defer p.quoted = was;
-                return p.write(State.rd(Ast, v).*);
-            }
-            const r = try s.materialize(p.cx, v, p.at);
-            return t.print(s.a, "r{d}", .{r});
-        }
-        switch (x) {
-            .id, .num => |r| try t.appendSlice(s.a, r.gets()),
-            .str => |r| try t.print(s.a, "\"{s}\"", .{r.gets()}),
-            .nil => return s.fail(p.at, "@c's expression has nothing here", .{}),
-            .call => |c| {
-                if (c.len == 0) return s.fail(p.at, "@c's expression has an empty call", .{});
-                if (State.isId(c[0], "[]")) {
-                    if (c.len != 2) return s.fail(p.at, "@c's expression has a list: in C, ( ) holds one expression", .{});
-                    try t.append(s.a, '(');
-                    try p.write(c[1]);
-                    return t.append(s.a, ')');
-                }
-                if (State.isId(c[0], ".")) {
-                    if (c.len != 3 or c[2] != .id) return s.fail(p.at, "@c's expression has a . without a member name", .{});
-                    try t.append(s.a, '(');
-                    try p.write(c[1]);
-                    return t.print(s.a, ").{s}", .{c[2].id.gets()});
-                }
-                if (cOp(c[0])) |op| {
-                    if (c.len < 3) return s.fail(p.at, "@c's expression has {s} with one side", .{op});
-                    try t.append(s.a, '(');
-                    for (c[1..], 0..) |y, k| {
-                        if (k > 0) try t.print(s.a, " {s} ", .{op});
-                        try p.write(y);
-                    }
-                    return t.append(s.a, ')');
-                }
-                if (p.type_name) {
-                    for (c, 0..) |y, k| {
-                        if (k > 0) try t.append(s.a, ' ');
-                        try p.write(y);
-                    }
-                    return;
-                }
-                // a call: of a C name, or of what C's expression gives
-                try p.write(c[0]);
-                try t.append(s.a, '(');
-                for (c[1..], 0..) |y, k| {
-                    if (k > 0) try t.appendSlice(s.a, ", ");
-                    try p.write(y);
-                }
-                try t.append(s.a, ')');
-            },
-        }
-    }
-};
+/// a call through a @fnptr: args are what's evaluated first
+pub const CcallSt = struct { args: []const Ast, k: usize = 0, fp: Val };
 
 pub const P = union(enum) {
     none,
@@ -1644,11 +1520,6 @@ pub const State = struct {
                 return self.finish(i, try self.fnVal(func.id));
             },
             .@"{}" => return self.startBlock(i, args, true),
-            .c => {
-                if (args.len != 2) return self.fail(at, "@c takes a type and an expression", .{});
-                // T first: what in X is the language's depends on it
-                self.become(i, .ccall, .{ .ccall = try self.new(CcallSt, .{ .args = args[0..1], .c = args[1] }) });
-            },
             .@"struct" => {
                 if (args.len != 1) return self.fail(at, "@struct takes a block", .{});
                 const blk = args[0];
@@ -2364,41 +2235,7 @@ pub const State = struct {
             st.k += 1;
             return self.pushEval(st.args[k], f.scope, f.cx);
         }
-        const vs = self.vals.items[f.base..];
-        if (st.fp) |fp| return self.callFnptr(i, fp, vs, at);
-        const t = try self.typeOf(vs[0], at);
-        if (!st.collected) {
-            st.collected = true;
-            // in a C type every word is C's; else the language's parts
-            // are evaluated next, in order
-            if (!(t.raw == .type and !self.isPtr(t))) {
-                var parts: CParts = .{ .s = self, .scope = f.scope, .at = at };
-                try parts.collect(st.c.?);
-                if (parts.found.items.len > 0) {
-                    const all = try self.a.alloc(Ast, parts.found.items.len + 1);
-                    all[0] = st.args[0];
-                    @memcpy(all[1..], parts.found.items);
-                    st.args = all;
-                    return self.stCcall(i);
-                }
-            }
-        }
-        if (t.raw == .type and !self.isPtr(t)) {
-            // a C type: nothing runs, so this is compile time too
-            var text: List(u8) = .empty;
-            var parts: CParts = .{ .s = self, .scope = f.scope, .text = &text, .vals = vs[1..], .cx = f.cx, .at = at, .quoted = true, .type_name = true };
-            try parts.write(st.c.?);
-            const ct = (try self.cinfo.lookup(self, text.items, at)) orelse return self.fail(at, "the @cincludes have no type `{s}`", .{text.items});
-            return self.finish(i, try self.typeVal(ct));
-        }
-        const ver = f.cx orelse return self.fail(at, "@c is C: it only runs at runtime", .{});
-        if (t.raw != .void) try self.checkRuntime(t, at);
-        var text: List(u8) = .empty;
-        var parts: CParts = .{ .s = self, .scope = f.scope, .text = &text, .vals = vs[1..], .cx = f.cx, .at = at };
-        try parts.write(st.c.?);
-        const d = try self.newReg(ver, t);
-        try self.emit(ver, .{ .c = .{ .d = d, .sring = .{ .len = text.items.len, .ptr = text.items.ptr } } });
-        return self.finish(i, if (t.raw == .void and !self.isPtr(t)) try self.voidVal() else regVal(ver, d, t, false));
+        return self.callFnptr(i, st.fp, self.vals.items[f.base..], at);
     }
 
     pub fn callFnptr(self: *State, i: usize, fp: Val, vs: []const Val, at: ?SrcRef) Error!void {

@@ -18,20 +18,33 @@ def argslice =~ fn (
   ptr = args,
 ];
 
-def dr =~ fn [i as @refT(any)] any @where(i);
 fn  [n as ii, s as @ptr@ptr@uchar()] ii {
   def alloc = stdAllocator();
+  let fr = file.Reader.init(file.stdin());
   tries(void){
-    let it = freaditerator().init(file.stdin(),slice(uc).array @where @arr[1024,uc]());
-    let flat = flatmap(it,un(y) y:iterate());
+    let stdout = file.Writer.init(file.stdout()):writer();
+
     let curr_list = list(uc)();
-
     defer curr_list:deinit(alloc);
-    let stdout = io.FileWriter.init(file.stdout());
-    def out = stdout:writer();
 
-    @c(ii,printf("%p\n",@where it));
-    @c(ii,printf("%p\n",flat.parent));
-    // try flat.parent.err;
+    let it =~ slice(uc).array @where @arr[1024,uc]()
+    |> fr:reader():iterate(_);
+
+    def chunkoff =~ cl [stdout] (curr_list as @typeof(curr_list)) void {
+      stdout:write(curr_list:view());
+      stdout:write("\n");
+      curr_list.len = 0;
+    };
+
+    flatmap(it,un(y) y:iterate()) 
+    |> each{
+      curr_list:append(alloc,_);
+      if curr_list:view():last() == ch"\n"
+        chunkoff(curr_list);
+    };
+    chunkoff(curr_list);
+    stdout:flush();
+
+    try it.err;
   } |> ifas(ii) _:is(err_t) (1,0)
 }

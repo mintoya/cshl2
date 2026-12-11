@@ -82,13 +82,10 @@ pub fn main(init: std.process.Init) !void {
     const argv = try arena.alloc([]const u8, files.len);
     argv[0] = exe;
     @memcpy(argv[1..], files[1..]);
-    const run = try std.process.run(arena, init.io, .{ .argv = argv });
-    var buf: [4096]u8 = undefined;
-    var out = std.Io.File.stdout().writer(init.io, &buf);
-    try out.interface.writeAll(run.stdout);
-    try out.interface.flush();
-    std.debug.print("{s}", .{run.stderr});
-    std.process.exit(switch (run.term) {
+    // the program's: it reads, writes and errs where ccshl does
+    var child = try std.process.spawn(init.io, .{ .argv = argv });
+    const term = try child.wait(init.io);
+    std.process.exit(switch (term) {
         .exited => |c| c,
         else => 1,
     });

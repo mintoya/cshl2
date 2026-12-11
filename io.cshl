@@ -16,13 +16,13 @@ def FILE = @opaqueType("FILE");
 def cchar = @opaqueType("char");
 def FILEPTR = @ptr(FILE);
 def fwrite_raw =~ fn [file as FILEPTR,buffer as slice(uc)] ull
-  @c(ull, ('fwrite)(buffer.ptr, @sizeof(uc) as ull, buffer.len, file));
+  @c(ull, "fwrite(", @regname(buffer.ptr), ", ", @regname(@sizeof(uc) as ull), ", ", @regname(buffer.len), ", ", @regname(file), ")");
 def fread_raw =~ fn [file as FILEPTR,buffer as slice(uc)] ull
-  @c(ull, ('fread)(buffer.ptr, @sizeof(uc) as ull, buffer.len, file));
+  @c(ull, "fread(", @regname(buffer.ptr), ", ", @regname(@sizeof(uc) as ull), ", ", @regname(buffer.len), ", ", @regname(file), ")");
 def fread =~ fn [file as FILEPTR,buffer as slice(uc)] !ull {
-  @c(void, clearerr(file));
+  @c(void, "clearerr(", @regname(file), ")");
   def n = fread_raw(file,buffer);
-  if @c(ii, ferror(file)) != 0 (
+  if @c(ii, "ferror(", @regname(file), ")") != 0 (
     (!ull).of ioErrors.io as err_t,
     (!ull).of n)
 };
@@ -55,13 +55,13 @@ def fopen =~ fn [filename as @ptr(uc),mode as filemode] !FILEPTR {
       (@where "rb+\0") as @ptr(uc),
   ];
   // this fopen is the name here: C's is quoted
-  def result = @c(FILEPTR, ('fopen)(filename as @ptr(cchar), mode as @ptr(cchar)));
+  def result = @c(FILEPTR, "fopen(", @regname(filename as @ptr(cchar)), ", ", @regname(mode as @ptr(cchar)), ")");
   if (result as ull) == 0 (
     @returntype().of ioErrors.open as err_t,
     @returntype().of result)
 };
 def fclose =~ fn [ptr as FILEPTR] !void {
-  def r = @c(ii, ('fclose)(ptr));
+  def r = @c(ii, "fclose(", @regname(ptr), ")");
   if r != 0 (
     @returntype().of ioErrors.close as err_t,
     @returntype().of {})
@@ -139,17 +139,48 @@ def io = @struct{
     };
     // def flush =~ fn [self as Self] !void {
     // };
+    // reads into buf over and over: each item is what one read gave
+    def iterator = @struct{
+      def item = slice(uc);
+      let err = (err_t or void).of{};
+      let buf = slice(uc)();
+      let v = @ptr(ReaderV)();
+    };
+    Iterable[iterator] = @struct{
+      def next =~ fn [self as @refT(iterator)] ?slice(uc) {
+        def r = (@at self.v).f(self.v,self.buf,false);
+        if r:is(err_t) ({
+            self.err = (err_t or void).of(r:get(err_t));
+            @returntype().of null },
+          ifas(@returntype()) r:get(ull) == (0 as ull) (
+            null, self.buf:sub(0,r:get(ull)))
+        )
+      };
+    };
+    def iterate =~ fn [self as Self, buf as slice(uc)] iterator {
+      let res = iterator();
+      res.buf = buf;
+      res.v = self.v;
+      res
+    };
   };
+};
+
+// files: a FILE behind io's writer and reader
+def file = @struct{
+  def stdout =~ fn [] FILEPTR ~ @c(FILEPTR, "stdout");
+  def stdin  =~ fn [] FILEPTR ~ @c(FILEPTR, "stdin");
+  def stderr =~ fn [] FILEPTR ~ @c(FILEPTR, "stderr");
   // a WriterV over a FILE: base first, so f's pointer is the whole thing
-  def FileWriter = @struct{
-    let base = WriterV();
+  def Writer = @struct{
+    let base = io.WriterV();
     let file = FILEPTR();
     def Self = @this();
-    def W = writer;
-    def f =~ fn [p as @ptr(WriterV), msg as slice(const uc), flush as bool] !void {
+    def W = io.writer;
+    def f =~ fn [p as @ptr(io.WriterV), msg as slice(const uc), flush as bool] !void {
       def self = @at(p as @ptr(Self));
       if flush (
-        if @c(ii, fflush(self.file)) != 0 (
+        if @c(ii, "fflush(", @regname(self.file), ")") != 0 (
           (!void).of ioErrors.io as err_t,
           (!void).of {}),
         {
@@ -167,12 +198,12 @@ def io = @struct{
       cons(W) [v = @where(self.base),];
   };
   // a ReaderV over a FILE: f gives how many bytes it read, 0 at the end
-  def FileReader = @struct{
-    let base = ReaderV();
+  def Reader = @struct{
+    let base = io.ReaderV();
     let file = FILEPTR();
     def Self = @this();
-    def R = reader;
-    def f =~ fn [p as @ptr(ReaderV), buff as slice(uc), flush as bool] !ull {
+    def R = io.reader;
+    def f =~ fn [p as @ptr(io.ReaderV), buff as slice(uc), flush as bool] !ull {
       def self = @at(p as @ptr(Self));
       fread(self.file, buff)
     };
@@ -189,6 +220,7 @@ def io = @struct{
 @struct {
   def carry = carry;
   def io = io;
+  def file = file;
   def fwrite = fwrite;
   def fread = fread;
   def filemodes = filemodes;
@@ -197,34 +229,6 @@ def io = @struct{
   def fclose = fclose;
   def FILEPTR = FILEPTR;
   def cchar = cchar;
-  def freaditerator = {
-    def rT = @struct{
-      def item = slice(uc);
-      let err = (err_t or void).of{};
-      let buf = slice(uc)();
-      let file = FILEPTR();
-      def init =~ fn [file as FILEPTR, buff as slice(uc)] @this() {
-        let res = @this()();
-        res.buf = buff;
-        res.file = file;
-        res
-      };
-    };
-    Iterable[rT] = @struct{
-      def next =~ fn [self as @refT(rT)] ?slice(uc) {
-        def r = fread(self.file,self.buf);
-        if r:is(err_t) ({
-            self.err = (err_t or void).of(r:get(err_t));
-            @returntype().of null },
-          if r:get(ull) == (0 as ull) (
-            @returntype().of null,
-            @returntype().of self.buf:sub(0,r:get(ull)),
-          )
-        )
-      };
-    };
-    rT
-  };
   def lineiterator =~ fn [delim as @comptime(uc)] type {
     @using @import @path "test/lib/alloc.cshl";
     @using @import @path "test/lib/list.cshl";

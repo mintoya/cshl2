@@ -6,10 +6,10 @@
 @cinclude @path "qsor.c";
 @cinclude "stdio.h";
 
-def qsort_t = @c(type, qsort_t);
+def qsort_t = @c(type, "qsort_t");
 
 fn [] ii {
-  def qsort = @c(qsort_t,qsort);
+  def qsort = @c(qsort_t, "qsort");
   let alloc = stdAllocator();
   let l = list(uc)();
   defer l:deinit(alloc);
@@ -20,20 +20,20 @@ fn [] ii {
   l:append(alloc,ch"1");
 
 
-  let printall =~ cl [l] () void (l:view():iterate() |> each @c(ii,printf("%c\n",_)));
+  let printall =~ cl [l] () void (l:view():iterate() |> each @c(ii, "printf(\"%c\\n\", ", @regname(_), ")"));
   printall();
   let isortfn =~ fn 
     [ipa as (@ptr const void),ipb as (@ptr const void)] 
     ii ~ @at(ipa as @ptr(uc)) <=> @at(ipb as @ptr(uc))
     ;
-  @c(ii,printf("should be sorted now\n"));
+  @c(ii, "printf(\"should be sorted now\\n\")");
   qsort(l.items.ptr,l.len,@sizeof(uc),isortfn as @fieldtype[qsort_t,3]);
   printall();
   isortfn =~ fn 
     [ipa as (@ptr const void),ipb as (@ptr const void)] 
     ii ~ @at(ipa as @ptr(uc)) <=> @at(ipb as @ptr(uc)) |> _ * (0-1)
     ;
-  @c(ii,printf("sorted backwards now\n"));
+  @c(ii, "printf(\"sorted backwards now\\n\")");
   qsort(l.items.ptr,l.len,@sizeof(uc),isortfn as @fieldtype[qsort_t,3]);
   printall();
 

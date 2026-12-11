@@ -168,12 +168,12 @@ def flatmap =~ fn [iter as @refT(any),f as any] any {
       loop {
         let break = false;
         if self.started == false ({
-          def ns = firstnext(self.parent);
+          def ns = firstnext(@at self.parent);
           if ns:is(null_t) ({
             break = true;
           },{
             self.started = true;
-            self.child = self.yiter(ns:get(self.parent.item));
+            self.child = self.yiter(ns:get((@at self.parent).item));
           });
         });
         if break (null,{
@@ -239,7 +239,6 @@ def lfold =~ fn (iter as any, start as any, folder as any) any {
   def filter = filter;
   def until = until;
   def lfold = lfold;
-
 
   def map_ = map_;
   def filter_ = filter_;

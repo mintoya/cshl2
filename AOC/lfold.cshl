@@ -21,9 +21,9 @@ def argslice =~ fn (
 
 fn [nargs as ii, args as @ptr@ptr(uc)] ii {
   def args = argslice(nargs,args);
-  let out = io.FileWriter.init(file.stdout()):writer();
-  let err = io.FileWriter.init(file.stderr()):writer();
-  let inp = io.FileReader.init(file.stdin()):reader();
+  let out = file.Writer.init(file.stdout()):writer();
+  let err = file.Writer.init(file.stderr()):writer();
+  let inp = file.Reader.init(file.stdin()):reader();
   tries(void){
     def alloc = stdAllocator();
 
@@ -39,7 +39,7 @@ fn [nargs as ii, args as @ptr@ptr(uc)] ii {
 
     let log =~ try fopen(filename, filemodes.append);
     defer fclose(log);
-    let logio = io.FileWriter.init(log):writer();
+    let logio = file.Writer.init(log):writer();
     undef log;
     try logio:write("said hello to:\t");
     try logio:write(buffer);

@@ -42,9 +42,8 @@
         
       };
       def cpym =~ fn [self as @refT(Self), other as Self] void 
-        @c(@unqualified(@typeof(self.ptr)), __builtin_memmove(self.ptr, other.ptr, min(other:size(),self:size())));
-      // its items in order, in place, by cmp(a, b): below 0 when a goes
-      // before b, as omap's. quicksort, the last item the pivot
+        @c(@unqualified(@typeof(self.ptr)), "__builtin_memmove(", @regname(self.ptr), ", ", @regname(other.ptr), ", ", @regname(min(other:size(),self:size())), ")");
+      def last =~ fn [self as Self] T self:get(self.len - 1);
       def sort =~ fn [self as @refT(Self), cmp as any] void {
         if self.len > (1 as ull) ({
           def last = self.len - (1 as ull);

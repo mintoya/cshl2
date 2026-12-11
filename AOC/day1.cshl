@@ -11,7 +11,7 @@
 
 fn [] ii ~ {
   def alloc = stdAllocator();
-  let stdout = io.FileWriter.init(file.stdout());
+  let stdout = file.Writer.init(file.stdout());
   def out = stdout:writer();
   def filename =~ (@where "day1.txt\0") as @ptr(uc);
   tries(void){
@@ -67,8 +67,8 @@ fn [] ii ~ {
 
     try out:write("bye world\n");
   } |> orelse {
-    file.error(_:get(err_t));
-    @c(void, exit(1 as uc));
+    printerror(_:get(err_t));
+    @c(void, "exit(1)");
   };
   0 as ii
 }

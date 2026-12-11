@@ -49,14 +49,14 @@ def Allocator = @struct{
 
 // the C allocator: keeps nothing
 def std_fn =~ fn [self as @refT(Allocator_inner), from as ull, to as ull, p as voidp] voidp {
-  if from == (0 as ull) (@c(voidp, malloc(to)),
-  if to == (0 as ull) ({ @c(void, free(p)); voidp() },
-  @c(voidp, realloc(p, to))))
+  if from == (0 as ull) (@c(voidp, "malloc(", @regname(to), ")"),
+  if to == (0 as ull) ({ @c(void, "free(", @regname(p), ")"); voidp() },
+  @c(voidp, "realloc(", @regname(p), ", ", @regname(to), ")")))
 };
 // its inner comes from C, as every other allocator's comes from the one
 // backing it
 def stdAllocator =~ fn [] Allocator {
-  let inner = @c(voidp, malloc(@sizeof(Allocator_inner) as ull)) as @ptr(Allocator_inner);
+  let inner = @c(voidp, "malloc(", @regname(@sizeof(Allocator_inner) as ull), ")") as @ptr(Allocator_inner);
   (@at inner).call = std_fn as @unqualified(@typeof((@at inner).call));
   let r = Allocator();
   r.call = inner;

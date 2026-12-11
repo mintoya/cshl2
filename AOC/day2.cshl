@@ -23,7 +23,8 @@ fn [] ii {
     let next = 0 as ull;
 
     def pat =~ slice(uc).array @where"roygbv";
-    def it = freaditerator.init(handle,slice(uc).array @where @arr[1024,uc]());
+    let fr = file.Reader.init(handle);
+    def it = fr:reader():iterate(slice(uc).array @where @arr[1024,uc]());
     it |> each ~ _:iterate() |> filter_ in[](_) _ != ch"\n"  |> each {
       def goal = _;
       forever()
@@ -33,14 +34,14 @@ fn [] ii {
       postinc(next,1);
     };
 
-    let stdout = io.FileWriter.init(file.stdout());
+    let stdout = file.Writer.init(file.stdout());
     def out = stdout:writer();
     try formatint(out,next - 1);
     try out:write("\n");
     try it.err;
   } |> if _:is(err_t) {
-    file.error(_:get(err_t));
-    @c(void, exit(1 as uc));
+    printerror(_:get(err_t));
+    @c(void, "exit(1)");
   };
   0
 }
