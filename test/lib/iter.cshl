@@ -71,7 +71,7 @@ def mapped =~ fn [I as type, F as type] type {
 };
 def map =~ fn [it as @refT(any), f as any] any {
   def c = as_callable(f);
-  let r = mapped(@typeof(it), @typeof(c))();
+  let r = mapped(@unqualified(@typeof(it)), @typeof(c))();
   r.inner = @where(it);
   r.f = c;
   r
@@ -103,7 +103,7 @@ def filtered =~ fn [I as type, F as type] type {
 };
 def filter =~ fn [it as @refT(any), f as any] any {
   def c = as_callable(f);
-  let r = filtered(@typeof(it), @typeof(c))();
+  let r = filtered(@unqualified(@typeof(it)), @typeof(c))();
   r.inner = @where(it);
   r.f = c;
   r
@@ -137,23 +137,23 @@ def untilled =~ fn [I as type, F as type] type {
 };
 def until =~ fn [it as @refT(any), f as any] any {
   def c = as_callable(f);
-  let r = untilled(@typeof(it), @typeof(c))();
+  let r = untilled(@unqualified(@typeof(it)), @typeof(c))();
   r.inner = @where(it);
   r.f = c;
   r
 };
 def until_ =~ fn [a as ast] inline '{ until(_, `a) };
 
-def flatmap =~ fn [iter as any,f as any] any {
+def flatmap =~ fn [iter as @refT(any),f as any] any {
   def yiter = as_callable(f);
   def inner_state =~ @typeof yiter iter.item();
   def innermost_type = inner_state.item;
-  def firstnext = Iterable[@typeof iter].next;
+  def firstnext = Iterable[@unqualified(@typeof iter)].next;
   def nextnext  = Iterable[inner_state].next;
 
   def rT = @struct{
     def item = innermost_type;
-    let parent = @typeof(iter)();
+    let parent = (@ptr@typeof(iter))();
     let child  = inner_state();
     let started = false as bool;
     let yiter = @zero(@typeof(yiter));
@@ -186,7 +186,7 @@ def flatmap =~ fn [iter as any,f as any] any {
     };
   };
   let it = rT();
-  it.parent = iter;
+  it.parent =~ @where iter;
   it.yiter = yiter;
   it
 };
@@ -198,10 +198,10 @@ def each =~ fn [a as ast] inline {
   '{
     let `iter = (_);
     loop {
-      def `item = Iterable[@typeof(`iter)].next(`iter);
+      def `item = Iterable[@unqualified(@typeof(`iter))].next(`iter);
       if (`item):is(@typeof(null)) ({}, {
         def `r =~
-          narrow(`item, @typeof(`iter).item)
+          narrow(`item, @unqualified(@typeof(`iter)).item)
           |> `a;
         @repeat();
       });

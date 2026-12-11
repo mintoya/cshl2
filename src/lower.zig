@@ -1534,6 +1534,7 @@ pub const State = struct {
             },
             .type => {
                 const T = try self.typeOf(callee, at);
+                if (T.decorators.@"&") return self.fail(at, "a reference can't be constructed", .{});
                 if (args.len != 0) return self.fail(at, "constructing a {f} takes no arguments", .{fmt.fmtT(self, T)});
                 if (!self.isPtr(T)) if (self.rt_structs.get(T.raw)) |src| if (!self.building.contains(T.raw)) {
                     // its runtime fields are made here: its block runs again
@@ -2043,7 +2044,7 @@ pub const State = struct {
                     ver.body().ir.items.len = st.ir_len;
                     ver.body().regs.items.len = st.regs_len;
                 }
-                if (st.typeof) return self.finish(i, try self.typeVal(deref(v.T)));
+                if (st.typeof) return self.finish(i, try self.typeVal(v.T));
                 return self.finish(i, try self.ctBoolVal(true));
             },
         }
@@ -2094,7 +2095,7 @@ pub const State = struct {
         if (m.m.field) {
             // x:f(args), f a function pointer x holds: f(x, args), as C's
             // x->f(x, args)
-            const fp = try ops.memberOf(self, f.cx, recv, t, m, at);
+            const fp = try ops.memberOf(self, f.cx, recv, m, at);
             if (self.entry(deref(fp.T))) |e| if (e == .fnptr) {
                 try self.vals.append(self.a, recv);
                 self.become(i, .ccall, .{ .ccall = try self.new(CcallSt, .{ .args = st.args, .fp = fp }) });

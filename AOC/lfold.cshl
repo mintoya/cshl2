@@ -19,32 +19,6 @@ def argslice =~ fn (
 ];
 
 
-// def as_sig =~ fn [f as ast, args as ast] inline {
-//   def int_as_id =~ fn [c as comptime(ull)] ast {
-//     (@where c) as @ptr@arr[@sizeof(typeof c),uc]
-//     |> @id(@at _)
-//   };
-//   def argpart = @get[args,0];
-//   def retpart = @get[args,1];
-//   def fi = 0 as comptime(ull);
-//   def si = 0 as comptime(ull);
-//   '{
-//     cl 
-//       [`f]
-//       [..`@apply(un(_) '(\`int_as_id(postinc(fi,1)) as \`_), argpart)]
-//       `retpart
-//       {
-//         (`f)(..`@apply(un(_)'(\`int_as_id(postinc(si,1))), argpart))
-//       }
-//   }
-// };
-// incomplete, it would havee to use a generic closure that has a defined runtime callable 
-// let someint = 5 as ii;
-// let iident = ~ in[someint](_)_ 
-// |> as_sig(_,(ii)ii)
-// ; // in
-// iident(5 as ii);
-
 fn [nargs as ii, args as @ptr@ptr(uc)] ii {
   def args = argslice(nargs,args);
   let out = io.FileWriter.init(file.stdout()):writer();

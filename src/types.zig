@@ -107,7 +107,6 @@ pub const BuiltinTypes = enum(u8) {
     yield,
     where, // (V) take address of V
     at, // (V) make a pointer to a referance to ti's pointee
-    alloca, // (T) storage for a T, zeroed: at runtime in runtime code; gives a pointer
     alloc, // (T) compile time storage for a T, zeroed; gives a pointer
     free, // (P) frees what @alloc gave
     zero,
@@ -121,7 +120,7 @@ pub const BuiltinTypes = enum(u8) {
     compileerror, // (str) generate compiel error who's content is str
     compiles, // (B) check if what's passed in
     log,
-    typeof,
+    typeof, // exact expression type, including qualifiers; use unqualified to strip them
     sizeof,
     alignof,
     offsetof,
@@ -148,7 +147,6 @@ pub const BuiltinTypes = enum(u8) {
     unbind,
     path,
     cinclude,
-    regname, // (V) the name of the register holding V in the C output, as a compile-time string, for building @cexpr text; a compile-time V is put in a register first. only means something in the function version it was taken in
     c, // (T, X) the expression X as C, giving a T (@void() for a statement): a name the language has bound is its value, any other name is C's; operators are C's; a call to a C name is a C call, a call to anything bound is the language's and its value goes in; an ast the language gives is C text, so ('name) is C's name where the language has one. runtime only, but for T a type: then X is a C type (struct stat, size_t, unsigned long), with the @cincludes so far, and a struct or union is @opaqueType of its C name
     @"+",
     @"-",

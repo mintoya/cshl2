@@ -19,7 +19,7 @@ def Allocator = @struct{
   ] slice(T) {
     let r = slice(T)();
     if length == (0 as ull) ({}, {
-      r.ptr = self:raw(0 as ull, length * @sizeof(T), voidp()) as @typeof(r.ptr);
+      r.ptr = self:raw(0 as ull, length * @sizeof(T), voidp()) as @unqualified(@typeof(r.ptr));
       r.len = length;
     });
     r
@@ -34,7 +34,7 @@ def Allocator = @struct{
     def size = @sizeof(@typeof(ptr).iterator.item);
     // nothing to nothing isn't a call
     if (ptr.len == (0 as ull)) and (length == (0 as ull)) ({}, {
-      ptr.ptr = self:raw(ptr.len * size, length * size, ptr.ptr as voidp) as @typeof(ptr.ptr);
+      ptr.ptr = self:raw(ptr.len * size, length * size, ptr.ptr as voidp) as @unqualified(@typeof(ptr.ptr));
       ptr.len = length;
     });
   };
@@ -57,7 +57,7 @@ def std_fn =~ fn [self as @refT(Allocator_inner), from as ull, to as ull, p as v
 // backing it
 def stdAllocator =~ fn [] Allocator {
   let inner = @c(voidp, malloc(@sizeof(Allocator_inner) as ull)) as @ptr(Allocator_inner);
-  (@at inner).call = std_fn as @typeof((@at inner).call);
+  (@at inner).call = std_fn as @unqualified(@typeof((@at inner).call));
   let r = Allocator();
   r.call = inner;
   r
@@ -73,7 +73,7 @@ def comptime_alloc =~ fn [] any {
     ] volatile(comptime(slice(T))) {
       let r = comptime(slice(T))();
       if length == (0 as ull) ({}, {
-        r.ptr = @alloc(@arr[length, T]) as @typeof(r.ptr);
+        r.ptr = @alloc(@arr[length, T]) as @unqualified(@typeof(r.ptr));
         r.len = length;
       });
       r
@@ -88,7 +88,7 @@ def comptime_alloc =~ fn [] any {
       if (ptr.len == (0 as ull)) and (length == (0 as ull)) ({}, {
         let next = comptime(slice(T))();
         if length == (0 as ull) ({}, {
-          next.ptr = @alloc(@arr[length, T]) as @typeof(next.ptr);
+          next.ptr = @alloc(@arr[length, T]) as @unqualified(@typeof(next.ptr));
           next.len = length;
           let i = 0 as comptime(ull);
           loop if (i < length) and (i < ptr.len) {

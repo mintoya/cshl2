@@ -16,8 +16,7 @@ def sum =~ fn [M as any] type {
   // as big as the biggest member, aligned as the strictest
   let size = 0;
   let align = 1;
-  // a copy: let names the storage it's given, and uc's isn't ours
-  let A = uc as type;
+  let A = uc;
   let i = 0;
   @loop @if[i < @len(M), {
     def t = @get[M, i];

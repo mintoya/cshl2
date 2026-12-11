@@ -1,0 +1,37 @@
+@using @import @path "../test/lib/meta.cshl";
+@using @import @path "../test/lib/omap.cshl";
+@using @import @path "../test/lib/slice.cshl";
+@using @import @path "../test/lib/list.cshl";
+@using @import @path "../test/lib/iter.cshl";
+@using @import @path "../test/lib/alloc.cshl";
+@using @import @path "../io.cshl";
+@using @import @path "../test/lib/errors.cshl";
+@using @import @path "../test/lib/sentinel.cshl";
+@using @import @path "lib.cshl";
+
+def cstr =~ sentinel@zero(comptime uc);
+def argslice =~ fn (
+  nargs as ii,
+  args as @ptr@ptr(uc)
+) slice(cstr) cons(@returntype()) [
+  len = nargs,
+  ptr = args,
+];
+
+def dr =~ fn [i as @refT(any)] any @where(i);
+fn  [n as ii, s as @ptr@ptr@uchar()] ii {
+  def alloc = stdAllocator();
+  tries(void){
+    let it = freaditerator().init(file.stdin(),slice(uc).array @where @arr[1024,uc]());
+    let flat = flatmap(it,un(y) y:iterate());
+    let curr_list = list(uc)();
+
+    defer curr_list:deinit(alloc);
+    let stdout = io.FileWriter.init(file.stdout());
+    def out = stdout:writer();
+
+    @c(ii,printf("%p\n",@where it));
+    @c(ii,printf("%p\n",flat.parent));
+    // try flat.parent.err;
+  } |> ifas(ii) _:is(err_t) (1,0)
+}

@@ -95,9 +95,9 @@
             def st = @get[a,2];
             def piece = @get[a,1];
             '{
-              def _cons_currrent_type_ = @typeof(
+              def _cons_currrent_type_ = @unqualified(@typeof(
                 (\`r).(\`piece)
-              );
+              ));
               (\`r).(\`piece) = (\`st) as _cons_currrent_type_;
             }
           },

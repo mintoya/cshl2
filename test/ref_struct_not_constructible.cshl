@@ -1,0 +1,8 @@
+// error: a reference can't be constructed
+@using @import @path "lib/meta.cshl";
+fn [] ii {
+  let value = 1 as ii;
+  def Box = @struct{ let item = value; };
+  let box = @refT(Box)();
+  box.item
+}

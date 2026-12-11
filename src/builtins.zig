@@ -225,13 +225,9 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             try want(self, vs, 1, b, at);
             return self.finish(i, try ops.atPtr(self, cx, vs[0], at));
         },
-        .alloca, .alloc => {
+        .alloc => {
             try want(self, vs, 1, b, at);
             const t = try self.typeOf(vs[0], at);
-            if (b == .alloca and cx != null and !self.isCt(t) and f.scope.kind != .structure) {
-                const z = try self.newMem(t);
-                return self.finish(i, try ops.where(self, cx, z, false, at));
-            }
             const z = try self.newMem(t);
             return self.finish(i, try self.of(try self.ptrTo(t), usize, @intFromPtr(z.loc.mem)));
         },
@@ -348,7 +344,7 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             switch (b) {
                 .fieldname => return self.finish(i, try self.strVal(m.m.name)),
                 .fieldtype => return self.finish(i, try self.typeVal(m.T)),
-                else => return self.finish(i, try ops.memberOf(self, cx, if (isType) null else vs[0], t, m, at)),
+                else => return self.finish(i, try ops.memberOf(self, cx, if (isType) null else vs[0], m, at)),
             }
         },
         .isptr, .isarray, .isstruct, .isfnptr, .isreferance, .isconst, .isvolatile, .isrestrict, .iscomptime => {
@@ -453,11 +449,6 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             try self.includes.append(self.a, try self.a.dupe(u8, try self.strOf(cx, vs[0], at)));
             return self.finish(i, try self.voidVal());
         },
-        .regname => {
-            try want(self, vs, 1, b, at);
-            const r = try self.materialize(cx, vs[0], at);
-            return self.finish(i, try self.strVal(try std.fmt.allocPrint(self.a, "r{d}", .{r})));
-        },
         .@"." => {
             try want(self, vs, 2, b, at);
             const x = memberName(try self.astOf(vs[1], at));
@@ -470,7 +461,7 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             if (x != .id) return self.fail(at, "expected a member name, got {f}", .{x});
             const t = deref(vs[0].T);
             const m = (try self.member(t, x.id.gets())) orelse return self.fail(at, "{f} has no member {s}", .{ fmt.fmtT(self, t), x.id.gets() });
-            return self.finish(i, try ops.memberOf(self, cx, null, t, m, at));
+            return self.finish(i, try ops.memberOf(self, cx, null, m, at));
         },
         .as => {
             try want(self, vs, 2, b, at);

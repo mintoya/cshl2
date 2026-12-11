@@ -1,0 +1,23 @@
+// typeof preserves qualifiers; unqualified explicitly removes them.
+@using @import @path "lib/meta.cshl";
+let x = 3 as ii;
+comptime_assert(@typeof(x) == @refT(ii));
+comptime_assert(@unqualified(@typeof(x)) == ii);
+comptime_assert(@isreferance(@typeof(x)));
+comptime_assert(@compiles(@refT(@typeof(x))) == false);
+def qualified = @zero(@const(@volatile(@comptime(ii))));
+comptime_assert(@isconst(@typeof(qualified)));
+comptime_assert(@isvolatile(@typeof(qualified)));
+comptime_assert(@iscomptime(@typeof(qualified)));
+comptime_assert(@unqualified(@typeof(qualified)) == ii);
+def Box = @struct{ let value = 0 as ii; };
+let box = Box();
+comptime_assert(@typeof(box.value) == @refT(ii));
+def ref_identity =~ fn [v as @refT(ii)] @refT(ii) v;
+comptime_assert(@typeof(ref_identity(x)) == @refT(ii));
+comptime_assert(@unqualified(@typeof(ref_identity(x))) == ii);
+(fn [v as @refT(ii)] bool {
+  comptime_assert(@typeof(v) == @refT(ii));
+  comptime_assert(@unqualified(@typeof(v)) == ii);
+  true
+})(x)

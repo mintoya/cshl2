@@ -150,11 +150,10 @@ pub fn get(self: *State, cx: ?*Version, x: Val, idx: Val, at: ?SrcRef) Error!Val
     return regVal(ver, d, rt, true);
 }
 
-pub fn memberOf(self: *State, cx: ?*Version, v: ?Val, t: Type, m: Field, at: ?SrcRef) Error!Val {
+pub fn memberOf(self: *State, cx: ?*Version, v: ?Val, m: Field, at: ?SrcRef) Error!Val {
     const value_ = Val{ .T = m.T, .loc = .{ .mem = @constCast(m.m.value) } };
     if (!m.m.field) return value_;
     const x = v orelse return value_;
-    _ = t;
     return self.subVal(cx, x, m.off, m.T, at);
 }
 
@@ -163,10 +162,10 @@ pub fn dot(self: *State, cx: ?*Version, x: Val, name: []const u8, at: ?SrcRef) E
     if (t.raw == .type and !self.isPtr(t)) {
         const tt = try self.typeOf(x, at);
         const m = (try self.member(tt, name)) orelse return self.fail(at, "{f} has no member {s}", .{ fmt.fmtT(self, tt), name });
-        return memberOf(self, cx, null, tt, m, at);
+        return memberOf(self, cx, null, m, at);
     }
     const m = (try self.member(t, name)) orelse return self.fail(at, "a {f} has no member {s}", .{ fmt.fmtT(self, t), name });
-    return memberOf(self, cx, x, t, m, at);
+    return memberOf(self, cx, x, m, at);
 }
 
 /// @using x binds x's members here: a value's fields and its type's
@@ -181,11 +180,12 @@ pub fn using(self: *State, s: *Scope, cx: ?*Version, v: Val, at: ?SrcRef) Error!
         if (m.field and !self.isCt(m.type))
             return self.fail(at, "@using brings in what a struct defines, and `{s}` is a runtime field: give a function that makes it instead", .{m.name});
         const f = (try self.member(t, m.name)).?;
-        try self.bind(s, m.name, try memberOf(self, cx, v, t, f, at), at);
+        try self.bind(s, m.name, try memberOf(self, cx, v, f, at), at);
     }
 }
 
 pub fn construct(self: *State, t: Type, at: ?SrcRef) Error!Val {
+    if (t.decorators.@"&") return self.fail(at, "a reference can't be constructed", .{});
     if (t.raw == .any) return self.fail(at, "@any() can't be constructed", .{});
     // a struct whose block is running: with the fields it has so far
     if (!self.isPtr(t)) if (self.building.get(t.raw)) |sc| {
@@ -220,8 +220,9 @@ pub fn copy(self: *State, cx: ?*Version, v: Val, at: ?SrcRef) Error!Val {
     }
 }
 
+/// v as t, differing only in qualifiers: a register's type is its own, so it's copied
 pub fn retype(self: *State, cx: ?*Version, v: Val, t: Type, at: ?SrcRef) Error!Val {
-    var c = try copy(self, cx, v, at);
+    var c = if (v.loc == .mem) try value(self, cx, v, at) else try copy(self, cx, v, at);
     c.T = t;
     if (c.loc == .reg) c.loc.reg.ver.body().regs.items[c.loc.reg.r] = t;
     return c;
