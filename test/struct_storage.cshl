@@ -73,16 +73,14 @@ fn [] ii {
   nested.alias = 18 as ii;
 
   // Runtime construction: a and its typed view trace back to one register.
-  let seed = 54 as ii;
   def Runtime = @struct{
-    let a = seed;
+    let a = 54 as ii;
     def b = a;
     def unsigned = @at((@where a) as @ptr(ui));
   };
-  let array_seed = @arr[3, ii]();
-  @get[array_seed, 2] = 83 as ii;
   def RuntimeParts = @struct{
-    let data = array_seed;
+    let data = @arr[3, ii]();
+    @get[data, 2] = 83 as ii;
     def middle = @get[data, 1];
   };
   let rp = RuntimeParts();

@@ -1,0 +1,15 @@
+@using @import @path "lib/meta.cshl";
+@using @import @path "lib/slice.cshl";
+@using @import @path "lib/alloc.cshl";
+
+let u = struct{
+  let i = 0 as ull;
+  def j = @at((@where i) as @ptr(uc));
+};
+
+fn [] ii {
+  let x = u();
+  ifas(ii) sizeof(x) == sizeof(ull) (
+    ifas(ii) ((@where x.j) as ull) == ((@where x.i) as ull) (
+      0, 1), 1)
+}

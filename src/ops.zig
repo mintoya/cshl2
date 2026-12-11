@@ -141,7 +141,10 @@ pub fn get(self: *State, cx: ?*Version, x: Val, idx: Val, at: ?SrcRef) Error!Val
     if (self.isCt(et)) return self.fail(at, "compile-time items can't be indexed at runtime", .{});
     const p = try self.addrOf(cx, x, at);
     const pe = try self.castReg(ver, p, try self.ptrTo(et));
-    const iv = try convert(self, cx, idx, self.mk(.ulonglong), at);
+    // a compile-time index stays one: a view at it has a fixed offset
+    var it = self.mk(.ulonglong);
+    it.decorators.@"comptime" = self.isCt(idx.T);
+    const iv = try convert(self, cx, idx, it, at);
     const ir = try self.materialize(cx, iv, at);
     const d = try self.newReg(ver, try self.ptrTo(et));
     try self.emit(ver, .{ .math = .{ .op = cir.MathKind_add, .l = pe, .r = ir, .d = d } });

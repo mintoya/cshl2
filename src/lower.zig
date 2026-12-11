@@ -435,6 +435,9 @@ pub const State = struct {
     building: std.AutoHashMapUnmanaged(TypeIdx, *Scope) = .empty,
     /// structs with fields made at runtime
     rt_structs: std.AutoHashMapUnmanaged(TypeIdx, StructSrc) = .empty,
+    /// registers holding a compile-time typed value: constants by type, not
+    /// by happening to be known
+    ct_regs: std.AutoHashMapUnmanaged(struct { body: *Version, r: Reg }, void) = .empty,
     /// @any() results still being worked out, and whose
     pending: std.AutoHashMapUnmanaged(TypeIdx, *Version) = .empty,
     whendone: List(struct { node: Ast, scope: *Scope }) = .empty,
@@ -1166,6 +1169,8 @@ pub const State = struct {
                 try self.checkRuntime(rt, at);
                 const n = try self.size(rt);
                 const d = try self.newReg(ver, rt);
+                // a register @compiles rolled back is made again: as what it is now
+                if (self.isCt(t)) try self.ct_regs.put(self.a, .{ .body = ver.body(), .r = d }, {}) else _ = self.ct_regs.remove(.{ .body = ver.body(), .r = d });
                 if (n != 0) {
                     // read into a register, never written or pointed at: the
                     // same bytes are the same place. what holds an address
@@ -1215,7 +1220,9 @@ pub const State = struct {
         const pt = try self.ptrTo(deref(ft));
         if (off == 0) return regVal(ver, try self.castReg(ver, p, pt), ft, true);
         const bp = try self.castReg(ver, p, try self.ptrTo(self.mk(.uchar)));
-        const o = try self.constReg(ver, self.mk(.ulonglong), @intCast(off));
+        var ot = self.mk(.ulonglong);
+        ot.decorators.@"comptime" = true;
+        const o = try self.constReg(ver, ot, @intCast(off));
         const s = try self.newReg(ver, try self.ptrTo(self.mk(.uchar)));
         try self.emit(ver, .{ .math = .{ .op = cir.MathKind_add, .l = bp, .r = o, .d = s } });
         return regVal(ver, try self.castReg(ver, s, pt), ft, true);
@@ -1245,6 +1252,17 @@ pub const State = struct {
             if (seen == null) seen = sc.seen;
         }
         return null;
+    }
+    /// whether name, bound to runtime v, is from outside the struct block s
+    /// is in: registers its body had before the block began
+    fn outsideBlock(s: *Scope, name: []const u8, v: Val) bool {
+        var it: ?*Scope = s;
+        while (it) |sc| : (it = sc.parent) {
+            if (sc.names.get(name) != null) return false;
+            if (sc.kind == .structure) if (sc.own) |own|
+                return own.body == v.loc.reg.ver.body() and v.loc.reg.r < own.regs;
+        }
+        return false;
     }
     pub fn lookup(self: *State, s: *Scope, name: []const u8, at: ?SrcRef) Error!Val {
         if (name.len > 1 and name[0] == '@') return self.builtinVal(builtinNamed(name[1..]) orelse
@@ -1427,7 +1445,14 @@ pub const State = struct {
                 .nil => return self.finish(i, try self.voidVal()),
                 .num => |r| return self.finish(i, try self.intFromText(r.gets(), at)),
                 .str => |r| return self.finish(i, try self.strVal(try unescape(self.a, r.gets()))),
-                .id => |r| return self.finish(i, try self.lookup(f.scope, r.gets(), at)),
+                .id => |r| {
+                    const v = try self.lookup(f.scope, r.gets(), at);
+                    // a struct's block is a namespace as a function's body
+                    // is: a runtime value from outside it isn't in it
+                    if (v.loc == .reg and outsideBlock(f.scope, r.gets(), v) and !call.underTypeof(self, i))
+                        return self.fail(at, "can't use a runtime value from outside it: `{s}` is outside this struct's block", .{r.gets()});
+                    return self.finish(i, v);
+                },
                 .call => |items| {
                     const head = items[0];
                     if (head == .id) {
@@ -1982,6 +2007,8 @@ pub const State = struct {
         register: Reg = 0,
         indirect: bool = false,
         offset: usize = 0,
+        /// an offset only known at runtime: no place in a layout
+        runtime_offset: bool = false,
 
         fn same(a: StoragePlace, b: StoragePlace) bool {
             return a.memory == b.memory and a.version == b.version and
@@ -2018,7 +2045,9 @@ pub const State = struct {
         if (depth > 128) return null;
         const n = regDefinition(ver, r) orelse return null;
         return switch (n) {
-            .rom => |v| if (self.isCInt(ver.body().regs.items[r])) readC(ver.body().regs.items[r], self.rom.items.ptr + v.off) else null,
+            // only a compile-time constant: a runtime one is runtime,
+            // whatever it happens to be
+            .rom => |v| if (self.isCInt(ver.body().regs.items[r]) and self.ct_regs.contains(.{ .body = ver.body(), .r = r })) readC(ver.body().regs.items[r], self.rom.items.ptr + v.off) else null,
             .cast => |v| self.regInteger(ver, v.l, depth + 1),
             .mov => |v| if (v.kind == cir.MOV_VV) self.regInteger(ver, v.l, depth + 1) else null,
             else => null,
@@ -2070,14 +2099,14 @@ pub const State = struct {
                     place.offset = std.math.cast(usize, off) orelse return self.fail(at, "a struct member points before its storage", .{});
                     return place;
                 }
-                return self.fail(at, "a struct member needs a fixed offset in its storage", .{});
+                return .{ .version = ver.body(), .register = r, .runtime_offset = true };
             },
             else => {},
         };
         return .{ .version = ver.body(), .register = r, .indirect = true };
     }
 
-    fn storagePlace(self: *State, v: Val, at: ?SrcRef) Error!StoragePlace {
+    fn storagePlace(self: *State, v: Val, name: []const u8, at: ?SrcRef) Error!StoragePlace {
         const place: StoragePlace = switch (v.loc) {
             .mem => |m| blk: {
                 const addr = @intFromPtr(m);
@@ -2086,6 +2115,7 @@ pub const State = struct {
             },
             .reg => |r| blk: {
                 const p = if (r.ind) try self.regStorage(r.ver, r.r, 0, at) else StoragePlace{ .version = r.ver.body(), .register = r.r };
+                if (p.runtime_offset) return self.fail(at, "`{s}` is at an offset only known at runtime, and a struct's members are where its block put them: keep the offset in a field and index with it in a function", .{name});
                 if (p.indirect) return self.fail(at, "a struct member's backing storage must be known during construction", .{});
                 break :blk p;
             },
@@ -2156,7 +2186,7 @@ pub const State = struct {
         while (it.next()) |e| {
             const v = e.value_ptr.* orelse continue;
             const t = deref(v.T);
-            const place = if (v.T.decorators.@"&") try self.storagePlace(v, at) else null;
+            const place = if (v.T.decorators.@"&") try self.storagePlace(v, e.key_ptr.*, at) else null;
             if (place) |p| if (!self.ownStorage(scope, p)) {
                 if (p.memory == null) return self.fail(at, "`{s}` refers to runtime storage from outside the struct's block: let makes a field of its own", .{e.key_ptr.*});
                 try places.append(self.a, null);
@@ -2196,7 +2226,7 @@ pub const State = struct {
         for (ms, 0..) |m, j| {
             current[j].storage = null;
             const b = (scope.names.get(m.name) orelse null);
-            places[j] = if (m.field and b != null) try self.storagePlace(b.?, at) else null;
+            places[j] = if (m.field and b != null) try self.storagePlace(b.?, m.name, at) else null;
         }
         try self.layoutStorage(current, places);
         for (ms, current) |expected, actual| {
@@ -2212,7 +2242,7 @@ pub const State = struct {
         for (ms) |m| {
             const storage = m.storage orelse continue;
             const b = (scope.names.get(m.name) orelse continue) orelse continue;
-            const p = try self.storagePlace(b, at);
+            const p = try self.storagePlace(b, m.name, at);
             if (p.memory) |addr| {
                 @memcpy(k.loc.mem[storage.offset..][0..storage.size], @as([*]const u8, @ptrFromInt(addr))[0..storage.size]);
             } else rt = true;
@@ -2223,7 +2253,7 @@ pub const State = struct {
         for (ms) |m| {
             const storage = m.storage orelse continue;
             const b = (scope.names.get(m.name) orelse continue) orelse continue;
-            const p = try self.storagePlace(b, at);
+            const p = try self.storagePlace(b, m.name, at);
             if (p.memory != null) continue;
             const root_type = p.version.?.regs.items[p.register];
             const dst = try self.subVal(cx, r, storage.offset, root_type, at);

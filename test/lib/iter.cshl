@@ -12,10 +12,11 @@ trait Iterable =~ fn [T as type] type @struct{
   def provides = @struct{};
 };
 def range =~ fn [start as any, end as @typeof(start)] any { 
+  // its block can't see start and end: they're runtime. they go in after
   def result = @struct{
-    def item = @typeof(start);
-    let place = start;
-    let end = end;
+    def item = @unqualified(@typeof(start));
+    let place = item();
+    let end = item();
   };
   Iterable[result] = @struct{
     def next =~ fn [self as @refT(result)]
@@ -25,7 +26,10 @@ def range =~ fn [start as any, end as @typeof(start)] any {
          @returntype().of null)
     };
   };
-  result()
+  let r = result();
+  r.place = start;
+  r.end = end;
+  r
 };
 
 def forever = @struct{

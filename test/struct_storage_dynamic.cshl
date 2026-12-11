@@ -1,8 +1,8 @@
-// error: a struct member needs a fixed offset in its storage
+// error: is at an offset only known at runtime
 @using @import @path "lib/meta.cshl";
 fn [] ii {
-  let index = @c(ull, 1);
   def S = @struct{
+    let index = 1 as ull;
     let data = @arr[3, ii]();
     def selected = @get[data, index];
   };

@@ -57,10 +57,14 @@
     rest = @get[rest,1];
     def ret = @get[rest,0];
     def body = @get[rest,1];
-    def field  =~ fn [x as ast] ast '(let `x = `x);
+    // the block can't see what it captures: runtime values aren't in it. its
+    // fields are zeroed, of their types, and set once it's made
+    def field  =~ fn [x as ast] ast '(let `x = @zero(@unqualified(@typeof(`x))));
     def unpack =~ fn [x as ast] ast '(def `x = this.`x);
     def Self = @gensym(Self);
     def rT = @gensym(rT);
+    def made = @gensym(made);
+    def set =~ fn [x as ast] ast '((`made).`x = `x);
     '{
       def `rT = ~@struct{
         def `Self = @this();
@@ -71,7 +75,9 @@
           `body
         }]];
       };
-      (`rT)()
+      let `made = (`rT)();
+      ..`(@apply[set, caps]);
+      `made
     }
   };
   def cl = closure;

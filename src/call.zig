@@ -56,7 +56,7 @@ const MethodSt = lower.MethodSt;
 /// whether the call at i is part of an expression @typeof is looking at, and
 /// not of a body that has to run for it (a macro's, a compile-time one's)
 
-fn underTypeof(self: *State, i: usize) bool {
+pub fn underTypeof(self: *State, i: usize) bool {
     var k = i;
     while (k > 0) {
         k -= 1;
