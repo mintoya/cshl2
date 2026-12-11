@@ -288,7 +288,7 @@ fn str(v: ?std.json.Value) ?[]const u8 {
 }
 
 /// file:///a%20b -> /a b, whole and resolved as the compiler keeps paths;
-/// null for other schemes
+/// file:///D:/a (or file:///d%3A/a) -> D:\a on Windows; null for other schemes
 fn uriToPath(a: Allocator, uri: []const u8) !?[]const u8 {
     const prefix = "file://";
     if (!std.mem.startsWith(u8, uri, prefix)) return null;
@@ -296,7 +296,7 @@ fn uriToPath(a: Allocator, uri: []const u8) !?[]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < enc.len) : (i += 1) {
-        if (enc[i] == '%' and i + 2 < enc.len) {
+        if (enc[i] == '%' and i + 2 <= enc.len - 1) {
             if (std.fmt.parseInt(u8, enc[i + 1 .. i + 3], 16)) |b| {
                 try out.append(a, b);
                 i += 2;
@@ -305,17 +305,41 @@ fn uriToPath(a: Allocator, uri: []const u8) !?[]const u8 {
         }
         try out.append(a, enc[i]);
     }
-    return try std.fs.path.resolve(a, &.{out.items});
+    var p: []const u8 = out.items;
+    // /D:/a is the URI's path for the drive path D:/a
+    if (p.len >= 3 and p[0] == '/' and std.ascii.isAlphabetic(p[1]) and p[2] == ':') p = p[1..];
+    return try std.fs.path.resolve(a, &.{p});
 }
+/// the URI editors use: file:///D:/a for D:\a, so it names the same document
 fn pathToUri(a: Allocator, path: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, "file://");
-    for (path) |c| {
-        if (std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "/-._~", c) != null) {
-            try out.append(a, c);
-        } else try out.print(a, "%{X:0>2}", .{c});
-    }
+    if (path.len >= 2 and std.ascii.isAlphabetic(path[0]) and path[1] == ':') {
+        try out.print(a, "/{c}:", .{path[0]});
+        for (path[2..]) |c| try uriChar(a, &out, c);
+    } else for (path) |c| try uriChar(a, &out, c);
     return out.items;
+}
+fn uriChar(a: Allocator, out: *std.ArrayList(u8), c: u8) !void {
+    if (c == '\\') {
+        try out.append(a, '/');
+    } else if (std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "/-._~", c) != null) {
+        try out.append(a, c);
+    } else try out.print(a, "%{X:0>2}", .{c});
+}
+
+test "uriToPath and pathToUri round-trip a Windows drive path" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    if (@import("builtin").os.tag == .windows) {
+        try std.testing.expectEqualStrings("D:\\git\\x y.cshl", (try uriToPath(a, "file:///D:/git/x%20y.cshl")).?);
+        try std.testing.expectEqualStrings("d:\\git\\x", (try uriToPath(a, "file:///d%3A/git/x")).?);
+        try std.testing.expectEqualStrings("file:///D:/git/x%20y.cshl", try pathToUri(a, "D:\\git\\x y.cshl"));
+    } else {
+        try std.testing.expectEqualStrings("/git/x y.cshl", (try uriToPath(a, "file:///git/x%20y.cshl")).?);
+        try std.testing.expectEqualStrings("file:///git/x%20y.cshl", try pathToUri(a, "/git/x y.cshl"));
+    }
 }
 
 pub fn main(init: std.process.Init) !void {

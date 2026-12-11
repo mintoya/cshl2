@@ -20,7 +20,12 @@ def n2 = n + (0 as ill);
 def c =~ (?ill).of(null) |> orelse(5 as ill);
 def d =~ (ill or ull or err_t).of(odd) |> orelse(6 as ull);
 
-(a == (4 as ill)) and (n1 == (0 as ill))
-  and (b == (9 as ill)) and (n2 == (1 as ill))
-  and (c == (5 as ill))
-  and d:is(ull) and (d:get(ull) == (6 as ull))
+// the program: it exits 0 when it all holds
+fn [] ii {
+  if (
+    (a == (4 as ill)) and (n1 == (0 as ill))
+      and (b == (9 as ill)) and (n2 == (1 as ill))
+      and (c == (5 as ill))
+      and d:is(ull) and (d:get(ull) == (6 as ull))
+  ) (0 as ii, 1 as ii)
+}

@@ -16,8 +16,14 @@ comptime_assert(@typeof(box.value) == @refT(ii));
 def ref_identity =~ fn [v as @refT(ii)] @refT(ii) v;
 comptime_assert(@typeof(ref_identity(x)) == @refT(ii));
 comptime_assert(@unqualified(@typeof(ref_identity(x))) == ii);
-(fn [v as @refT(ii)] bool {
-  comptime_assert(@typeof(v) == @refT(ii));
-  comptime_assert(@unqualified(@typeof(v)) == ii);
-  true
-})(x)
+
+// the program: it exits 0 when it all holds
+fn [] ii {
+  if (
+    (fn [v as @refT(ii)] bool {
+      comptime_assert(@typeof(v) == @refT(ii));
+      comptime_assert(@unqualified(@typeof(v)) == ii);
+      true
+    })(x)
+  ) (0 as ii, 1 as ii)
+}

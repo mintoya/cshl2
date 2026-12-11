@@ -10,9 +10,15 @@ Equality[Name] = @struct{
   def eq =~ fn [a as Name, b as Name] bool ~ (a.len == b.len) and (a.first == b.first);
 };
 def name =~ fn [len as ull, first as uc] Name { let n = Name(); n.len = len; n.first = first; n };
-(fn [] bool {
-  let a = name(3 as ull, 97 as uc);
-  let b = name(3 as ull, 97 as uc);
-  let c = name(4 as ull, 97 as uc);
-  (a == b) and (a != c) and ((a == c) == false) and ((1 as ull) == (1 as ull)) and (uc != ull)
-})()
+
+// the program: it exits 0 when it all holds
+fn [] ii {
+  if (
+    (fn [] bool {
+      let a = name(3 as ull, 97 as uc);
+      let b = name(3 as ull, 97 as uc);
+      let c = name(4 as ull, 97 as uc);
+      (a == b) and (a != c) and ((a == c) == false) and ((1 as ull) == (1 as ull)) and (uc != ull)
+    })()
+  ) (0 as ii, 1 as ii)
+}

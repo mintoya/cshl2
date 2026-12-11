@@ -24,4 +24,10 @@ def f =~ fn [n as @ptr(ill)] ill {
 };
 let n = 0 as ill;
 def r = f(@where n);
-(r == (2 as ill)) and (n == (1212 as ill))
+
+// the program: it exits 0 when it all holds
+fn [] ii {
+  if (
+    (r == (2 as ill)) and (n == (1212 as ill))
+  ) (0 as ii, 1 as ii)
+}

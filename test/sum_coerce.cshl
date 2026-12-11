@@ -3,12 +3,18 @@
 // narrower sum where a wider one is: calls included
 def first =~ fn [x as !ull] ull ~ if x:is(ull) (x:get(ull), 0 as ull);
 def second =~ fn [x as ?(!ull)] ull ~ if x:is(ull) (x:get(ull), 1 as ull);
-(fn [] ull {
-  def a = first(5 as ull);
-  def b = second(7 as ull);
-  def e = (!ull).of(err_t());
-  def c = second(e);
-  def d = second(null);
-  def f = (3 as ull) as !ull;
-  a * 1000 + b * 100 + c * 10 + d + f:get(ull) * 10000
-})() == 35711
+
+// the program: it exits 0 when it all holds
+fn [] ii {
+  if (
+    (fn [] ull {
+      def a = first(5 as ull);
+      def b = second(7 as ull);
+      def e = (!ull).of(err_t());
+      def c = second(e);
+      def d = second(null);
+      def f = (3 as ull) as !ull;
+      a * 1000 + b * 100 + c * 10 + d + f:get(ull) * 10000
+    })() == 35711
+  ) (0 as ii, 1 as ii)
+}

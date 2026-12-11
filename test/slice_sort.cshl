@@ -31,5 +31,10 @@ e:sort(up);
 let one = s:sub(0 as ull, 1 as ull);
 one:sort(up);
 
-ups and (first == (0 as ill)) and sorted(s, down) and (s:get(0) == (9 as ill))
-  and (s:get(8) == (0 as ill))
+// the program: it exits 0 when it all holds
+fn [] ii {
+  if (
+    ups and (first == (0 as ill)) and sorted(s, down) and (s:get(0) == (9 as ill))
+      and (s:get(8) == (0 as ill))
+  ) (0 as ii, 1 as ii)
+}

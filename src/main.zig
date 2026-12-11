@@ -20,7 +20,7 @@ pub fn main(init: std.process.Init) !void {
         \\-h, --help      Display this help and exit.
         \\--ast           Print the file's ast instead of running it.
         \\--emit-c        Print the program as C instead of running it.
-        \\--test <dir>    Run every .cshl file in dir: each prints true, or is a program that exits 0, or fails with the error its first line names.
+        \\--test <dir>    Run every .cshl file in dir: each is a program that exits 0, or fails with the error its first line names.
         \\--zig <path>    The zig whose `zig cc` compiles the C (default: zig).
         \\<file>...       The .cshl file to run, then the arguments the program gets (after -- if they start with -).
         \\
@@ -110,12 +110,21 @@ fn build(init: std.process.Init, a: std.mem.Allocator, code: []const u8, name: [
     try std.Io.Dir.cwd().createDirPath(init.io, dir);
     const c_path = try std.fmt.allocPrint(a, "{s}/{s}.c", .{ dir, name });
     const exe_path = try std.fmt.allocPrint(a, "{s}/{s}.out", .{ dir, name });
-    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = c_path, .data = code });
-    const cc = try std.process.run(a, init.io, .{ .argv = &.{ zig, "cc", "-std=gnu11", "-w", "-o", exe_path, c_path } });
+    const cwd = std.Io.Dir.cwd();
+    // the same C as the last build's, and its executable is there: zig cc
+    // would make the same one, and starting it isn't free
+    if (cwd.readFileAlloc(init.io, c_path, a, .limited(1 << 26))) |old| {
+        if (std.mem.eql(u8, old, code)) if (cwd.access(init.io, exe_path, .{})) |_| return exe_path else |_| {};
+    } else |_| {}
+    // the C is written only once zig cc succeeds, so a failed build is redone
+    const tmp_path = try std.fmt.allocPrint(a, "{s}/{s}.tmp.c", .{ dir, name });
+    try cwd.writeFile(init.io, .{ .sub_path = tmp_path, .data = code });
+    const cc = try std.process.run(a, init.io, .{ .argv = &.{ zig, "cc", "-std=gnu11", "-w", "-o", exe_path, tmp_path } });
     if (!cc.term.success()) {
-        std.debug.print("zig cc failed on {s}:\n{s}", .{ c_path, cc.stderr });
+        std.debug.print("zig cc failed on {s}:\n{s}", .{ tmp_path, cc.stderr });
         return null;
     }
+    try cwd.rename(tmp_path, cwd, c_path, init.io);
     return exe_path;
 }
 
@@ -153,22 +162,53 @@ fn runTests(init: std.process.Init, a: std.mem.Allocator, dir: []const u8, zig: 
             return std.mem.lessThan(u8, x, y);
         }
     }.lt);
-    var failed: u8 = 0;
-    for (names.items) |name| {
-        const path = try std.fs.path.join(a, &.{ dir, name });
-        const why = try testFile(init, a, path, name, zig);
-        if (why) |w| {
-            failed +|= 1;
-            std.debug.print("FAIL {s}: {s}\n", .{ name, w });
-        } else std.debug.print("ok   {s}\n", .{name});
-    }
+    // side by side: most of a test's time is waiting on zig cc and the program
+    const Pool = struct {
+        init: std.process.Init,
+        a: std.mem.Allocator,
+        dir: []const u8,
+        zig: []const u8,
+        names: []const []const u8,
+        next: std.atomic.Value(usize) = .init(0),
+        failed: std.atomic.Value(u8) = .init(0),
+        err: ?anyerror = null,
+
+        fn work(p: *@This()) void {
+            while (true) {
+                const i = p.next.fetchAdd(1, .monotonic);
+                if (i >= p.names.len) return;
+                const name = p.names[i];
+                const why = p.one(name) catch |e| {
+                    p.err = e;
+                    return;
+                };
+                if (why) |w| {
+                    _ = p.failed.fetchAdd(1, .monotonic);
+                    std.debug.print("FAIL {s}: {s}\n", .{ name, w });
+                } else std.debug.print("ok   {s}\n", .{name});
+            }
+        }
+        fn one(p: *@This(), name: []const u8) !?[]const u8 {
+            const path = try std.fs.path.join(p.a, &.{ p.dir, name });
+            return testFile(p.init, p.a, path, name, p.zig);
+        }
+    };
+    // init.arena is threadsafe
+    var pool: Pool = .{ .init = init, .a = a, .dir = dir, .zig = zig, .names = names.items };
+    const workers = @min(names.items.len, std.Thread.getCpuCount() catch 1);
+    var group: std.Io.Group = .init;
+    for (0..workers) |_| group.concurrent(init.io, Pool.work, .{&pool}) catch pool.work();
+    try group.await(init.io);
+    if (pool.err) |e| return e;
+    const failed = pool.failed.load(.monotonic);
     std.debug.print("{d} of {d} failed\n", .{ failed, names.items.len });
     return failed;
 }
 
 fn testFile(init: std.process.Init, a: std.mem.Allocator, path: []const u8, name: []const u8, zig: []const u8) !?[]const u8 {
     const src = try std.Io.Dir.cwd().readFileAlloc(init.io, path, a, .limited(1 << 24));
-    const first = src[0 .. std.mem.indexOfScalar(u8, src, '\n') orelse src.len];
+    // a checkout with CRLF line endings leaves the \r
+    const first = std.mem.trimEnd(u8, src[0 .. std.mem.indexOfScalar(u8, src, '\n') orelse src.len], "\r");
     const expect_err: ?[]const u8 = if (std.mem.startsWith(u8, first, "// error: ")) first["// error: ".len..] else null;
     const s = try lower.State.create(a, init.io);
     s.zig = zig;
@@ -183,6 +223,8 @@ fn testFile(init: std.process.Init, a: std.mem.Allocator, path: []const u8, name
         else => return err,
     };
     if (expect_err) |e| return try std.fmt.allocPrint(a, "expected the error \"{s}\", but it compiled", .{e});
+    // a test is a program, `fn [] ii { ... }`: it passes when it exits 0
+    if (s.main == null) return "isn't a program: end it with fn [] ii { ... }, which exits 0 when it holds";
     const stem = try std.fmt.allocPrint(a, "test_{s}", .{std.fs.path.stem(name)});
     const exe = try build(init, a, code, stem, zig) orelse return "the C didn't compile";
     const run = try std.process.run(a, init.io, .{ .argv = &.{exe} });
@@ -191,9 +233,5 @@ fn testFile(init: std.process.Init, a: std.mem.Allocator, path: []const u8, name
         else => false,
     };
     if (!code_ok) return try std.fmt.allocPrint(a, "exited with {any}; printed {s}", .{ run.term, run.stdout });
-    if (s.main != null) return null;
-    const out = std.mem.trimEnd(u8, run.stdout, "\n");
-    const last = out[if (std.mem.lastIndexOfScalar(u8, out, '\n')) |k| k + 1 else 0..];
-    if (!std.mem.eql(u8, last, "true")) return try std.fmt.allocPrint(a, "printed {s}", .{out});
     return null;
 }

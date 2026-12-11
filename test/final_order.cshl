@@ -3,11 +3,17 @@
 // ErrorName reads Errors_list through an address: an error made after its
 // first runtime call still has its name
 def a = Error"first";
-(fn [] ull {
-  let x = a;
-  def n1 = ErrorName(x);
-  def b = Error"second";
-  let y = b;
-  def n2 = ErrorName(y);
-  n1.len * 10 + n2.len
-})() == 56
+
+// the program: it exits 0 when it all holds
+fn [] ii {
+  if (
+    (fn [] ull {
+      let x = a;
+      def n1 = ErrorName(x);
+      def b = Error"second";
+      let y = b;
+      def n2 = ErrorName(y);
+      n1.len * 10 + n2.len
+    })() == 56
+  ) (0 as ii, 1 as ii)
+}

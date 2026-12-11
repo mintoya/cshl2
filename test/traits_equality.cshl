@@ -1,6 +1,7 @@
 @using @import @path "lib/bind.cshl";
 @using @import @path "lib/fn.cshl";
 @using @import @path "lib/types.cshl";
+@using @import @path "lib/if.cshl";
 @using @import @path "lib/traits.cshl";
 
 
@@ -31,6 +32,12 @@ def True = Bool.of(true);
 def False = Bool.of(false);
 
 let x = True;
-Equality[Bool].eq(x,True) and 
-Equality[Bool].ne(x,False) and 
-(Equality[Bool].eq(x,False) == false)
+
+// the program: it exits 0 when it all holds
+fn [] ii {
+  if (
+    Equality[Bool].eq(x,True) and 
+    Equality[Bool].ne(x,False) and 
+    (Equality[Bool].eq(x,False) == false)
+  ) (0 as ii, 1 as ii)
+}

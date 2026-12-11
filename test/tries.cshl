@@ -43,9 +43,14 @@ def o =~ tries(ill){
   if a:is(err_t) (7 as ill, 0 as ill)
 };
 
-q1:is(ill) and (q1:get(ill) == (2 as ill)) and (n1 == (10 as ill))
-  and q2:is(err_t) and (n2 == (21 as ill))
-  and q3:is(err_t) and (n3 == (32 as ill))
-  and after:is(err_t) and (n4 == (32 as ill))
-  and r:is(ill) and (r:get(ill) == (9 as ill))
-  and o:is(ill) and (o:get(ill) == (7 as ill))
+// the program: it exits 0 when it all holds
+fn [] ii {
+  if (
+    q1:is(ill) and (q1:get(ill) == (2 as ill)) and (n1 == (10 as ill))
+      and q2:is(err_t) and (n2 == (21 as ill))
+      and q3:is(err_t) and (n3 == (32 as ill))
+      and after:is(err_t) and (n4 == (32 as ill))
+      and r:is(ill) and (r:get(ill) == (9 as ill))
+      and o:is(ill) and (o:get(ill) == (7 as ill))
+  ) (0 as ii, 1 as ii)
+}

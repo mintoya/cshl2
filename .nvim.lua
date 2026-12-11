@@ -4,23 +4,39 @@ local source = grammar .. "/src/parser.c"
 local cache = vim.fn.stdpath("cache") .. "/cshl/" .. vim.fn.sha256(root):sub(1, 12)
 local parser = cache .. "/cshl.so"
 
--- Build the generated parser when it changes; no global parser install needed.
-if vim.fn.getftime(parser) < vim.fn.getftime(source) then
-  vim.fn.mkdir(cache, "p")
-  local result = vim.system({
-    "cc", "-shared", "-fPIC", "-O2", "-I", grammar .. "/src",
-    source, "-o", parser,
-  }, { text = true }):wait()
-  if result.code ~= 0 then
-    vim.notify("CSHL parser build failed:\n" .. result.stderr, vim.log.levels.ERROR)
-    return
+vim.filetype.add({ extension = { cshl = "cshl" } })
+
+-- The parser is optional: without it there's no highlighting, but the LSP
+-- below still starts.
+local function load_parser()
+  -- src/ is generated (and gitignored): make it when it isn't there
+  if vim.fn.filereadable(source) == 0 then
+    if vim.fn.executable("tree-sitter") == 0 then
+      return false, "tree-sitter-cshl/src is missing and the tree-sitter CLI isn't on PATH"
+    end
+    local gen = vim.system({ "tree-sitter", "generate" }, { cwd = grammar, text = true }):wait()
+    if gen.code ~= 0 then return false, "tree-sitter generate failed:\n" .. gen.stderr end
   end
+  -- build the parser when it's missing or older than its source
+  if vim.fn.filereadable(parser) == 0 or vim.fn.getftime(parser) < vim.fn.getftime(source) then
+    vim.fn.mkdir(cache, "p")
+    local cc = vim.system({
+      "cc", "-shared", "-fPIC", "-O2", "-I", grammar .. "/src",
+      source, "-o", parser,
+    }, { text = true }):wait()
+    if cc.code ~= 0 then return false, "parser build failed:\n" .. cc.stderr end
+  end
+  local ok, err = pcall(vim.treesitter.language.add, "cshl", { path = parser })
+  if not ok then return false, err end
+  vim.treesitter.query.set("cshl", "highlights",
+    table.concat(vim.fn.readfile(grammar .. "/queries/highlights.scm"), "\n"))
+  return true
 end
 
-vim.treesitter.language.add("cshl", { path = parser })
-vim.treesitter.query.set("cshl", "highlights",
-  table.concat(vim.fn.readfile(grammar .. "/queries/highlights.scm"), "\n"))
-vim.filetype.add({ extension = { cshl = "cshl" } })
+local has_parser, why = load_parser()
+if not has_parser then
+  vim.notify("CSHL highlighting off: " .. why, vim.log.levels.WARN)
+end
 
 -- cshl-lsp from `zig build`; it runs in root, where the compiler keeps .zig-cache
 local lsp = root .. "/zig-out/bin/cshl-lsp"
@@ -28,7 +44,7 @@ local lsp = root .. "/zig-out/bin/cshl-lsp"
 local function start(buf)
   local name = vim.api.nvim_buf_get_name(buf)
   if vim.bo[buf].filetype == "cshl" and name:sub(1, #root + 1) == root .. "/" then
-    vim.treesitter.start(buf, "cshl")
+    if has_parser then vim.treesitter.start(buf, "cshl") end
     if vim.fn.executable(lsp) == 1 then
       vim.lsp.start({ name = "cshl-lsp", cmd = { lsp }, cmd_cwd = root, root_dir = root }, { bufnr = buf })
     end

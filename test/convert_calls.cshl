@@ -16,11 +16,17 @@ Convert[Meters] = @struct{
 def takes_meters =~ fn [m as Meters] ull ~ m.v;
 def takes_feet =~ fn [f as Feet] ull ~ f.v;
 def takes_ull =~ fn [n as ull] ull ~ n;
-(fn [] ull {
-  let m = Meters();
-  m.v = 7 as ull;
-  // a literal still converts as it did
-  let f = Feet();
-  f.v = 12 as ull;
-  takes_feet(m) + takes_ull(m) * 100 + takes_ull(5) * 1000 + takes_meters(f) * 10000
-})() == 45721
+
+// the program: it exits 0 when it all holds
+fn [] ii {
+  if (
+    (fn [] ull {
+      let m = Meters();
+      m.v = 7 as ull;
+      // a literal still converts as it did
+      let f = Feet();
+      f.v = 12 as ull;
+      takes_feet(m) + takes_ull(m) * 100 + takes_ull(5) * 1000 + takes_meters(f) * 10000
+    })() == 45721
+  ) (0 as ii, 1 as ii)
+}

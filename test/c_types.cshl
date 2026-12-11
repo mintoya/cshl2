@@ -1,32 +1,31 @@
 @using @import @path "lib/meta.cshl";
-@cinclude "sys/stat.h";
-@cinclude "stdlib.h";
-@cinclude "stddef.h";
-@cinclude "signal.h";
+@cinclude @path "c_types.h";
 // @c(type, "X"): the C type X. a struct or union is C's own, @opaqueType of
 // its C name; its size and members are C's
-def stat_t = @c(type, "struct stat");
-@if[stat_t == @opaqueType("struct stat"), {}, @compileerror("struct stat isn't C's own")];
+def point_t = @c(type, "struct cshl_point");
+@if[point_t == @opaqueType("struct cshl_point"), {}, @compileerror("struct cshl_point isn't C's own")];
 // C's ints are the language's, by C's words or a typedef's name
 @if[@c(type, "unsigned long") == @ulong(), {}, @compileerror("unsigned long isn't @ulong()")];
-@if[@c(type, "size_t") == @ulong(), {}, @compileerror("size_t isn't @ulong()")];
+@if[@c(type, "cshl_ulong_t") == @ulong(), {}, @compileerror("cshl_ulong_t isn't @ulong()")];
 // a typedef of a struct with no other name is that name
-@if[@c(type, "div_t") == @opaqueType("div_t"), {}, @compileerror("div_t isn't C's own")];
+@if[@c(type, "cshl_anon_t") == @opaqueType("cshl_anon_t"), {}, @compileerror("cshl_anon_t isn't C's own")];
 // a function isn't a type
-@if[@compiles(@c(type, "qsort")) == false, {}, @compileerror("qsort is a type")];
+@if[@compiles(@c(type, "cshl_point_sum")) == false, {}, @compileerror("cshl_point_sum is a type")];
 // an @opaqueType written by hand is the same, union or not
-def sigval = @opaqueType("union sigval");
+def val_t = @opaqueType("union cshl_val");
 // in @c, a name the language has is the language's: meta's sizeof is @sizeof
 @unbind(sizeof);
 // the program: C agrees on the layout, and takes C's struct as it is
 fn [] ii {
-  let st = stat_t();
-  def r = @c(@sint(), "stat(\"test/c_types.cshl\", ", @regname(@where(st)), ")");
-  let v = sigval();
-  v.sival_int = 7 as @sint();
-  def same = (@sizeof(stat_t) as ull == @c(ull, "sizeof(", @regname(st), ")"))
-    and (@sizeof(sigval) as ull == @c(ull, "sizeof(", @regname(v), ")"))
-    and (r == 0) and (st.st_size > 0) and (st.st_mtim.tv_sec > 0)
-    and (v.sival_int == 7);
+  let p = point_t();
+  p.x = 3 as @sint();
+  p.y = 4 as @sint();
+  def r = @c(@sint(), "cshl_point_sum(", @regname(@where(p)), ")");
+  let v = val_t();
+  v.i = 7 as @sint();
+  def same = (@sizeof(point_t) as ull == @c(ull, "sizeof(", @regname(p), ")"))
+    and (@sizeof(val_t) as ull == @c(ull, "sizeof(", @regname(v), ")"))
+    and (r == 7) and (p.y == 4)
+    and (v.i == 7);
   if same (0 as ii, 1 as ii)
 }

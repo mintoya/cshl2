@@ -2,9 +2,15 @@
 @using @import @path "lib/slice.cshl";
 // a runtime function giving a @refT(T) gives where the T is: writing to its
 // result writes there
-(fn [] ull {
-  let buf = @arr[4,uc]();
-  let s =~ slice(uc).array @where buf;
-  s:get(2) = 7 as uc;
-  @get[buf, 2] as ull
-})() == 7
+
+// the program: it exits 0 when it all holds
+fn [] ii {
+  if (
+    (fn [] ull {
+      let buf = @arr[4,uc]();
+      let s =~ slice(uc).array @where buf;
+      s:get(2) = 7 as uc;
+      @get[buf, 2] as ull
+    })() == 7
+  ) (0 as ii, 1 as ii)
+}

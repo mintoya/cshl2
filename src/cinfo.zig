@@ -271,16 +271,26 @@ const AroInfo = struct {
             else
                 try src.print(a, "#include \"{s}\"\n", .{inc});
         }
+        // named by what it includes: the same includes are preprocessed once,
+        // and compilers running side by side (ccshl --test) don't share a file
         const dir = ".zig-cache/cshl-c";
-        const in_path = dir ++ "/ctype.c";
-        const out_path = dir ++ "/ctype.i";
+        const key = std.hash.Wyhash.hash(0, src.items);
+        const out_path = try std.fmt.allocPrint(a, dir ++ "/ctype-{x:0>16}.i", .{key});
         const cwd = std.Io.Dir.cwd();
-        cwd.createDirPath(io, dir) catch return s.fail(at, "can't make " ++ dir, .{});
-        cwd.writeFile(io, .{ .sub_path = in_path, .data = src.items }) catch return s.fail(at, "can't write " ++ in_path, .{});
-        // the flags the C output is compiled with: see main
-        const cc = std.process.run(a, io, .{ .argv = &.{ s.zig, "cc", "-std=gnu11", "-w", "-E", "-P", "-o", out_path, in_path } }) catch
-            return s.fail(at, "can't run {s} cc", .{s.zig});
-        if (!cc.term.success()) return s.fail(at, "the @cincludes didn't preprocess:\n{s}", .{cc.stderr});
+        if (cwd.access(io, out_path, .{})) |_| {} else |_| {
+            // written under this State's own names, then moved into place whole
+            const tmp = try std.fmt.allocPrint(a, dir ++ "/ctype-{x:0>16}-{x}", .{ key, @intFromPtr(s) });
+            const in_path = try std.fmt.allocPrint(a, "{s}.c", .{tmp});
+            const tmp_out = try std.fmt.allocPrint(a, "{s}.i", .{tmp});
+            cwd.createDirPath(io, dir) catch return s.fail(at, "can't make " ++ dir, .{});
+            cwd.writeFile(io, .{ .sub_path = in_path, .data = src.items }) catch return s.fail(at, "can't write {s}", .{in_path});
+            // the flags the C output is compiled with: see main
+            const cc = std.process.run(a, io, .{ .argv = &.{ s.zig, "cc", "-std=gnu11", "-w", "-E", "-P", "-o", tmp_out, in_path } }) catch
+                return s.fail(at, "can't run {s} cc", .{s.zig});
+            cwd.deleteFile(io, in_path) catch {};
+            if (!cc.term.success()) return s.fail(at, "the @cincludes didn't preprocess:\n{s}", .{cc.stderr});
+            cwd.rename(tmp_out, cwd, out_path, io) catch return s.fail(at, "can't write {s}", .{out_path});
+        }
 
         const comp = try a.create(aro.Compilation);
         const diags = try a.create(aro.Diagnostics);

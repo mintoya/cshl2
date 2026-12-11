@@ -1,9 +1,15 @@
 @using @import @path "lib/meta.cshl";
 @using @import @path "lib/iter.cshl";
-(fn [] bool {
-  let source = range(0 as ii, 4 as ii);
-  let mapped = map(source, fn [x as ii] ii (x + (1 as ii)));
-  let total = 0 as ii;
-  mapped |> each (total = total + _);
-  total == (10 as ii)
-})()
+
+// the program: it exits 0 when it all holds
+fn [] ii {
+  if (
+    (fn [] bool {
+      let source = range(0 as ii, 4 as ii);
+      let mapped = map(source, fn [x as ii] ii (x + (1 as ii)));
+      let total = 0 as ii;
+      mapped |> each (total = total + _);
+      total == (10 as ii)
+    })()
+  ) (0 as ii, 1 as ii)
+}
