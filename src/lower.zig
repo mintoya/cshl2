@@ -330,6 +330,19 @@ pub const Pending = struct { off: u64, t: Type, at: ?SrcRef };
 /// a block of compile-time memory; seq orders when blocks were made
 pub const Alloc = struct { base: usize, len: usize, seq: u64, alignment: u16 = 1, type: ?Type = null };
 
+/// Compile-time memory is handed out in pages, and a page table says what's
+/// in each, as an MMU's does: what block an address is in is a lookup and some
+/// arithmetic, not a search. A small block is a slot in a page of slots of one
+/// size; a big one has pages to itself, which all point at its record.
+pub const page_size = 4096;
+const page_shift = std.math.log2_int(usize, page_size);
+/// slot sizes: 16 at least, so every block is 16-aligned
+const slot_sizes = [_]u32{ 16, 32, 64, 128, 256, 512, 1024, 2048 };
+/// pages are cut from chunks this many pages long
+const chunk_pages = 64;
+pub const SlotPage = struct { base: usize, slot: u32, used: u32 = 0, blocks: []Alloc };
+pub const Page = union(enum) { slots: *SlotPage, big: *Alloc };
+
 pub const State = struct {
     a: Allocator,
     io: std.Io,
@@ -343,10 +356,14 @@ pub const State = struct {
     rom_relocs: List(RomReloc) = .empty,
     /// a constant's bytes -> where they are in rom: each one is there once
     rom_consts: std.StringHashMapUnmanaged(u64) = .empty,
-    /// every block of compile-time memory, so an address can be traced to
-    /// the bytes it points into
-    allocs: List(Alloc) = .empty,
-    allocs_sorted: bool = true,
+    /// compile-time memory's page table, by page number (address >> page_shift),
+    /// so an address can be traced to the block it points into
+    pages: std.AutoHashMapUnmanaged(usize, Page) = .empty,
+    /// the page being filled, for each slot size
+    slot_pages: [slot_sizes.len]?*SlotPage = @splat(null),
+    /// the rest of the current chunk, which pages are cut from
+    chunk_next: usize = 0,
+    chunk_end: usize = 0,
     alloc_seq: u64 = 0,
     frames: List(Frame) = .empty,
     /// the last place emitted IR was written: a node after it in the same place shares it
@@ -722,21 +739,58 @@ pub const State = struct {
     // ------------------------------------------------------------ values
 
     pub fn mem(self: *State, n: usize) Error![*]u8 {
-        const m = try self.a.alignedAlloc(u8, .@"16", @max(n, 1));
-        @memset(m, 0);
-        try self.allocs.append(self.a, .{ .base = @intFromPtr(m.ptr), .len = n, .seq = self.alloc_seq });
+        return self.memTyped(n, 1, null);
+    }
+    /// n zeroed bytes of compile-time memory, in the page table
+    fn memTyped(self: *State, n: usize, alignment: u16, t: ?Type) Error![*]u8 {
+        var rec: Alloc = .{ .base = 0, .len = n, .seq = self.alloc_seq, .alignment = alignment, .type = t };
         self.alloc_seq += 1;
-        self.allocs_sorted = false;
-        return m.ptr;
+        const want = @max(n, 1);
+        for (slot_sizes, 0..) |slot, c| {
+            if (want > slot) continue;
+            var sp = self.slot_pages[c];
+            if (sp == null or sp.?.used == sp.?.blocks.len) {
+                const base = try self.newPages(1);
+                sp = try self.new(SlotPage, .{ .base = base, .slot = slot, .blocks = try self.a.alloc(Alloc, page_size / slot) });
+                try self.pages.put(self.a, base >> page_shift, .{ .slots = sp.? });
+                self.slot_pages[c] = sp;
+            }
+            const p = sp.?;
+            rec.base = p.base + @as(usize, p.used) * slot;
+            p.blocks[p.used] = rec;
+            p.used += 1;
+            return @ptrFromInt(rec.base);
+        }
+        const k = (want + page_size - 1) / page_size;
+        rec.base = try self.newPages(k);
+        const r = try self.new(Alloc, rec);
+        for (0..k) |j| try self.pages.put(self.a, (rec.base >> page_shift) + j, .{ .big = r });
+        return @ptrFromInt(rec.base);
+    }
+    /// k zeroed pages in a row, at a page-aligned address
+    fn newPages(self: *State, k: usize) Error!usize {
+        const n = k * page_size;
+        if (k >= chunk_pages) {
+            const m = try self.a.alignedAlloc(u8, comptime .fromByteUnits(page_size), n);
+            @memset(m, 0);
+            return @intFromPtr(m.ptr);
+        }
+        if (self.chunk_end - self.chunk_next < n) {
+            const m = try self.a.alignedAlloc(u8, comptime .fromByteUnits(page_size), chunk_pages * page_size);
+            @memset(m, 0);
+            self.chunk_next = @intFromPtr(m.ptr);
+            self.chunk_end = self.chunk_next + m.len;
+        }
+        const base = self.chunk_next;
+        self.chunk_next += n;
+        return base;
     }
     pub fn rd(comptime X: type, v: Val) *X {
         return @ptrCast(@alignCast(v.loc.mem));
     }
     pub fn newMem(self: *State, t: Type) Error!Val {
         const alignment = (try self.layout(t)).alignment;
-        const bytes = try self.mem(try self.size(t));
-        self.allocs.items[self.allocs.items.len - 1].alignment = alignment;
-        self.allocs.items[self.allocs.items.len - 1].type = deref(t);
+        const bytes = try self.memTyped(try self.size(t), alignment, deref(t));
         return .{ .T = t, .loc = .{ .mem = bytes } };
     }
     pub fn of(self: *State, t: Type, comptime X: type, x: X) Error!Val {
@@ -975,24 +1029,20 @@ pub const State = struct {
     }
     /// the block of compile-time memory addr is in (or just past)
     pub fn allocOf(self: *State, addr: usize) ?Alloc {
-        if (!self.allocs_sorted) {
-            std.mem.sort(Alloc, self.allocs.items, {}, struct {
-                fn lt(_: void, a: Alloc, b: Alloc) bool {
-                    return a.base < b.base;
-                }
-            }.lt);
-            self.allocs_sorted = true;
-        }
-        const xs = self.allocs.items;
-        var lo: usize = 0;
-        var hi: usize = xs.len;
-        while (lo < hi) {
-            const mid = (lo + hi) / 2;
-            if (xs[mid].base <= addr) lo = mid + 1 else hi = mid;
-        }
-        if (lo == 0) return null;
-        const a = xs[lo - 1];
-        return if (addr <= a.base + a.len) a else null;
+        if (self.blockAt(addr)) |b| if (addr <= b.base + b.len) return b;
+        // just past the end of one: in the page before, or the slot before
+        if (addr != 0) if (self.blockAt(addr - 1)) |b| if (addr == b.base + b.len) return b;
+        return null;
+    }
+    /// the block whose slot or pages addr is in
+    fn blockAt(self: *State, addr: usize) ?Alloc {
+        return switch (self.pages.get(addr >> page_shift) orelse return null) {
+            .big => |r| r.*,
+            .slots => |p| {
+                const k = (addr - p.base) / p.slot;
+                return if (k < p.used) p.blocks[k] else null;
+            },
+        };
     }
     /// whether a t holds an address
     pub fn holdsPtr(self: *State, t: Type) bool {
