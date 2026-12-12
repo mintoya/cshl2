@@ -45,14 +45,14 @@ def filemode =
 
 def fopen =~ fn [filename as @ptr(uc),mode as filemode] !FILEPTR {
   def mode =~ match true [
-    mode:is(typeof(filemodes.append))|>
-      (@where "a\0") as @ptr(uc),
-    mode:is(typeof(filemodes.read))|>
-      (@where "r\0") as @ptr(uc),
-    mode:is(typeof(filemodes.write))|>
-      (@where "w\0") as @ptr(uc),
-    else |>
-      (@where "rb+\0") as @ptr(uc),
+    mode:is(typeof(filemodes.append))
+    |> (@where "a\0") as @ptr(uc),
+    mode:is(typeof(filemodes.read))
+    |> (@where "r\0") as @ptr(uc),
+    mode:is(typeof(filemodes.write))
+    |> (@where "w\0") as @ptr(uc),
+    else 
+    |> (@where "rb+\0") as @ptr(uc),
   ];
   // this fopen is the name here: C's is quoted
   def result = @c(FILEPTR, "fopen(", @regname(filename as @ptr(cchar)), ", ", @regname(mode as @ptr(cchar)), ")");
@@ -96,7 +96,6 @@ def carry =~ fn [a as ast] inline {
   }
 };
 
-// writer and reader: what to write to and read from, whatever is behind them
 def io = @struct{
   def WriterV = @struct{
     let f = @fnptr[
@@ -166,7 +165,6 @@ def io = @struct{
   };
 };
 
-// files: a FILE behind io's writer and reader
 def file = @struct{
   def stdout =~ fn [] FILEPTR ~ @c(FILEPTR, "stdout");
   def stdin  =~ fn [] FILEPTR ~ @c(FILEPTR, "stdin");
@@ -229,51 +227,4 @@ def file = @struct{
   def fclose = fclose;
   def FILEPTR = FILEPTR;
   def cchar = cchar;
-  def lineiterator =~ fn [delim as @comptime(uc)] type {
-    @using @import @path "test/lib/alloc.cshl";
-    @using @import @path "test/lib/list.cshl";
-    def rT = @struct{
-      def item = slice(uc);
-      def delim = delim;
-      let alloc = Allocator();
-      let file = FILEPTR();
-      let curr = list(uc)();
-      let err = (err_t or void).of{};
-      def deinit =~ fn [self as @this()] void {
-        self.curr:deinit(self.alloc);
-      };
-      def init =~ fn [
-        alloc as Allocator,
-        file as FILEPTR,
-      ] @this() {
-        let r = @returntype()();
-        r.alloc = alloc;
-        r.file = file;
-        r
-      };
-    };
-    Iterable[rT] = @struct{
-      def next =~ fn [self as @refT(rT)] ?slice(uc) {
-        def s =~ slice(uc).array @where @arr[1,uc]();
-        self.curr:clear();
-        let c = true as bool;
-        let nend = true as bool;
-        @loop if c and nend ({
-          def it = fread(self.file,s);
-          c = it:is(ull);
-          if c (
-            { c = it:get(ull) != 0; },
-            { self.err = (err_t or void).of(it:get(err_t)); });
-          if c (if s:get(0) == rT.delim (
-            nend = false,
-            self.curr:append(self.alloc,s:get(0))));
-          @repeat();
-        });
-        if nend and (self.curr.len == 0) (
-          null as (?slice(uc)),
-          (?slice(uc)).of(self.curr:view()))
-      };
-    };
-    rT
-  };
 }

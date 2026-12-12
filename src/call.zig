@@ -265,8 +265,10 @@ pub fn stCall(self: *State, i: usize) Error!void {
             if (st.outline) return self.fail(at, "@outlineast takes a macro call", .{});
             // an @any() result is its body's: in compile-time code, where
             // everything is known, the body runs; otherwise it's a function
-            // like any other, whose result type is worked out by lowering it
-            const infer = ret_raw == .any and !self.isPtr(R);
+            // like any other, whose result type is worked out by lowering it.
+            // comptime(any) isn't inferred: it runs while compiling, as any
+            // other compile-time result does
+            const infer = ret_raw == .any and !self.isPtr(R) and !R.decorators.@"comptime";
             if (infer and st.ccx == null) {
                 st.mode = .inl;
                 st.callee.ret = null;
@@ -293,7 +295,10 @@ pub fn stCall(self: *State, i: usize) Error!void {
                     var k: List(u8) = .empty;
                     for (st.pvals.items) |v| try keyVal(self, &k, v);
                     st.key = k.items;
-                    if (func.cache.get(st.key)) |hit| return self.finish(i, hit.val);
+                    if (func.cache.get(st.key)) |hit| {
+                        if (self.prof) |p| p.ct_hits += 1;
+                        return self.finish(i, hit.val);
+                    }
                 }
                 st.made = self.types.entries.items.len;
                 f.step = 4;
@@ -376,6 +381,7 @@ pub fn stCall(self: *State, i: usize) Error!void {
         },
         4 => {
             const v = self.pop();
+            if (self.prof) |p| p.modes[@intFromEnum(st.mode)] += 1;
             switch (st.mode) {
                 .macro => {
                     const x = try self.astOf(v, at);
@@ -398,7 +404,13 @@ pub fn stCall(self: *State, i: usize) Error!void {
                     return self.finish(i, r);
                 },
                 .ct => {
-                    const r = try ops.convert(self, null, v, st.R, at);
+                    // comptime(any): the body's own type, known while compiling
+                    var R = st.R;
+                    if (deref(R).raw == .any and !self.isPtr(R)) {
+                        R = deref(v.T);
+                        if (!self.isCt(R)) R.decorators.@"comptime" = true;
+                    }
+                    const r = try ops.convert(self, null, v, R, at);
                     if (st.key.len != 0 or !self.levels(st.R)[0].@"volatile") {
                         if (st.key.len != 0) {
                             // the arguments as they were given, for @whereargs

@@ -8,3 +8,5 @@
 *chsl.c
 *cshl.c.out
 /AOC/splitter.cshl.c
+/zig-out-rf/bin
+/zig-out-dbg/bin

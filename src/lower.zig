@@ -127,6 +127,62 @@ pub const Arg = union(enum) { ast: Ast, val: Val };
 
 pub const Tag = enum { eval, bargs, call, block, ifs, loop, quote, strct, file, compiles, apply, method, ccall, root_done };
 
+/// Time per interpreter step, by frame, by builtin, and by the function the
+/// step is in (the innermost call on the stack), for --profile.
+pub const Prof = struct {
+    const ntags = @typeInfo(Tag).@"enum".field_names.len;
+    const nbs = @typeInfo(B).@"enum".field_names.len;
+    steps: u64 = 0,
+    total_ns: u64 = 0,
+    tag_ns: [ntags]u64 = @splat(0),
+    tag_n: [ntags]u64 = @splat(0),
+    b_ns: [nbs]u64 = @splat(0),
+    b_n: [nbs]u64 = @splat(0),
+    fn_ns: std.AutoArrayHashMapUnmanaged(*Function, struct { ns: u64 = 0, n: u64 = 0 }) = .empty,
+    top_ns: u64 = 0,
+    /// calls started, by how they run, and compile-time calls the cache answered
+    modes: [5]u64 = @splat(0),
+    ct_hits: u64 = 0,
+
+    pub fn report(p: *Prof, s: *State, w: *std.Io.Writer) !void {
+        const ms = struct {
+            fn f(ns: u64) f64 {
+                return @as(f64, @floatFromInt(ns)) / 1e6;
+            }
+        }.f;
+        try w.print("evaluator: {d} steps, {d:.1} ms\n\nby frame:\n", .{ p.steps, ms(p.total_ns) });
+        inline for (@typeInfo(Tag).@"enum".field_names, 0..) |fname, k| if (p.tag_n[k] != 0)
+            try w.print("  {s:<10} {d:>9.1} ms {d:>10} steps\n", .{ fname, ms(p.tag_ns[k]), p.tag_n[k] });
+        try w.print("\ncalls: macro {d}, inline {d}, compile-time {d} ({d} cached), interpreted {d}, runtime {d}\n", .{ p.modes[0], p.modes[1], p.modes[2], p.ct_hits, p.modes[3], p.modes[4] });
+        // the builtins and functions that took the most
+        const Row = struct { name: []const u8, ns: u64, n: u64 };
+        var rows: std.ArrayList(Row) = .empty;
+        inline for (@typeInfo(B).@"enum".field_names, 0..) |fname, k| if (p.b_n[k] != 0)
+            try rows.append(s.a, .{ .name = fname, .ns = p.b_ns[k], .n = p.b_n[k] });
+        const lt = struct {
+            fn f(_: void, x: Row, y: Row) bool {
+                return x.ns > y.ns;
+            }
+        }.f;
+        std.mem.sort(Row, rows.items, {}, lt);
+        try w.print("\nbuiltins (steps that start or run one):\n", .{});
+        for (rows.items[0..@min(rows.items.len, 15)]) |r| try w.print("  @{s:<14} {d:>9.1} ms {d:>10}\n", .{ r.name, ms(r.ns), r.n });
+        rows.clearRetainingCapacity();
+        var it = p.fn_ns.iterator();
+        while (it.next()) |e| {
+            const func = e.key_ptr.*;
+            const name = if (func.def_at orelse func.loc) |at| switch (at.src.*) {
+                .disk => |d| try std.fmt.allocPrint(s.a, "{s}:{d}", .{ std.fs.path.basename(d.filename), std.mem.count(u8, d.content[0..at.off], "\n") + 1 }),
+                .memory => "<macro-made>",
+            } else "<?>";
+            try rows.append(s.a, .{ .name = name, .ns = e.value_ptr.ns, .n = e.value_ptr.n });
+        }
+        std.mem.sort(Row, rows.items, {}, lt);
+        try w.print("\nby function (steps whose innermost call is it), top level {d:.1} ms:\n", .{ms(p.top_ns)});
+        for (rows.items[0..@min(rows.items.len, 25)]) |r| try w.print("  {s:<28} {d:>9.1} ms {d:>10} steps\n", .{ r.name, ms(r.ns), r.n });
+    }
+};
+
 pub const CallSt = struct {
     func: *Function,
     args: []const Arg,
@@ -332,6 +388,8 @@ pub const State = struct {
     logs: List(Diag) = .empty,
     /// whether @log prints as it runs, too: ccshl's, not cshl-lsp's
     print_logs: bool = true,
+    /// --profile: where the evaluator's time goes
+    prof: ?*Prof = null,
     serial: u32 = 0,
     /// orders functions being made and names being unbound
     seq: u64 = 0,
@@ -1288,6 +1346,48 @@ pub const State = struct {
     }
 
     pub fn step(self: *State) Error!void {
+        if (self.prof) |p| return self.stepProf(p);
+        return self.stepDispatch();
+    }
+    fn stepProf(self: *State, p: *Prof) Error!void {
+        const i = self.frames.items.len - 1;
+        const f = self.fr(i);
+        const tag = f.tag;
+        var b: ?B = null;
+        if (tag == .bargs) b = f.p.bargs.b;
+        if (tag == .eval and f.step == 0 and f.node == .call and f.node.call[0] == .id) {
+            const name = f.node.call[0].id.gets();
+            if (name.len > 1 and name[0] == '@') b = builtinNamed(name[1..]);
+        }
+        var func: ?*Function = null;
+        var k = i + 1;
+        while (k > 0) {
+            k -= 1;
+            if (self.frames.items[k].tag == .call) {
+                func = self.frames.items[k].p.call.func;
+                break;
+            }
+        }
+        const t0 = std.Io.Timestamp.now(self.io, .awake);
+        const r = self.stepDispatch();
+        const dt: u64 = @intCast(@max(0, t0.durationTo(std.Io.Timestamp.now(self.io, .awake)).nanoseconds));
+        p.steps += 1;
+        p.total_ns += dt;
+        p.tag_ns[@intFromEnum(tag)] += dt;
+        p.tag_n[@intFromEnum(tag)] += 1;
+        if (b) |x| {
+            p.b_ns[@intFromEnum(x)] += dt;
+            p.b_n[@intFromEnum(x)] += 1;
+        }
+        if (func) |fu| {
+            const gop = try p.fn_ns.getOrPut(self.a, fu);
+            if (!gop.found_existing) gop.value_ptr.* = .{};
+            gop.value_ptr.ns += dt;
+            gop.value_ptr.n += 1;
+        } else p.top_ns += dt;
+        return r;
+    }
+    fn stepDispatch(self: *State) Error!void {
         const i = self.frames.items.len - 1;
         switch (self.fr(i).tag) {
             .eval => try self.stEval(i),

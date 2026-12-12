@@ -109,7 +109,9 @@
           },
           '@compileerror("expected assignment statement"))
       }, list));
-      `r
+      // a value, not the let's reference: as r's own type, since Ty again
+      // would be another struct when it's written in place, @struct{...}
+      `r as @unqualified(@typeof(`r))
     }
   };
   def un =~ 

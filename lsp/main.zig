@@ -191,30 +191,48 @@ const Server = struct {
         };
 
         var related: std.ArrayList(Related) = .empty;
-        for (d.trace) |t| if (t.src.* == .disk) try related.append(a, .{
-            .location = .{ .uri = try pathToUri(a, t.src.disk.filename), .range = rangeOf(t) },
-            .message = "called here",
-        });
+        // the trace as the command line prints it: what the compiler walked
+        // through to get there, innermost first
+        var trace: std.ArrayList(u8) = .empty;
+        for (d.trace) |t| if (t.src.* == .disk) {
+            try related.append(a, .{
+                .location = .{ .uri = try pathToUri(a, t.src.disk.filename), .range = rangeOf(t) },
+                .message = "called here",
+            });
+            const r = rangeOf(t);
+            try trace.print(a, "\n  called at {s}:{d}:{d}", .{ t.src.disk.filename, r.start.line + 1, r.start.character + 1 });
+        };
 
         const where = at orelse {
-            try by_file.getPtr(root_uri).?.append(a, .{ .range = .{}, .message = d.msg, .relatedInformation = related.items });
+            const msg = try std.fmt.allocPrint(a, "{s}{s}", .{ d.msg, trace.items });
+            try by_file.getPtr(root_uri).?.append(a, .{ .range = .{}, .message = msg, .relatedInformation = related.items });
             return;
         };
         const file = where.src.disk.filename;
-        const file_uri = if (std.mem.eql(u8, file, root)) root_uri else try pathToUri(a, file);
-        const gop = try by_file.getOrPut(a, file_uri);
-        if (!gop.found_existing) gop.value_ptr.* = .empty;
-        try gop.value_ptr.append(a, .{ .range = rangeOf(where), .message = d.msg, .relatedInformation = related.items });
+        const where_r = rangeOf(where);
+        const msg = try std.fmt.allocPrint(a, "{s}{s}", .{ d.msg, trace.items });
+        try diagIn(a, by_file, root, root_uri, file, .{ .range = where_r, .message = msg, .relatedInformation = related.items });
 
-        // an error in another file: the root's innermost call that led there
-        // carries it too, so it shows in the file being edited
-        if (file_uri.ptr != root_uri.ptr) {
-            for (d.trace) |t| if (t.src.* == .disk and std.mem.eql(u8, t.src.disk.filename, root)) {
-                const msg = try std.fmt.allocPrint(a, "{s} (in {s}:{d})", .{ d.msg, file, rangeOf(where).start.line + 1 });
-                try by_file.getPtr(root_uri).?.append(a, .{ .range = rangeOf(t), .message = msg, .relatedInformation = related.items });
-                break;
-            };
-        }
+        // every call the trace went through carries it too, wherever it is:
+        // a macro's error shows where the macro was used, not only in it
+        var seen: std.ArrayList(struct { f: []const u8, line: u32 }) = .empty;
+        try seen.append(a, .{ .f = file, .line = where_r.start.line });
+        outer: for (d.trace) |t| if (t.src.* == .disk) {
+            const tf = t.src.disk.filename;
+            const r = rangeOf(t);
+            for (seen.items) |x| if (x.line == r.start.line and std.mem.eql(u8, x.f, tf)) continue :outer;
+            try seen.append(a, .{ .f = tf, .line = r.start.line });
+            const m = try std.fmt.allocPrint(a, "{s} (raised at {s}:{d}:{d})", .{ d.msg, file, where_r.start.line + 1, where_r.start.character + 1 });
+            try diagIn(a, by_file, root, root_uri, tf, .{ .range = r, .message = m, .relatedInformation = related.items });
+        };
+    }
+
+    /// d, on file's list: root's own uri for root, so it's the editor's document
+    fn diagIn(a: Allocator, by_file: anytype, root: []const u8, root_uri: []const u8, file: []const u8, d: Diagnostic) !void {
+        const u = if (std.mem.eql(u8, file, root)) root_uri else try pathToUri(a, file);
+        const gop = try by_file.getOrPut(a, u);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try gop.value_ptr.append(a, d);
     }
 
     /// a log, on its line if it's in root, or else on the line of root's

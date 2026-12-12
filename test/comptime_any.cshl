@@ -1,0 +1,27 @@
+@using @import @path "lib/meta.cshl";
+@using @import @path "lib/iter.cshl";
+// comptime(any) as a result type runs the function while compiling, as
+// comptime(T) does, even when it's called from runtime code: its loops
+// iterate, and what it gives is known while compiling. a plain any result
+// is still worked out from the body
+def count =~ fn [n as comptime(ull)] comptime(any) {
+  let c = 0 as comptime(ull);
+  range(0 as ull, n) |> each{ c = c + 1 };
+  c
+};
+def list =~ fn [n as comptime(ull)] comptime(any) {
+  let t = '([]);
+  range(0 as ull, n) |> each{ t = '([..`t, 1]) };
+  t
+};
+def f =~ fn [] bool {
+  comptime_assert(count(3) == 3);
+  comptime_assert(@ast_stringeq(list(3), "([] 1 1 1)"));
+  (fn [] comptime(any) { comptime_assert(count(2) == 2); })();
+  true
+};
+
+// the program: it exits 0 when it all holds
+fn [] ii {
+  if f() (0 as ii, 1 as ii)
+}

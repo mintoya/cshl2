@@ -1,0 +1,210 @@
+@using @import @path "test/lib/meta.cshl";
+@using @import @path "test/lib/traits.cshl";
+@using @import @path "test/lib/errors.cshl";
+@using @import @path "test/lib/iter.cshl";
+@using @import @path "test/lib/slice.cshl";
+@using @import @path "io.cshl";
+
+trait Format = ~fn [T as type] type ~struct{
+  def requires = struct{
+    def fmt =~signature~(T,io.writer)~!void;
+  };
+  def provides = struct{};
+};
+
+Format[ull] = struct{
+  def fmt =~ fn [i as ull,io as io.writer] !void tries(void){
+    let buf = @arr[20,uc]();
+    let s =~ slice(uc).array @where buf;
+    let k = 20 as ull;
+    let j = i;
+    range(ull(),20)
+    |> each{
+      if (j != 0) or (k == (20 as ull)) ({
+        k = k - 1;
+        @get[buf,k] = ch"0" + ((j % 10) as uc);
+        j = j / 10;
+      }, {});
+    };
+    try io:write(s:sub(k, 20 as ull));
+  };
+};
+Format[ill] = struct{
+  def fmt =~ fn [i as ill,io as io.writer] !void tries(void){
+    if i < (0 as ill) ({
+      try io:write("-"); 0 - i },i)
+    |> Format[ull].fmt(_ as ull, io)
+  };
+};
+Format[ii] = struct{
+  def fmt =~ fn [i as ii,io as io.writer] !void 
+    tries(void){try Format[ill].fmt(i as ill, io);};
+};
+Format[ui] = struct{
+  def fmt =~ fn [i as ui,io as io.writer] !void 
+    tries(void){try Format[ull].fmt(i as ull, io);};
+};
+Format[int] = struct{
+  def int_text =~ fn [n as int] comptime(any) {
+    @bind[m, @at@where(@if[n < 0, 0 - n, n])];
+    @bind[len, @at@where(@if[n < 0, 2, 1])];
+    @bind[t, @at@where(m / 10)];
+    @loop @if[t > 0, { len = len + 1; t = t / 10; @repeat() }];
+    @bind[s, @at(@alloc[@arr[len, @uchar()]])];
+    // len + 0: its own storage, not len's
+    @bind[k, @at@where(len + 0)];
+    @loop @if[(k == len) or (m > 0), {
+      k = k - 1;
+      @get[s, k] = ch"0" + ((m % 10) as uc);
+      m = m / 10;
+      @repeat()
+    }];
+    @if[n < 0, { @get[s, 0] = ch"-"; }, {}];
+    s
+  };
+  def fmt =~ fn [i as int,io as io.writer] !void
+    tries(void){try io:write(int_text(i));};
+  undef int_text;
+};
+
+
+
+def do_ct =~ fn [body as ast] inline '((fn [] comptime(any) `body)());
+def fmt_rt =~ fn [io as io.writer,format as any,rest as any] !void tries(void){
+  let code =~ 
+  do_ct{
+    let text = '([]);
+    range(0,@len(@typeof rest)) 
+    |> each {
+      def nameast = @id@fieldname(@typeof(rest),_);
+      def getValue =~ un(a) '((`@id".")(rest,`a));
+      def try_format =~ un(a) '
+        try Format[@unqualified @typeof `a].fmt(`a,io);
+      text = '([..`text, `(try_format getValue nameast)]);
+    };
+    text
+  } 
+  |>
+  do_ct{
+    def text = _;
+    @if[@iscomptime(@typeof(format)) and (@unqualified(@membertype[@typeof(format)]) == uc), {},
+      @compileerror("the format is a compile-time string: an array of comptime(uc)")];
+    def seg =~ fn [str as any, a as int, b as int] comptime(any) {
+      @bind[s, @at(@alloc[@arr[b - a, @uchar()]])];
+      @bind[j, @at@where(0)];
+      @loop @if[j < b - a, { @get[s, j] = @get[str, a + j]; j = j + 1; @repeat() }];
+      s
+    };
+    @bind[code, @at@where('([]))];
+    @bind[start, @at@where(0)];
+    @bind[f, @at@where(0)];
+    @bind[i, @at@where(0)];
+    @loop @if[i < @len(format), {
+      @if[(@get[format, i] == ch"/") and (i + 1 < @len(format)), {
+        @if[@get[format, i + 1] == ch"%", {
+          @if[i > start, { code = '([..`code, (try io:write(`(seg(format, start, i))))]); }, {}];
+          start = i + 1;
+          i = i + 1;
+        }, {}];
+      },
+      @if[@get[format, i] == ch"%", {
+        @if[f + 1 >= @len(text), @compileerror("the format has more %s than there are values"), {}];
+        @if[i > start, { code = '([..`code, (try io:write(`(seg(format, start, i))))]); }, {}];
+        code = '([..`code, `@get[text, f + 1]]);
+        f = f + 1;
+        start = i + 1;
+      }, {}]];
+      i = i + 1;
+      @repeat()
+    }];
+    @if[f + 1 != @len(text), @compileerror("there are more values than %s in the format"), {}];
+    @if[@len(format) > start, {
+      code = '([..`code, (try io:write(`(seg(format, start, @len(format)))))]);
+    }, {}];
+    code
+  };
+  {`code}
+};
+
+def pick =~ fn [c as comptime(bool), t as ast, f as ast] inline @if[c, t, f];
+def fmtvars =~ fn [rest as ast] inline {
+  @bind[fields, @at@where('([]))];
+  @bind[sets, @at@where('([]))];
+  @bind[k, @at@where(1)];
+  def r = @gensym(r);
+  @loop @if[k < @len(rest), {
+    def n = @gensym(arg);
+    fields = '([..`fields, (
+      fn [n as ast, a as ast] inline
+      '(pick(@iscomptime(@typeof(\`a)),
+        def \`n = \`a,
+        let \`n = @unqualified(@typeof(\`a))()
+      ))
+    )(`n, `(@get[rest, k]))]);
+    sets = '([..`sets, (
+      fn [r as ast, n as ast, a as ast] inline
+        '(pick(@iscomptime(@typeof(\`a)),
+          {},
+          (\`r).(\`n) = \`a)
+        )
+    )(`r, `n, `(@get[rest, k]))]);
+    k = k + 1;
+    @repeat()
+  }];
+  '{
+    let `r = (@struct{ ..`fields })();
+    ..`sets;
+    `r as @unqualified(@typeof(`r))
+  }
+};
+def fmt =~ fn [writer as ast, format as ast, rest as @var(ast)] inline
+  '(fmt_rt(`writer, `format, fmtvars(`rest)));
+// def print =~ fn [format as ast, rest as @var(ast)]
+
+def gpoint =~ fn [T as type] type {
+  def point = struct{
+    let x =T();
+    let y =T();
+  };
+  `(if Format[T] != void ('{
+    Format[point] = struct{
+      def ofmt = fmt;
+      def fmt =~ fn [p as point,io as io.writer] !void 
+        tries(void)
+          try ofmt(io,"{%,%}",p.x,p.y);
+      undef ofmt;
+    };
+  },'{
+  }));
+  point
+};
+fn [] ii {
+  def stdout = file.Writer.init(file.stdout()):writer();
+  def p =~ cons(gpoint(ii)) [x = 1,y = 2];
+  def p2 =~ cons(gpoint typeof p) [ x = p, y =~ cons() [x = 3, y = 4]];
+  tries(void){
+
+    try fmt(stdout,"%, % % %\n",p,p2,5,8);
+    try fmt(stdout,"%, %\n",p2,p);
+    try fmt(stdout,"%, % % %\n",p,p2,6,9);
+    try fmt(stdout,"%, %\n",p2,p);
+    try fmt(stdout,"%, % % %\n",p,p2,7,0);
+    try fmt(stdout,"%, %\n",p2,p);
+
+    try fmt(stdout,"%, % % %\n",p,p2,8,1);
+    try fmt(stdout,"%, %\n",p2,p);
+    try fmt(stdout,"%, % % %\n",p,p2,9,2);
+    try fmt(stdout,"%, %\n",p2,p);
+    try fmt(stdout,"%, % % %\n",p,p2,0,3);
+    try fmt(stdout,"%, %\n",p2,p);
+
+    try fmt(stdout,"%, % % %\n",p,p2,1,4);
+    try fmt(stdout,"%, %\n",p2,p);
+    try fmt(stdout,"%, % % %\n",p,p2,2,5);
+    try fmt(stdout,"%, %\n",p2,p);
+    try fmt(stdout,"%, % % %\n",p,p2,3,6);
+    try fmt(stdout,"%, %\n",p2,p);
+
+    void()
+  } |> ifas(ii) _:is(err_t) (1,0)
+}

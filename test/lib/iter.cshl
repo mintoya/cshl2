@@ -1,10 +1,10 @@
 @using @import @path "traits.cshl";
 @using @import @path "meta.cshl";
 
-def iter_result =~ fn [T as type] volatile(type) 
-  if @iscomptime(T) (volatile(T),T);
 
 trait Iterable =~ fn [T as type] type @struct{
+  def iter_result =~ fn [T as type] volatile(type) 
+    if @iscomptime(T) (volatile(T),T);
   def requires = @struct{
     def next =~ signature~(@refT(T))(iter_result( ?(T.item) ))
   };
@@ -216,11 +216,14 @@ def each =~ fn [a as ast] inline {
 
 def lfold =~ fn (iter as any, start as any, folder as any) any {
   let state = start;
-  loop if ((def it =~ Iterable[@typeof(iter)] .next(iter))
-    :is(null_t) == false)
-  {
-    state = folder(state)(narrow(it,iter.item));
-    @repeat();
+  // `it` is bound in the body, not the condition: the body's scope is new
+  // each time around, so a loop that runs while compiling binds it again
+  loop {
+    def it =~ Iterable[@typeof(iter)] .next(iter);
+    if it:is(null_t) ({}, {
+      state = folder(state)(narrow(it,iter.item));
+      @repeat();
+    });
   };
   state
 };

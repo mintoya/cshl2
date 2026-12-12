@@ -20,6 +20,7 @@ pub fn main(init: std.process.Init) !void {
         \\-h, --help      Display this help and exit.
         \\--ast           Print the file's ast instead of running it.
         \\--emit-c        Print the program as C instead of running it.
+        \\--profile       Print where compiling the file spent its time.
         \\--test <dir>    Run every .cshl file in dir: each is a program that exits 0, or fails with the error its first line names.
         \\--zig <path>    The zig whose `zig cc` compiles the C (default: zig).
         \\<file>...       The .cshl file to run, then the arguments the program gets (after -- if they start with -).
@@ -63,6 +64,9 @@ pub fn main(init: std.process.Init) !void {
 
     const s = try lower.State.create(arena, init.io);
     s.zig = zig;
+    var prof: lower.Prof = .{};
+    if (res.args.profile != 0) s.prof = &prof;
+    const t_start = std.Io.Timestamp.now(init.io, .awake);
     const code = compile(s, path) catch |err| switch (err) {
         error.CompileError => {
             reportDiag(s, path);
@@ -70,6 +74,16 @@ pub fn main(init: std.process.Init) !void {
         },
         else => return err,
     };
+    if (s.prof) |p| {
+        const total = t_start.durationTo(std.Io.Timestamp.now(init.io, .awake)).nanoseconds;
+        var buf: [4096]u8 = undefined;
+        var w = std.Io.File.stderr().writer(init.io, &buf);
+        try w.interface.print("compile: {d:.1} ms in all; lowering {d:.1} ms, C {d:.1} ms\n", .{
+            @as(f64, @floatFromInt(total)) / 1e6, @as(f64, @floatFromInt(prof_lower_ns)) / 1e6, @as(f64, @floatFromInt(prof_cgen_ns)) / 1e6,
+        });
+        try p.report(s, &w.interface);
+        try w.interface.flush();
+    }
     if (res.args.@"emit-c" != 0) {
         var buf: [4096]u8 = undefined;
         var out = std.Io.File.stdout().writer(init.io, &buf);
@@ -91,16 +105,23 @@ pub fn main(init: std.process.Init) !void {
     });
 }
 
+var prof_lower_ns: u64 = 0;
+var prof_cgen_ns: u64 = 0;
+
 /// The file, lowered to C.
 fn compile(s: *lower.State, path: []const u8) ![]const u8 {
     // the C file build writes it to, for #line back to its own lines
     const c_name = try std.fmt.allocPrint(s.a, ".zig-cache/cshl-c/{s}.c", .{std.fs.path.stem(path)});
+    const t0 = std.Io.Timestamp.now(s.io, .awake);
     try s.runRoot(path);
+    const t1 = std.Io.Timestamp.now(s.io, .awake);
     var out: std.Io.Writer.Allocating = .init(s.a);
     cgen.emit(s, &out.writer, c_name) catch |e| switch (e) {
         error.WriteFailed => return error.OutOfMemory,
         else => |x| return x,
     };
+    prof_lower_ns = @intCast(t0.durationTo(t1).nanoseconds);
+    prof_cgen_ns = @intCast(t1.durationTo(std.Io.Timestamp.now(s.io, .awake)).nanoseconds);
     return out.written();
 }
 

@@ -105,8 +105,10 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             try want(self, vs, 1, b, at);
             var t = try self.typeOf(vs[0], at);
             if (self.entry(t)) |e| if (e == .fnptr) return self.fail(at, "a function pointer can't be compile time", .{});
-            // what's only known while compiling already is as it was
-            if (!self.isCt(t)) t.decorators.@"comptime" = true;
+            // what's only known while compiling already is as it was; @any()
+            // is marked all the same, as a result type it says the function
+            // runs while compiling rather than being worked out from its body
+            if (!self.isCt(t) or (t.raw == .any and !self.isPtr(t))) t.decorators.@"comptime" = true;
             return self.finish(i, try self.typeVal(t));
         },
         .@"const", .@"volatile", .restrict => {

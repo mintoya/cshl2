@@ -28,8 +28,11 @@ local function load_parser()
   end
   local ok, err = pcall(vim.treesitter.language.add, "cshl", { path = parser })
   if not ok then return false, err end
-  vim.treesitter.query.set("cshl", "highlights",
-    table.concat(vim.fn.readfile(grammar .. "/queries/highlights.scm"), "\n"))
+  -- the repo's queries, over any older copies on the runtimepath
+  for _, q in ipairs({ "highlights", "folds" }) do
+    vim.treesitter.query.set("cshl", q,
+      table.concat(vim.fn.readfile(grammar .. "/queries/" .. q .. ".scm"), "\n"))
+  end
   return true
 end
 
