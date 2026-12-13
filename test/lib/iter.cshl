@@ -216,10 +216,9 @@ def each =~ fn [a as ast] inline {
 
 def lfold =~ fn (iter as any, start as any, folder as any) any {
   let state = start;
-  // `it` is bound in the body, not the condition: the body's scope is new
-  // each time around, so a loop that runs while compiling binds it again
+  let place = iter;
   loop {
-    def it =~ Iterable[@typeof(iter)] .next(iter);
+    def it = Iterable[@unqualified(@typeof(place))].next(place);
     if it:is(null_t) ({}, {
       state = folder(state)(narrow(it,iter.item));
       @repeat();

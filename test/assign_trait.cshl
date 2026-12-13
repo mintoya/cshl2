@@ -1,0 +1,29 @@
+@using @import @path "lib/meta.cshl";
+@using @import @path "lib/assign.cshl";
+// x = y goes to x's type's Assign impl when it has one, x worked out once;
+// otherwise it's the = there was: references assign, other values don't
+def Cell = @struct{
+  let p = @ptr(int)();
+  def Self = @this();
+};
+Assign[Cell] = @struct{
+  def assign =~ fn [self as ast, value as ast] inline '(@at((`self).p) = `value);
+};
+let calls = 0;
+def run =~ fn [] int {
+  let x = 1;
+  x = 2;
+  let a = @arr[2, int]();
+  @get[a, 1] = 7;
+  let target = 0;
+  let c = Cell();
+  c.p = @where(target);
+  def cell =~ fn [] Cell { calls = calls + 1; c };
+  cell() = 40;
+  c = 2;
+  x + @get[a, 1] + target
+};
+@if[@compiles({ 5 = 3 }), @compileerror("a value that isn't a reference was assigned"), {}];
+fn [] ii {
+  if (run() == 2 + 7 + 2) and (calls == 1) (0 as ii, 1 as ii)
+}

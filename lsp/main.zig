@@ -21,9 +21,22 @@ const Server = struct {
     /// for each root checked, the other files it put diagnostics on: cleared
     /// when it's checked again and they're gone
     others: std.StringHashMapUnmanaged([]const []const u8) = .empty,
+    /// what each expression in each checked document gave, by uri: kept
+    /// from the last check, so hovering works while the text is mid-edit
+    hovers: std.StringHashMapUnmanaged(Hovers) = .empty,
     shutdown: bool = false,
 
+    const Hovers = struct {
+        arena: std.heap.ArenaAllocator,
+        items: []const Hover,
+    };
+    /// bytes start..end of the document gave what text says
+    const Hover = struct { start: u32, end: u32, text: []const u8 };
+
     fn deinit(self: *Server) void {
+        var h = self.hovers.valueIterator();
+        while (h.next()) |x| x.arena.deinit();
+        self.hovers.deinit(self.gpa);
         var o = self.others.valueIterator();
         while (o.next()) |us| {
             for (us.*) |u| self.gpa.free(u);
@@ -60,6 +73,7 @@ const Server = struct {
                 .capabilities = .{
                     // whole documents on change
                     .textDocumentSync = .{ .openClose = true, .change = 1, .save = .{ .includeText = false } },
+                    .hoverProvider = true,
                 },
                 .serverInfo = .{ .name = "cshl-lsp" },
             } });
@@ -91,6 +105,10 @@ const Server = struct {
         }
         if (std.mem.eql(u8, method, "textDocument/didClose")) {
             const uri = str(field(field(params, "textDocument"), "uri")) orelse return;
+            if (self.hovers.fetchRemove(uri)) |kv| {
+                var ar = kv.value.arena;
+                ar.deinit();
+            }
             if (self.docs.fetchRemove(uri)) |kv| {
                 _ = self.dirty.remove(kv.key);
                 try self.clearOthers(a, kv.key, &.{});
@@ -103,6 +121,19 @@ const Server = struct {
                 self.gpa.free(kv.key);
             }
             return;
+        }
+        if (std.mem.eql(u8, method, "textDocument/hover")) {
+            // what's waiting is worked out first, so it's of the text as it is
+            try self.checkDirty();
+            const uri = str(field(field(params, "textDocument"), "uri")) orelse return;
+            const pos = field(params, "position");
+            const line = int(field(pos, "line")) orelse return;
+            const char = int(field(pos, "character")) orelse return;
+            const text = try self.hoverText(a, uri, line, char);
+            if (text) |t| return self.send(.{ .jsonrpc = "2.0", .id = id.?, .result = .{
+                .contents = .{ .kind = "markdown", .value = t },
+            } });
+            return self.send(.{ .jsonrpc = "2.0", .id = id.?, .result = null });
         }
         // a request this doesn't answer yet
         if (id) |i| return self.send(.{ .jsonrpc = "2.0", .id = i, .@"error" = .{
@@ -146,10 +177,14 @@ const Server = struct {
         var by_file: std.StringArrayHashMapUnmanaged(std.ArrayList(Diagnostic)) = .empty;
         try by_file.put(a, uri, .empty);
         s.print_logs = false;
+        var seen: lower.Seen = .{ .path = path };
+        s.seen = &seen;
         const failed = if (s.runRoot(path)) |_| false else |err| switch (err) {
             error.CompileError => true,
             error.OutOfMemory => return err,
         };
+        s.seen = null;
+        try self.keepHovers(s, &seen, uri);
         for (s.logs.items) |l| try logAt(a, l, path, by_file.getPtr(uri).?);
         if (failed) try self.collect(a, s, path, uri, &by_file);
 
@@ -167,6 +202,70 @@ const Server = struct {
         const kept = try self.gpa.alloc([]const u8, others.items.len);
         for (kept, others.items) |*k, u| k.* = try self.gpa.dupe(u8, u);
         gop.value_ptr.* = kept;
+    }
+
+    /// seen's expressions as text: the code, what it gave, and its type
+    fn keepHovers(self: *Server, s: *lower.State, seen: *lower.Seen, uri: []const u8) !void {
+        const src = self.docs.get(uri) orelse return;
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const items = try a.alloc(Hover, seen.recs.count());
+        for (seen.recs.keys(), seen.recs.values(), items) |k, r, *h| {
+            const start = lower.Seen.startOf(k);
+            const end = if (lower.Seen.endOf(k) <= src.len) cshl.fmt.closeBrackets(src, start, lower.Seen.endOf(k)) else lower.Seen.endOf(k);
+            var w: std.Io.Writer.Allocating = .init(a);
+            const code = if (end <= src.len) src[start..end] else "";
+            // the code on one line, and not too much of it
+            var shown: std.ArrayList(u8) = .empty;
+            var space = false;
+            for (code) |c| {
+                if (std.ascii.isWhitespace(c)) {
+                    space = true;
+                    continue;
+                }
+                if (space and shown.items.len > 0) try shown.append(a, ' ');
+                space = false;
+                try shown.append(a, c);
+            }
+            if (shown.items.len > 60) {
+                shown.items.len = 57;
+                try shown.appendSlice(a, "...");
+            }
+            try w.writer.writeAll(shown.items);
+            const T = lower.State.deref(r.T);
+            if (r.bytes) |b| if (b.len > 0 or T.raw == .void)
+                try w.writer.print("  →  {f}", .{cshl.fmt.fmtV(s, .{ .T = T, .loc = .{ .mem = @constCast(b.ptr) } })});
+            try w.writer.print(" : {f}", .{cshl.fmt.fmtT(s, r.T)});
+            if (r.n > 1) try w.writer.print("  (the last of {d})", .{r.n});
+            h.* = .{ .start = start, .end = end, .text = w.written() };
+        }
+        const gop = try self.hovers.getOrPut(self.gpa, self.docs.getKey(uri).?);
+        if (gop.found_existing) gop.value_ptr.arena.deinit();
+        gop.value_ptr.* = .{ .arena = arena, .items = items };
+    }
+
+    /// the expressions at line:char, innermost first, as markdown
+    fn hoverText(self: *Server, a: Allocator, uri: []const u8, line: u32, char: u32) !?[]const u8 {
+        const src = self.docs.get(uri) orelse return null;
+        const hs = self.hovers.get(uri) orelse return null;
+        const off = offsetAt(src, .{ .line = line, .character = char });
+        var at: std.ArrayList(Hover) = .empty;
+        for (hs.items) |h| if (h.start <= off and off < h.end) try at.append(a, h);
+        if (at.items.len == 0) return null;
+        std.mem.sort(Hover, at.items, {}, struct {
+            fn lt(_: void, x: Hover, y: Hover) bool {
+                return x.end - x.start < y.end - y.start;
+            }
+        }.lt);
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(a, "```cshl\n");
+        for (at.items[0..@min(at.items.len, 4)]) |h| {
+            try out.appendSlice(a, h.text);
+            try out.append(a, '\n');
+        }
+        try out.appendSlice(a, "```");
+        return out.items;
     }
 
     /// the files root last put diagnostics on that aren't in now: emptied
@@ -295,10 +394,31 @@ fn posAt(text: []const u8, off: u32) Pos {
     return p;
 }
 
+/// the byte at p: the inverse of posAt
+fn offsetAt(text: []const u8, p: Pos) u32 {
+    var line: u32 = 0;
+    var i: usize = 0;
+    while (i < text.len and line < p.line) : (i += 1) {
+        if (text[i] == '\n') line += 1;
+    }
+    var ch: u32 = 0;
+    while (i < text.len and text[i] != '\n' and ch < p.character) : (i += 1) {
+        const c = text[i];
+        if (c & 0xC0 != 0x80) ch += if (c >= 0xF0) 2 else 1;
+    }
+    // past a code point's first byte, to its last
+    while (i < text.len and text[i] & 0xC0 == 0x80) i += 1;
+    return @intCast(i);
+}
+
 fn field(v: ?std.json.Value, name: []const u8) ?std.json.Value {
     const x = v orelse return null;
     if (x != .object) return null;
     return x.object.get(name);
+}
+fn int(v: ?std.json.Value) ?u32 {
+    const x = v orelse return null;
+    return if (x == .integer and x.integer >= 0) @intCast(x.integer) else null;
 }
 fn str(v: ?std.json.Value) ?[]const u8 {
     const x = v orelse return null;

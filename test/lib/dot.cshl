@@ -1,0 +1,34 @@
+@using @import @path "meta.cshl";
+@using @import @path "traits.cshl";
+
+// x.name for names x's type doesn't have: Dot[T].dot(x, name), a macro
+// given x (a fresh name bound to it: x is worked out once) and name as
+// written. What T has, fields and defs, stays as it is, so an impl's own
+// code can use self.field without coming back here. x:f(args) is
+// (x.f)(x, args), so it comes here too.
+//
+//   Dot[T] = struct{
+//     def dot =~ fn [self as ast, name as ast] inline '(...);
+//   };
+
+// what . was before this file
+`'(def prev_dot = `@id".");
+
+trait Dot =~ fn [T as type] type @struct{
+  def requires = @struct{};
+  def provides = @struct{};
+};
+
+def dot_op =~ fn [v as ast, name as ast] inline '(
+  @if[@compiles(prev_dot(`v, `name)), prev_dot(`v, `name),
+  @if[Dot[@unqualified(@typeof(`v))] == @zero(@type()), prev_dot(`v, `name),
+    Dot[@unqualified(@typeof(`v))].dot(`v, `name)]]
+);
+
+@struct{
+  def Dot = Dot;
+  // the expansion is worked out where x.name is, so what it names is here;
+  // prev_dot also gets at a real member past an impl
+  def prev_dot = prev_dot;
+  `'@bind[`@id("."), dot_op];
+}

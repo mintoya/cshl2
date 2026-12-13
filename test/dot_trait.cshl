@@ -1,0 +1,31 @@
+@using @import @path "lib/meta.cshl";
+@using @import @path "lib/dot.cshl";
+// x.name a type doesn't have goes to its Dot impl; what it has stays its own;
+// x is worked out once however often the impl uses it; x:f(args) is
+// (x.f)(x, args), so it goes there too
+def P = @struct{
+  let x = 3 as int;
+  def Self = @this();
+  def add =~ fn [self as Self, k as int] int self.x + k;
+};
+Dot[P] = @struct{
+  def dot =~ fn [self as ast, name as ast] inline
+    @if[@ast_stringeq(name, "twice"), '((`self).x + (`self).x),
+    @if[@ast_stringeq(name, "plus"), '((`self).add),
+      @compileerror("P has no such member")]];
+};
+let calls = 0;
+def make =~ fn [] P { calls = calls + 1; P() };
+def run =~ fn [] int {
+  let p = P();
+  p.x = 10;
+  def a = p.twice;
+  def b = p:plus(5);
+  def c = make().twice;
+  def d = p:add(1);
+  a + b + c + d
+};
+@if[@compiles(P().nope), @compileerror("a missing member should still fail"), {}];
+fn [] ii {
+  if (run() == 20 + 15 + 6 + 11) and (calls == 1) (0 as ii, 1 as ii)
+}

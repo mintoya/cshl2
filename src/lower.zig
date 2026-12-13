@@ -261,6 +261,38 @@ pub const P = union(enum) {
     ccall: *CcallSt,
 };
 
+/// what the expressions written in one file gave, by where they are: the
+/// last time each was worked out, and how many times it was
+pub const Seen = struct {
+    path: []const u8,
+    file: ?*const astm.FileItem = null,
+    recs: std.AutoArrayHashMapUnmanaged(u64, Rec) = .empty,
+    /// a name's own value is what it shows: macro-made code whose only
+    /// written part is that name doesn't take its place
+    pub const Rec = struct { T: Type, bytes: ?[]const u8, n: u32, leaf: bool };
+    pub fn startOf(key: u64) u32 {
+        return @intCast(key >> 32);
+    }
+    pub fn endOf(key: u64) u32 {
+        return @truncate(key);
+    }
+    fn inFile(self: *Seen, x: SrcRef) bool {
+        if (self.file) |f| return f == x.src;
+        if (x.src.* != .disk or !std.mem.eql(u8, x.src.disk.filename, self.path)) return false;
+        self.file = x.src;
+        return true;
+    }
+    fn extent(self: *Seen, node: Ast, lo: *u32, hi: *u32) void {
+        switch (node) {
+            .nil, .str, .num, .id => |x| if (self.inFile(x)) {
+                lo.* = @min(lo.*, x.off);
+                hi.* = @max(hi.*, x.off + x.len);
+            },
+            .call => |items| for (items) |it| self.extent(it, lo, hi),
+        }
+    }
+};
+
 pub const Frame = struct {
     tag: Tag,
     node: Ast,
@@ -394,7 +426,6 @@ pub const State = struct {
     whendone: List(struct { node: Ast, scope: *Scope }) = .empty,
     /// for errors: the first name each struct and function was bound to,
     /// and where each struct was written
-    type_names: std.AutoHashMapUnmanaged(TypeIdx, []const u8) = .empty,
     fn_names: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
     struct_at: std.AutoHashMapUnmanaged(TypeIdx, SrcRef) = .empty,
     /// constants in rom whose addresses are placed once compiling is done:
@@ -407,6 +438,8 @@ pub const State = struct {
     logs: List(Diag) = .empty,
     /// whether @log prints as it runs, too: ccshl's, not cshl-lsp's
     print_logs: bool = true,
+    /// for the language server: what each expression in one file gave
+    seen: ?*Seen = null,
     /// --profile: where the evaluator's time goes
     prof: ?*Prof = null,
     serial: u32 = 0,
@@ -1280,15 +1313,8 @@ pub const State = struct {
         if (s.names.get(name)) |old| if (old != null)
             return self.fail(at, "`{s}` is already bound in this scope", .{name});
         try s.names.put(self.a, name, v);
-        if (v.loc == .mem and !self.isPtr(v.T)) switch (v.T.raw) {
-            .type => {
-                const t = rd(Type, v).*;
-                if (isUser(t.raw) and self.types.get(t.raw) == .@"struct" and !self.type_names.contains(t.raw))
-                    try self.type_names.put(self.a, t.raw, name);
-            },
-            .Fn => if (!self.fn_names.contains(rd(u32, v).*)) try self.fn_names.put(self.a, rd(u32, v).*, name),
-            else => {},
-        };
+        if (v.loc == .mem and !self.isPtr(v.T) and v.T.raw == .Fn)
+            if (!self.fn_names.contains(rd(u32, v).*)) try self.fn_names.put(self.a, rd(u32, v).*, name);
     }
     pub fn builtinNamed(name: []const u8) ?B {
         inline for (@typeInfo(B).@"enum".field_names) |n| if (std.mem.eql(u8, n, name)) return @field(B, n);
@@ -1310,6 +1336,7 @@ pub const State = struct {
     }
     pub fn finish(self: *State, i: usize, v0: Val) Error!void {
         std.debug.assert(i == self.frames.items.len - 1);
+        if (self.seen != null) try self.note(self.fr(i).node, v0);
         var v = v0;
         // in a function's code a runtime-typed value is runtime: one
         // register, made where it's worked out, not compile-time bytes copied
@@ -1330,6 +1357,39 @@ pub const State = struct {
         self.vals.items.len = f.base;
         self.frames.items.len = i;
         try self.vals.append(self.a, v);
+    }
+    /// node gave v: kept as it is now, by the text node is in seen's file
+    fn note(self: *State, node: Ast, v: Val) Error!void {
+        const sn = self.seen.?;
+        var lo: u32 = std.math.maxInt(u32);
+        var hi: u32 = 0;
+        sn.extent(node, &lo, &hi);
+        if (lo >= hi) return;
+        // a call of nothing ends at its name: its () has no leaves
+        if (node == .call) {
+            const text = sn.file.?.bytes();
+            var k = hi;
+            if (node.call.len == 1) while (k < text.len and (text[k] == ' ' or text[k] == '\t')) {
+                k += 1;
+            };
+            if (k + 1 < text.len and ((text[k] == '(' and text[k + 1] == ')') or (text[k] == '[' and text[k + 1] == ']'))) hi = @intCast(k + 2);
+        }
+        const leaf = node != .call;
+        const gop = try sn.recs.getOrPut(self.a, (@as(u64, lo) << 32) | hi);
+        if (!gop.found_existing) {
+            gop.value_ptr.n = 0;
+            gop.value_ptr.leaf = leaf;
+        } else if (gop.value_ptr.leaf and !leaf) return;
+        gop.value_ptr.leaf = leaf;
+        gop.value_ptr.n += 1;
+        gop.value_ptr.T = v.T;
+        gop.value_ptr.bytes = null;
+        if (v.loc == .mem) if (self.size(deref(v.T))) |n| {
+            // as aligned as compile-time memory is: what's in it is read in place
+            const m = try self.a.alignedAlloc(u8, .fromByteUnits(16), n);
+            @memcpy(m, v.loc.mem[0..n]);
+            gop.value_ptr.bytes = m;
+        } else |_| {};
     }
     pub fn pop(self: *State) Val {
         return self.vals.pop().?;
@@ -1550,6 +1610,15 @@ pub const State = struct {
             1 => {
                 const callee = self.pop();
                 const items = f.node.call;
+                // x.name or x = y with . or = overloaded: x is worked out
+                // first, once, and the overload gets a fresh name bound to it
+                // (a reference stays one), as x:f(args)'s method does, so
+                // splicing it twice doesn't do x twice. name and y are as written
+                if (items.len == 3 and (isId(items[0], ".") or isId(items[0], "=")) and deref(callee.T).raw == .Fn and !self.isPtr(callee.T)) {
+                    try self.vals.append(self.a, callee);
+                    f.step = 3;
+                    return self.pushEval(items[1], f.scope, f.cx);
+                }
                 const args = try self.a.alloc(Arg, items.len - 1);
                 for (items[1..], 0..) |x, k| args[k] = .{ .ast = x };
                 return self.callValue(i, callee, args);
@@ -1559,6 +1628,14 @@ pub const State = struct {
                 const x = try self.astOf(v, at);
                 f.step = 0;
                 f.node = x;
+            },
+            3 => {
+                const recv = self.pop();
+                const callee = self.pop();
+                const args = try self.a.alloc(Arg, 2);
+                args[0] = try self.recvArg(i, recv);
+                args[1] = .{ .ast = f.node.call[2] };
+                return self.callValue(i, callee, args);
             },
             else => unreachable,
         }
@@ -2381,6 +2458,8 @@ pub const State = struct {
         const f = self.fr(i);
         const st = f.p.method;
         const at = srcOf(f.node);
+        // what x:f(args) is: (x.f)(x, args), done
+        if (f.step == 20) return self.finish(i, self.pop());
         const recv = self.pop();
         if (f.step == 10) {
             // @outlineast: the macro's expansion, unevaluated
@@ -2389,25 +2468,17 @@ pub const State = struct {
             for (st.args, 0..) |x, k| args[k] = .{ .ast = x };
             return call.startCall(self, i, self.functions.items[rd(u32, recv).*], args, true);
         }
-        const t = deref(recv.T);
-        const m = (try self.member(t, st.name)) orelse return self.fail(at, "a {f} has no member {s}", .{ fmt.fmtT(self, t), st.name });
-        if (m.m.field) {
-            // x:f(args), f a function pointer x holds: f(x, args), as C's
-            // x->f(x, args)
-            const fp = try ops.memberOf(self, f.cx, recv, m, at);
-            if (self.entry(deref(fp.T))) |e| if (e == .fnptr) {
-                try self.vals.append(self.a, recv);
-                self.become(i, .ccall, .{ .ccall = try self.new(CcallSt, .{ .args = st.args, .fp = fp }) });
-                return;
-            };
-            return self.fail(at, "{s} isn't a function", .{st.name});
-        }
-        const fv = Val{ .T = m.m.type, .loc = .{ .mem = @constCast(m.m.value) } };
-        const args = try self.a.alloc(Arg, st.args.len + 1);
-        args[0] = try self.recvArg(i, recv);
-        for (st.args, 0..) |x, k| args[k + 1] = .{ .ast = x };
-        if (deref(fv.T).raw != .Fn) return self.fail(at, "{s} isn't a function", .{st.name});
-        return call.startCall(self, i, self.functions.items[rd(u32, fv).*], args, false);
+        // x:f(args) is sugar for (x.f)(x, args), with x worked out once: it's
+        // bound to a fresh name, and both places use that. `.` is whatever
+        // it's bound to here, so overloading . overloads : too
+        const x = (try self.recvArg(i, recv)).ast;
+        const callee = try self.a.dupe(Ast, &.{ try self.synth(.id, "."), x, try self.synth(.id, st.name) });
+        const items = try self.a.alloc(Ast, st.args.len + 2);
+        items[0] = .{ .call = callee };
+        items[1] = x;
+        @memcpy(items[2..], st.args);
+        f.step = 20;
+        return self.pushEval(.{ .call = items }, f.scope, f.cx);
     }
     pub fn stCcall(self: *State, i: usize) Error!void {
         const f = self.fr(i);

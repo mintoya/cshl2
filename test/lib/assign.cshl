@@ -1,0 +1,31 @@
+@using @import @path "meta.cshl";
+@using @import @path "traits.cshl";
+
+// x = y where x's type implements Assign: Assign[T].assign(x, y), a macro
+// given x (a fresh name bound to it: x is worked out once) and y as written.
+// Anything else is the = there was: a reference is assigned, and a value that
+// isn't one is still an error.
+//
+//   Assign[T] = struct{
+//     def assign =~ fn [self as ast, value as ast] inline '(...);
+//   };
+
+// what = was before this file
+`'(def prev_assign = `@id"=");
+
+trait Assign =~ fn [T as type] type @struct{
+  def requires = @struct{};
+  def provides = @struct{};
+};
+
+def assign_op =~ fn [l as ast, r as ast] inline '(
+  @if[Assign[@unqualified(@typeof(`l))] == @zero(@type()), prev_assign(`l, `r),
+    Assign[@unqualified(@typeof(`l))].assign(`l, `r)]
+);
+
+@struct{
+  def Assign = Assign;
+  // the expansion is worked out where x = y is, so what it names is here
+  def prev_assign = prev_assign;
+  `'@bind[`@id("="), assign_op];
+}

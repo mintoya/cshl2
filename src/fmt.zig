@@ -58,71 +58,150 @@ pub fn fmtT(self: *State, t: Type) TFmt {
 pub const TFmt = struct {
     s: *State,
     t: Type,
+    /// structs around this one: a struct inside another is shown only so deep,
+    /// since one can point to itself
+    depth: u8 = 0,
+    fn sub(x: TFmt, t: Type) TFmt {
+        return .{ .s = x.s, .t = t, .depth = x.depth + 1 };
+    }
     pub fn format(x: TFmt, w: *std.Io.Writer) std.Io.Writer.Error!void {
         const s = x.s;
         const t = x.t;
         const lv = s.levels(t);
-        if (t.decorators.rest) try w.writeAll("@var(");
-        if (t.decorators.@"&") try w.writeAll("@refT(");
-        if (t.decorators.@"comptime") try w.writeAll("@comptime(");
+        if (t.decorators.rest) try w.writeAll("..");
+        if (t.decorators.@"&") try w.writeAll("&");
+        if (t.decorators.@"comptime") try w.writeAll("comptime ");
         for (lv[0 .. lv.len - 1]) |l| {
-            if (l.@"const") try w.writeAll("@const(");
-            if (l.@"volatile") try w.writeAll("@volatile(");
-            try w.writeAll(if (l.@"*" == .restrict) "@restrict(@ptr(" else "@ptr(");
+            if (l.@"const") try w.writeAll("const ");
+            if (l.@"volatile") try w.writeAll("volatile ");
+            try w.writeAll(if (l.@"*" == .restrict) "*restrict " else "*");
         }
         const base = lv[lv.len - 1];
-        if (base.@"const") try w.writeAll("@const(");
-        if (base.@"volatile") try w.writeAll("@volatile(");
+        if (base.@"const") try w.writeAll("const ");
+        if (base.@"volatile") try w.writeAll("volatile ");
         if (isUser(t.raw)) switch (s.types.get(t.raw)) {
-            .arr => |a| try w.print("@arr[{d}, {f}]", .{ a.len, fmtT(s, a.elem) }),
+            .arr => |a| try w.print("[{d}]{f}", .{ a.len, x.sub(a.elem) }),
             .fnptr => |ts| {
-                try w.writeAll("@fnptr[[");
-                for (ts[0 .. ts.len - 1], 0..) |p, k| try w.print("{s}{f}", .{ if (k == 0) "" else ", ", fmtT(s, p) });
-                try w.print("], {f}]", .{fmtT(s, ts[ts.len - 1])});
+                try w.writeAll("fn(");
+                for (ts[0 .. ts.len - 1], 0..) |p, k| try w.print("{s}{f}", .{ if (k == 0) "" else ", ", x.sub(p) });
+                try w.print(") {f}", .{x.sub(ts[ts.len - 1])});
             },
-            .@"opaque" => |n| try w.print("@opaqueType(\"{s}\")", .{n}),
-            .@"struct" => try structName(s, t.raw, w),
-        } else try w.print("@{s}()", .{@tagName(t.raw)});
-        if (base.@"volatile") try w.writeAll(")");
-        if (base.@"const") try w.writeAll(")");
-        for (lv[0 .. lv.len - 1]) |l| {
-            try w.writeAll(if (l.@"*" == .restrict) "))" else ")");
-            if (l.@"volatile") try w.writeAll(")");
-            if (l.@"const") try w.writeAll(")");
-        }
-        if (t.decorators.@"comptime") try w.writeAll(")");
-        if (t.decorators.@"&") try w.writeAll(")");
-        if (t.decorators.rest) try w.writeAll(")");
+            .@"opaque" => |n| try w.writeAll(n),
+            .@"struct" => |ms| try structText(x, t.raw, ms, w),
+        } else try w.writeAll(shortName(t.raw));
     }
 };
 
-/// what made it and with what, else the name it was first bound to, else
-/// where it was written
-fn structName(s: *State, t: TypeIdx, w: *std.Io.Writer) std.Io.Writer.Error!void {
+/// a built in type as the library's short name for it
+fn shortName(t: TypeIdx) []const u8 {
+    return switch (t) {
+        .ulonglong => "ull",
+        .ulong => "ul",
+        .uint => "ui",
+        .ushort => "us",
+        .uchar => "uc",
+        .slonglong => "ill",
+        .slong => "il",
+        .sint => "ii",
+        .sshort => "is",
+        .schar => "ic",
+        .inlineast => "inline",
+        else => @tagName(t),
+    };
+}
+
+/// its fields, each named and typed; one still being made, what's making
+/// it; one with no fields, where it was written
+fn structText(x: TFmt, t: TypeIdx, ms: []const types.TypeMap.StructMember, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    const s = x.s;
     if (s.pending.get(t)) |ver| {
         const name = if (ver.func) |func| s.fn_names.get(func.id) orelse "<function>" else "<function>";
         return w.print("the result of {s}", .{name});
     }
-    if (s.wherefrom.get(t)) |id| for (s.functions.items) |func| {
-        if (func.id != id) continue;
-        var it = func.cache.valueIterator();
-        while (it.next()) |c| {
-            if (c.val.T.raw != .type or c.val.loc != .mem or rd(Type, c.val).raw != t) continue;
-            try w.writeAll(s.fn_names.get(id) orelse "<function>");
-            try w.writeAll("(");
-            for (c.args, 0..) |x, k| try w.print("{s}{f}", .{ if (k == 0) "" else ", ", fmtV(s, x) });
-            return w.writeAll(")");
+    var fields: usize = 0;
+    for (ms) |m| fields += @intFromBool(m.field);
+    if (fields == 0) {
+        if (s.struct_at.get(t)) |at| switch (at.src.*) {
+            .disk => |d| {
+                const line = std.mem.count(u8, d.content[0..at.off], "\n") + 1;
+                return w.print("struct{{}} at {s}:{d}", .{ d.filename, line });
+            },
+            else => {},
+        };
+        return w.writeAll("struct{}");
+    }
+    if (x.depth >= 2) return w.writeAll("struct{..}");
+    try w.writeAll("struct{");
+    var first = true;
+    for (ms) |m| {
+        if (!m.field) continue;
+        try w.print("{s}{s}: {f}", .{ if (first) "" else ", ", m.name, x.sub(m.type) });
+        first = false;
+    }
+    return w.writeAll("}");
+}
+
+/// where text[start..end] ends once the brackets it opens are closed: the
+/// leaves of a call stop at its last name, before the brackets around it
+pub fn closeBrackets(text: []const u8, start: u32, end: u32) u32 {
+    var depth: u32 = 0;
+    var i: u32 = start;
+    while (i < text.len) : (i += 1) {
+        if (i >= end and depth == 0) return i;
+        switch (text[i]) {
+            '(', '[', '{' => depth += 1,
+            ')', ']', '}' => if (depth > 0) {
+                depth -= 1;
+            } else if (i >= end) return i,
+            '"' => {
+                i += 1;
+                while (i < text.len and text[i] != '"' and text[i] != '\n') : (i += 1) {
+                    if (text[i] == '\\') i += 1;
+                }
+            },
+            else => {},
         }
-    };
-    if (s.type_names.get(t)) |n| return w.writeAll(n);
-    if (s.struct_at.get(t)) |at| switch (at.src.*) {
-        .disk => |d| {
-            const line = std.mem.count(u8, d.content[0..at.off], "\n") + 1;
-            return w.print("@struct at {s}:{d}", .{ d.filename, line });
+    }
+    return @intCast(text.len);
+}
+
+/// node's text, where its first leaf's file has it
+fn nodeText(node: Ast) ?[]const u8 {
+    const first = State.srcOf(node) orelse return null;
+    var lo: u32 = first.off;
+    var hi: u32 = first.off + first.len;
+    leafSpan(node, first.src, &lo, &hi);
+    const text = first.src.bytes();
+    return text[lo..closeBrackets(text, lo, hi)];
+}
+fn leafSpan(node: Ast, src: *const astm.FileItem, lo: *u32, hi: *u32) void {
+    switch (node) {
+        .nil, .str, .num, .id => |x| if (x.src == src) {
+            lo.* = @min(lo.*, x.off);
+            hi.* = @max(hi.*, x.off + x.len);
         },
-        else => {},
-    };
-    return w.print("@struct#{d}", .{@intFromEnum(t)});
+        .call => |items| for (items) |it| leafSpan(it, src, lo, hi),
+    }
+}
+
+/// a function as it was written: fn [its parameters] its result
+fn fnText(s: *State, id: u32, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    const func = for (s.functions.items) |f| {
+        if (f.id == id) break f;
+    } else return w.print("<function {d}>", .{id});
+    try w.writeAll("fn [");
+    for (func.params, 0..) |p, k| try w.print("{s}{s}", .{ if (k == 0) "" else ", ", nodeText(p) orelse "?" });
+    return w.print("] {s}", .{nodeText(func.ret) orelse "?"});
+}
+
+/// whether bytes are text: printable, then maybe zeros. anything else in
+/// chars (a buffer, bits) is numbers, and a zero mid-text would end the line
+/// an editor shows
+fn isText(bytes: []const u8) bool {
+    const text = std.mem.trimEnd(u8, bytes, "\x00");
+    if (text.len == 0) return bytes.len == 0;
+    for (text) |c| if (!(std.ascii.isPrint(c) or c == '\n' or c == '\r' or c == '\t')) return false;
+    return true;
 }
 
 pub fn fmtV(self: *State, v: Val) VFmt {
@@ -146,13 +225,26 @@ pub const VFmt = struct {
             .type => return w.print("{f}", .{fmtT(s, rd(Type, v).*)}),
             .ast, .inlineast => return w.print("'{f}", .{rd(Ast, v).*}),
             .void => return w.writeAll("void"),
-            .Fn => return w.print("<function {d}>", .{rd(u32, v).*}),
+            .Fn => return fnText(s, rd(u32, v).*, w),
             .builtin => return w.print("@{s}", .{@tagName(rd(B, v).*)}),
             else => {},
         }
         if (s.entry(t)) |e| switch (e) {
-            .arr => |a| if (a.elem.raw == .uchar or a.elem.raw == .schar) {
-                return w.print("\"{s}\"", .{v.loc.mem[0..a.len]});
+            .arr => |a| if ((a.elem.raw == .uchar or a.elem.raw == .schar) and isText(v.loc.mem[0..a.len])) {
+                const bytes = v.loc.mem[0..a.len];
+                const text = std.mem.trimEnd(u8, bytes, "\x00");
+                try w.writeByte('"');
+                for (text) |c| switch (c) {
+                    '"' => try w.writeAll("\\\""),
+                    '\\' => try w.writeAll("\\\\"),
+                    '\n' => try w.writeAll("\\n"),
+                    '\r' => try w.writeAll("\\r"),
+                    '\t' => try w.writeAll("\\t"),
+                    else => try w.writeByte(c),
+                };
+                // the zeros after it: C's end of a string
+                for (0..bytes.len - text.len) |_| try w.writeAll("\\0");
+                return w.writeByte('"');
             } else {
                 try w.writeAll("[");
                 const es = s.size(a.elem) catch 0;

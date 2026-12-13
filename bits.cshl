@@ -1,0 +1,187 @@
+@using @import @path "test/lib/meta.cshl";
+@using @import @path "test/lib/dot.cshl";
+@using @import @path "test/lib/assign.cshl";
+@using @import @path "test/lib/traits.cshl";
+@using @import @path "test/lib/errors.cshl";
+@using @import @path "test/lib/iter.cshl";
+@using @import @path "test/lib/slice.cshl";
+@using @import @path "fmt.cshl";
+
+
+def bitT =~ fn 
+  [T as type,width as comptime(uc)]
+  type {
+  def P = struct{
+    def width  = width;
+    let offset = uc();
+    let ptr    = @ptr(T)();
+    def Self = @this();
+    // bitmasks and such, can be integrated into assign and other traits
+    // bit k is bit (offset + k) counting from the lowest of ptr's first byte
+    def read  =~ fn [self as Self] T {
+      def bytes = (self.ptr as ull) as @ptr(@arr(0, uc));
+      let r = 0 as ull;
+      let b = 0 as ull;
+      loop {
+        if b < (width as ull) ({
+          def p = (self.offset as ull) + b;
+          def byte = @get[@at bytes, p / 8] as ull;
+          r = r bor (((byte shr (p % 8)) band 1) shl b);
+          b = b + 1;
+          @repeat();
+        }, {});
+      };
+      @if[T == bool, r != 0, r as T]
+    };
+    def write =~ fn [self as Self, value as T] T {
+      def bytes = (self.ptr as ull) as @ptr(@arr(0, uc));
+      def x = value as ull;
+      let b = 0 as ull;
+      loop {
+        if b < (width as ull) ({
+          def p = (self.offset as ull) + b;
+          def sh = p % 8;
+          def byte = @get[@at bytes, p / 8] as ull;
+          def bit = (x shr b) band 1;
+          @get[@at bytes, p / 8] = ((byte band ((1 shl sh) bxor 255)) bor (bit shl sh)) as uc;
+          b = b + 1;
+          @repeat();
+        }, {});
+      };
+      value
+    };
+  };
+  // a pointer assigns as pointers do; a ref is where the bits are, so
+  // r = v writes v's bits and r:read() reads them
+  def R = struct{
+    let ptr = P();
+    def Self = @this();
+    def read =~ fn [self as Self] T self.ptr:read();
+  };
+  Assign[R] = struct{
+    def assign =~ fn [self as ast, value as ast] inline '((`self).ptr:write(`value));
+  };
+  P |> struct{
+    def ptr = _;
+    def ref = R;
+  }
+};
+
+// the ref to where a bitT pointer points
+def bitRef =~ fn [p as any] any {
+  let r = bitT(@membertype(@typeof(p.ptr)), @typeof(p).width).ref();
+  r.ptr = p;
+  r
+};
+
+def ars =~ fn [N as int] any ~ fn [T as type] type {
+  def rT =  struct{
+    let data = @arr[N,T]();
+    def item = T;
+    def len = N;
+    def get =~ fn [self as @this(),idx as ull] @refT(T) 
+      @get[self.data,idx];
+  };
+  // Iterable[rT] = struct{
+  //   def next =~ fn [self as rT] ?T {
+  //   };
+  // };
+  rT
+};
+
+
+def bitsCt =~ fn [n as any, l as any, t as any] type {
+  def names   = n as @arr(@len[n],ast); // maybe a comptime string
+  def widths  = l as @arr(@len[n],int);
+  def types   = t as @arr(@len[n],type);
+  def total = ~
+    range(0 as ull, @len[n])
+    |> lfold(_,0,in[widths](curr) in[curr,widths](new) curr + @get[widths, new])
+  ;
+  def S = struct{
+    let _data =~ ars(( total +7)/8)uc|();
+    def types = types;
+    def widths = widths;
+    def names = names;
+    def Self = @this();
+    // where name is in names. volatile(ast): what the argument holds, so
+    // get can pass its own name on
+    def index =~ fn [name as volatile(ast)] @comptime(ull) {
+      let k = @len(names) as @comptime(ull);
+      let j = 0;
+      @loop @if[j < @len(names), {
+        @if[@ast_stringeq(name, @ast_string(@get[names, j])), k = j as @comptime(ull)];
+        j = j + 1;
+        @repeat()
+      }];
+      @if[k == (@len(names) as @comptime(ull)), @compileerror("that isn't one of these bits' names")];
+      k
+    };
+    // the k'th's first bit: the widths before it
+    def offset =~ fn [k as @comptime(ull)] @comptime(ull) {
+      let o = 0;
+      let j = 0;
+      @loop @if[j < k, { o = o + @get[widths, j]; j = j + 1; @repeat() }];
+      o as @comptime(ull)
+    };
+    // name's bits: a bitT pointer into _data, to read and write
+    def get =~ fn [self as @refT(Self), name as ast] any {
+      def k = index(name);
+      def off = offset(k);
+      def B = bitT(@get[types, k], @get[widths, k] as @comptime(uc)).ptr;
+      let r = B();
+      r.ptr = ((@where self._data) as ull + (off / 8)) as @unqualified(@typeof(r.ptr));
+      r.offset = (off % 8) as uc;
+      r
+    };
+  };
+  // x.name for a name in names: the ref to its bits, so x.name = v writes
+  Dot[S] = struct{
+    def dot =~ fn [self as ast, name as ast] inline '(bitRef((`self):get(`name)));
+  };
+  S
+};
+def bits =~ fn [i as ast] inline {
+  def ns = @gensym(names);
+  def ws = @gensym(widths);
+  def ts = @gensym(types);
+  def k  = @gensym(k);
+  def n  = @len(i) - 1;
+  def one =~ fn [it as ast] ast '{
+    @get[`ns, `k] = '`(@get[@get[it, 1], 1]);
+    @get[`ts, `k] = `(@get[@get[it, 1], 2]);
+    @get[`ws, `k] = `(@get[it, 2]);
+    `k = `k + 1;
+  };
+  '{
+    let `ns = @arr[`n, ast]();
+    let `ws = @arr[`n, int]();
+    let `ts = @arr[`n, type]();
+    let `k = 0;
+    ..`@apply(one, i);
+    bitsCt(`ns, `ws, `ts)
+  }
+};
+def float_bits =~ bits [
+  mantissa :ui  : 23,
+  exponent :ui  : 8,
+  sign     :bool: 1,
+];
+Format[bool] = struct{
+  def fmt =~ fn [self as bool, io as io.writer]
+    !void tries(void){
+      if (self) (try io:write("true"),try io:write("false"));
+    };
+};
+fn [] ii {
+  def out = file.Writer.init(file.stdout()):writer();
+  let fen1 = @c(@float(),"(float)(5.5)");
+  let nfen1 = @c(@float(),"(float)(-5.5)");
+  let fba = bitcast(float_bits)fen1;
+  fba.sign = true;
+  fen1 = bitcast(typeof fen1)fba;
+
+  fmt(out,"%\n",@c(bool,@regname fen1, "==" ,@regname nfen1));
+  out:flush();
+  0
+}
