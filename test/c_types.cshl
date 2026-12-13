@@ -23,8 +23,8 @@ fn [] ii {
   def r = @c(@sint(), "cshl_point_sum(", @regname(@where(p)), ")");
   let v = val_t();
   v.i = 7 as @sint();
-  def same = (@sizeof(point_t) as ull == @c(ull, "sizeof(", @regname(p), ")"))
-    and (@sizeof(val_t) as ull == @c(ull, "sizeof(", @regname(v), ")"))
+  def same = (@sizeof(point_t) as ull == @c(ull, "sizeof(*", @regname(p), ")"))
+    and (@sizeof(val_t) as ull == @c(ull, "sizeof(*", @regname(v), ")"))
     and (r == 7) and (p.y == 4)
     and (v.i == 7);
   if same (0 as ii, 1 as ii)

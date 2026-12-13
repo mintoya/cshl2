@@ -1,0 +1,8 @@
+// error: @regname takes a runtime value
+// a compile-time value has no register: there's nothing to name
+@using @import @path "lib/meta.cshl";
+
+def k = 3;
+fn [] ii {
+  @c(ii, @regname(k))
+}

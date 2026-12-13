@@ -1,0 +1,28 @@
+// a register C has seen is C's until the function returns: C can keep its
+// address and write through it later, past where anything here reads it.
+// --reuse-registers must give nothing else its place
+@using @import @path "lib/meta.cshl";
+
+def f =~ fn [n as ii] ii {
+  def x = @c(ii, @regname(n));
+  // C keeps where x is
+  def p = @c(@ptr(ii), "&", @regname(x));
+  // values of x's type that come and go
+  let k = 0 as ii;
+  let t = 0 as ii;
+  loop {
+    def a = k * (2 as ii);
+    def b = a + (1 as ii);
+    t = t + b;
+    k = k + (1 as ii);
+    if k < (5 as ii) (@repeat(), {});
+  };
+  // C writes x through what it kept, then reads x
+  @c(void, "*", @regname(p), " += 35");
+  @c(ii, @regname(x)) + t
+};
+
+// the program: it exits 0 when it all holds
+fn [] ii {
+  if (f(7 as ii) == (67 as ii)) (0 as ii, 1 as ii)
+}

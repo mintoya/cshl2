@@ -152,7 +152,7 @@ pub const BuiltinTypes = enum(u8) {
     unbind,
     path,
     cinclude,
-    regname, // (V) the name of the register holding V in the C output, as a compile-time string, for @c's text; a compile-time V is put in a register first. only means something in the function version it was taken in
+    regname, // (V) the name of the register holding V in the C output, as a compile-time string, for @c's text; V is runtime: a reference is the register it's reached through. only means something in the function version it was taken in
     @"extern", // [name, F, [args..], R] F as a C function named name, external: its version for those argument types (runtime C types), giving R, with everything it calls lowered. top level only. what kind of function it is (noreturn, a calling convention) is a declaration of name before it, in the @cincludes
     c, // (T, ..parts) C giving a T (@void() for a statement): its parts are compile-time strings, C text, put together in order; a value goes in as @regname(V). no name in the text is the language's. runtime only, but for T a type: then the text is a C type (struct stat, size_t, int (*)[4], __typeof__(qsort)), with the @cincludes so far, and a struct or union is @opaqueType of its C name; and for T a compile-time C int: then the text is C's integer constant expression (a macro, sizeof, arithmetic), its value
     @"+",

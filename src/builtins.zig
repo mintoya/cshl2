@@ -483,8 +483,9 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
         },
         .regname => {
             try want(self, vs, 1, b, at);
-            const r = try self.materialize(cx, vs[0], at);
-            return self.finish(i, try self.strVal(try std.fmt.allocPrint(self.a, "r{d}", .{r})));
+            if (vs[0].loc != .reg) return self.fail(at, "@regname takes a runtime value: a compile-time one has no register", .{});
+            try self.use(cx, vs[0], at);
+            return self.finish(i, try self.strVal(try std.fmt.allocPrint(self.a, "r{d}", .{vs[0].loc.reg.r})));
         },
         .@"extern" => {
             if (vs.len < 3) return self.fail(at, "@extern takes a name, a function, its arguments' types and its result's: @extern[name, f, [args..], R]", .{});

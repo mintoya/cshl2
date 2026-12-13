@@ -4,6 +4,7 @@ const parse = @import("parse.zig");
 const lower = @import("lower.zig");
 const cgen = @import("cgen.zig");
 const deps = @import("deps.zig");
+const reuse = @import("reuse.zig");
 const clap = @import("clap");
 test "inc" {
     _ = Ast;
@@ -12,6 +13,7 @@ test "inc" {
     _ = @import("ir.zig");
     _ = lower;
     _ = cgen;
+    _ = reuse;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -22,6 +24,7 @@ pub fn main(init: std.process.Init) !void {
         \\--ast           Print the file's ast instead of running it.
         \\--emit-c        Print the program as C instead of running it.
         \\--profile       Print where compiling the file spent its time.
+        \\--reuse-registers  Give values whose lives don't overlap one C variable: smaller stacks, harder to read C.
         \\--test <dir>    Run every .cshl file in dir: each is a program that exits 0, or fails with the error its first line names.
         \\--zig <path>    The zig whose `zig cc` compiles the C (default: zig).
         \\<file>...       The .cshl file to run, then the arguments the program gets (after -- if they start with -).
@@ -41,6 +44,7 @@ pub fn main(init: std.process.Init) !void {
     if (res.args.help != 0)
         return clap.helpToFile(init.io, .stderr(), clap.Help, &params, .{});
     const zig = res.args.zig orelse "zig";
+    reuse_registers = res.args.@"reuse-registers" != 0;
     if (res.args.@"test") |dir| std.process.exit(try runTests(init, arena, dir, zig));
     const files = res.positionals[0];
     const path = if (files.len > 0) files[0] else {
@@ -112,6 +116,8 @@ pub fn main(init: std.process.Init) !void {
     });
 }
 
+/// --reuse-registers: run reuse.zig on every function before it's C
+var reuse_registers = false;
 var prof_lower_ns: u64 = 0;
 var prof_cgen_ns: u64 = 0;
 
@@ -121,6 +127,7 @@ fn compile(s: *lower.State, path: []const u8) ![]const u8 {
     const c_name = try std.fmt.allocPrint(s.a, ".zig-cache/cshl-c/{s}.c", .{std.fs.path.stem(path)});
     const t0 = std.Io.Timestamp.now(s.io, .awake);
     try s.runRoot(path);
+    if (reuse_registers) try reuse.all(s);
     const t1 = std.Io.Timestamp.now(s.io, .awake);
     var out: std.Io.Writer.Allocating = .init(s.a);
     cgen.emit(s, &out.writer, c_name) catch |e| switch (e) {
