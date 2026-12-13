@@ -290,10 +290,43 @@ pub fn convert(self: *State, cx: ?*Version, v: Val, T: Type, at: ?SrcRef) Error!
         writeC(ut, r.loc.mem, x);
         return r;
     }
+    if (vint and self.isFloat(ut)) {
+        const b = State.rdInt(v);
+        const x = b.toInt(i128) catch return self.fail(at, "{f} doesn't fit in a {f}", .{ b, fmt.fmtT(self, T) });
+        const r = try self.newMem(T);
+        State.writeF(ut, r.loc.mem, @floatFromInt(x));
+        return r;
+    }
     if (vint and (ut.raw == .bool and !self.isPtr(ut))) return self.fail(at, "an int isn't a bool", .{});
     if (self.isCInt(uv) and ut.raw == .int and !self.isPtr(ut)) {
         if (cx != null) return self.fail(at, "a runtime value can't be an @int()", .{});
         return self.intVal(try self.bigOf(cx, v, at));
+    }
+    // floats and C's numbers: each to each, as C converts them
+    if ((self.isFloat(uv) and (self.isFloat(ut) or self.isCInt(ut) or (ut.raw == .bool and !self.isPtr(ut)))) or
+        (self.isFloat(ut) and (self.isCInt(uv) or (uv.raw == .bool and !self.isPtr(uv)))))
+    {
+        if (cx == null or self.isCt(v.T)) {
+            const r = try self.newMem(T);
+            if (self.isFloat(uv)) {
+                const x = State.readF(uv, v.loc.mem);
+                if (self.isFloat(ut)) {
+                    State.writeF(ut, r.loc.mem, x);
+                } else if (ut.raw == .bool) {
+                    r.loc.mem[0] = @intFromBool(x != 0);
+                } else {
+                    // as C does: toward zero, and it has to fit
+                    if (std.math.isNan(x) or @abs(x) >= 0x1p127) return self.fail(at, "{d} doesn't fit in a {f}", .{ x, fmt.fmtT(self, T) });
+                    const n: i128 = @intFromFloat(@trunc(x));
+                    if (!fitsC(ut, n)) return self.fail(at, "{d} doesn't fit in a {f}", .{ x, fmt.fmtT(self, T) });
+                    writeC(ut, r.loc.mem, n);
+                }
+            } else State.writeF(ut, r.loc.mem, @floatFromInt(readC(uv, v.loc.mem)));
+            return r;
+        }
+        const l = try self.materialize(cx, v, at);
+        const ver = cx.?;
+        return regVal(ver, try self.castReg(ver, l, T), T, false);
     }
     const scalarV = self.isCInt(uv) or self.isPtr(uv) or (uv.raw == .bool and !self.isPtr(uv));
     const scalarT = self.isCInt(ut) or self.isPtr(ut) or (ut.raw == .bool and !self.isPtr(ut));
@@ -458,12 +491,12 @@ pub fn binop(self: *State, cx: ?*Version, b: B, a0: Val, b0: Val, at: ?SrcRef) E
         return ctIf(r, r.T.raw == .bool);
     }
     // an int meets a C value: it becomes one
-    if (xint and (self.isCInt(ty) or self.isPtr(ty) or ty.raw == .bool)) {
+    if (xint and (self.isCInt(ty) or self.isFloat(ty) or self.isPtr(ty) or ty.raw == .bool)) {
         const to = if (self.isPtr(ty)) self.mk(.slonglong) else ty;
         x = try convert(self, cx, x, to, at);
         tx = to;
     }
-    if (yint and (self.isCInt(tx) or self.isPtr(tx) or tx.raw == .bool)) {
+    if (yint and (self.isCInt(tx) or self.isFloat(tx) or self.isPtr(tx) or tx.raw == .bool)) {
         const to = if (self.isPtr(tx)) self.mk(.slonglong) else tx;
         y = try convert(self, cx, y, to, at);
         ty = to;
@@ -474,9 +507,10 @@ pub fn binop(self: *State, cx: ?*Version, b: B, a0: Val, b0: Val, at: ?SrcRef) E
     const now = ct or cx == null;
     const now_both = now;
     // values that only exist while compiling compare by content
-    if (now_both and (b == .@"==" or b == .@"!=") and (self.isCt(tx) or !(self.isCInt(tx) or self.isPtr(tx) or tx.raw == .bool) or !teq(tx, ty))) {
+    const floats = self.isFloat(tx) and self.isFloat(ty);
+    if (now_both and (b == .@"==" or b == .@"!=") and !floats and (self.isCt(tx) or !(self.isCInt(tx) or self.isPtr(tx) or tx.raw == .bool) or !teq(tx, ty))) {
         if (!teq(tx, ty) and !(tx.raw == ty.raw and tx.raw.get_comptime() != null)) {
-            if (self.isCInt(tx) and self.isCInt(ty)) return self.fail(at, "a {f} and a {f} don't compare: convert one", .{ fmt.fmtT(self, tx), fmt.fmtT(self, ty) });
+            if ((self.isCInt(tx) or self.isFloat(tx)) and (self.isCInt(ty) or self.isFloat(ty))) return self.fail(at, "a {f} and a {f} don't compare: convert one", .{ fmt.fmtT(self, tx), fmt.fmtT(self, ty) });
             return ctIf(try self.boolVal(b == .@"!="), ct);
         }
         const eq = try eqlVal(self, x, y, tx);
@@ -489,8 +523,12 @@ pub fn binop(self: *State, cx: ?*Version, b: B, a0: Val, b0: Val, at: ?SrcRef) E
     var rt: Type = tx;
     if (self.isPtr(tx) and self.isCInt(ty) and (b == .@"+" or b == .@"-")) {
         rt = tx;
-    } else if (self.isCInt(tx) or self.isPtr(tx) or isBool) {
+    } else if (self.isCInt(tx) or self.isFloat(tx) or self.isPtr(tx) or isBool) {
         if (!teq(tx, ty)) return self.fail(at, "a {f} and a {f} don't mix: convert one", .{ fmt.fmtT(self, tx), fmt.fmtT(self, ty) });
+        if (floats) switch (b) {
+            .@"%", .band, .bor, .bxor, .shl, .shr => return self.fail(at, "{s} doesn't apply to a {f}", .{ @tagName(b), fmt.fmtT(self, tx) }),
+            else => {},
+        };
     } else return self.fail(at, "{s} doesn't apply to a {f}{s}", .{ @tagName(b), fmt.fmtT(self, tx), if (now_both) "" else ": only scalars compare there" });
     if (isCmp(b) or logic) rt = self.mk(.bool);
     if (b == .@"<=>") rt = self.mk(.sint);
@@ -511,6 +549,10 @@ pub fn binop(self: *State, cx: ?*Version, b: B, a0: Val, b0: Val, at: ?SrcRef) E
             @as(*align(1) usize, @ptrCast(r.loc.mem)).* = @intCast(z);
             return r;
         }
+        if (floats) {
+            fMath(b, tx, x.loc.mem, y.loc.mem, rt, r.loc.mem);
+            return r;
+        }
         const z = cMath(b, tx, readC(tx, x.loc.mem), readC(ty, y.loc.mem)) orelse return self.fail(at, "division by zero", .{});
         writeC(rt, r.loc.mem, z);
         return r;
@@ -521,6 +563,41 @@ pub fn binop(self: *State, cx: ?*Version, b: B, a0: Val, b0: Val, at: ?SrcRef) E
     const d = try self.newReg(ver, rt);
     try self.emit(ver, .{ .math = .{ .op = mathKind(b), .l = l, .r = r, .d = d } });
     return regVal(ver, d, rt, false);
+}
+
+/// x b y, floats of type t, worked out in t's own precision, as C does
+fn fMath(b: B, t: Type, xp: [*]const u8, yp: [*]const u8, rt: Type, out: [*]u8) void {
+    switch (t.raw) {
+        inline .float, .lfloat => |k| {
+            const F = if (k == .float) f32 else f64;
+            const x = @as(*align(1) const F, @ptrCast(xp)).*;
+            const y = @as(*align(1) const F, @ptrCast(yp)).*;
+            const z: F = switch (b) {
+                .@"+" => x + y,
+                .@"-" => x - y,
+                .@"*" => x * y,
+                .@"/" => x / y,
+                else => {
+                    if (b == .@"<=>") {
+                        writeC(rt, out, @as(i128, @intFromBool(x > y)) - @intFromBool(x < y));
+                        return;
+                    }
+                    out[0] = @intFromBool(switch (b) {
+                        .@"==" => x == y,
+                        .@"!=" => x != y,
+                        .@"<" => x < y,
+                        .@">" => x > y,
+                        .@"<=" => x <= y,
+                        .@">=" => x >= y,
+                        else => unreachable,
+                    });
+                    return;
+                },
+            };
+            @as(*align(1) F, @ptrCast(out)).* = z;
+        },
+        else => unreachable,
+    }
 }
 
 fn ctIf(v: Val, ct: bool) Val {

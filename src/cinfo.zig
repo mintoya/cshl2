@@ -169,6 +169,8 @@ fn spell(s: *State, t: Type, w: *std.ArrayList(u8)) Error!bool {
         .ulong => "unsigned long",
         .slonglong => "long long",
         .ulonglong => "unsigned long long",
+        .float => "float",
+        .lfloat => "double",
         else => {
             const e = s.entry(t) orelse return false;
             switch (e) {
@@ -454,7 +456,8 @@ const AroInfo = struct {
                 .ulong => .ulong,
                 .long_long => .slonglong,
                 .ulong_long => .ulonglong,
-                else => return c.no(s, qt, "is no C int type here", at),
+                // __int128 and the like: C's, by C's name
+                else => return c.asC(s, qt),
             }),
             // an enum is its integer type
             .@"enum" => |e| return if (e.tag) |tag| c.toType(s, tag, null, null, at) else s.mk(.uint),
@@ -475,8 +478,24 @@ const AroInfo = struct {
                     named orelse return c.no(s, qt, "has no name C knows it by", at);
                 return c.opaqueType(s, name, qt);
             },
-            else => return c.no(s, qt, "has no type here", at),
+            .float => |f| switch (f) {
+                .float => return s.mk(.float),
+                .double => return s.mk(.lfloat),
+                // long double and the rest: opaque, by C's name
+                else => return c.asC(s, qt),
+            },
+            // whatever else cshl doesn't make of its own: opaque, by C's
+            // name, laid out as C has it
+            else => return c.asC(s, qt),
         }
+    }
+
+    /// qt as @opaqueType of C's own name for it
+    fn asC(c: *CInfo, s: *State, qt: QualType) Error!Type {
+        var w: std.Io.Writer.Allocating = .init(s.a);
+        // its name without its qualifiers: those are the type's own levels
+        qt.unqualified().print(c.comp.?, &w.writer) catch return error.OutOfMemory;
+        return c.opaqueType(s, w.written(), qt);
     }
 
     fn func(c: *CInfo, s: *State, qt: QualType, at: ?SrcRef) Error!Type {
@@ -491,8 +510,12 @@ const AroInfo = struct {
     fn opaqueType(c: *CInfo, s: *State, name: []const u8, qt: QualType) Error!Type {
         const idx = try s.intern(.{ .@"opaque" = name });
         try c.names.put(s.a, s.types.get(idx).@"opaque", qt);
-        if (qt.sizeofOrNull(c.comp.?)) |size|
-            s.types.setLayout(idx, .{ .size = size, .alignment = @intCast(qt.alignof(c.comp.?)) });
+        if (qt.sizeofOrNull(c.comp.?)) |size| {
+            const alignment = qt.alignof(c.comp.?);
+            // Aro sizes a float by its bits: an 80-bit long double is 10, and
+            // C's sizeof is 16. a size is always a multiple of the alignment
+            s.types.setLayout(idx, .{ .size = std.mem.alignForward(u64, size, alignment), .alignment = @intCast(alignment) });
+        }
         return s.mk(idx);
     }
 

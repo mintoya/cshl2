@@ -15,6 +15,22 @@ def hello = @c(comptime(@arr[6, @c(type, "char")]), "\"hello\"");
 @if[@compiles(@c(comptime(@ptr(@sint())), "0")) == false, {}, @compileerror("a pointer is compile time")];
 // what C won't make a T of isn't one
 @if[@compiles(@c(comptime(P), "1")) == false, {}, @compileerror("1 is a struct cshl_point")];
+// C's float and double are @float() and @lfloat()
+def D = @c(type, "double");
+@if[D == @lfloat(), {}, @compileerror("double isn't @lfloat()")];
+@if[@c(type, "const double") == @const(D), {}, @compileerror("const double isn't @const(double)")];
+@if[(bitcast(ull) @c(comptime(D), "1.0")) == 4607182418800017408, {}, @compileerror("1.0 isn't C's double")];
+// what cshl doesn't make of its own is opaque, by C's name, laid out as C
+// lays it out
+@if[@c(type, "long double") == @opaqueType("long double"), {}, @compileerror("long double isn't opaque")];
+// a value's bytes are C's compiler's, and are as many as the type's size:
+// this is long double's real size, which Aro's own sizeof gets wrong
+def ld = @c(comptime(@c(type, "long double")), "1.0L");
+@if[@c(type, "__int128") == @opaqueType("__int128"), {}, @compileerror("__int128 isn't opaque")];
+def i128 = @c(comptime(@c(type, "__int128")), "-1");
+// a union's double member is one too
+def U = @c(type, "union cshl_val");
+@if[@fieldtype[U, 1] == D, {}, @compileerror("cshl_val's d isn't a double")];
 fn [] ii {
   let q = p;
   if (q.x + q.y == (7 as @sint())) (0 as ii, 1 as ii)

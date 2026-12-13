@@ -1,0 +1,18 @@
+@using @import @path "lib/meta.cshl";
+// C's float and double: @float(), @lfloat()
+def half = (1 as @lfloat()) / (2 as @lfloat());
+// worked out while compiling, in the type's own precision
+@if[half * 3 == (3 as @lfloat()) / 2, {}, @compileerror("1/2 * 3 isn't 3/2")];
+@if[(7 as @float()) / 2 > 3, {}, @compileerror("7/2 isn't more than 3")];
+@if[((half * 3) as ii) == (1 as ii), {}, @compileerror("1.5 isn't 1 as an int")];
+@if[@sizeof(@float()) == 4 and @sizeof(@lfloat()) == 8, {}, @compileerror("float and double aren't 4 and 8")];
+// they don't mix, and % and the bit operators aren't theirs
+@if[@compiles((1 as @lfloat()) + (2 as @float())) == false, {}, @compileerror("a double and a float mix")];
+@if[@compiles((1 as @lfloat()) % (2 as @lfloat())) == false, {}, @compileerror("% applies to a double")];
+// a float that doesn't fit an int isn't one
+@if[@compiles(((1 as @lfloat()) / (0 as @lfloat())) as ii) == false, {}, @compileerror("inf fits an int")];
+fn [] ii {
+  let x = half * 5;
+  let y = x * 4 - 1;
+  if (y > 8) and (y < 10) ((y as ii) - (9 as ii), 1 as ii)
+}

@@ -66,7 +66,7 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
     const at = srcOf(f.node);
     const cx = f.cx;
     switch (b) {
-        inline .void, .bool, .type, .ast, .inlineast, .any, .int, .schar, .sshort, .sint, .slong, .slonglong, .uchar, .ushort, .uint, .ulong, .ulonglong, .Fn => |tb| {
+        inline .void, .bool, .type, .ast, .inlineast, .any, .int, .schar, .sshort, .sint, .slong, .slonglong, .uchar, .ushort, .uint, .ulong, .ulonglong, .float, .lfloat, .Fn => |tb| {
             try want(self, vs, 0, b, at);
             return self.finish(i, try self.typeVal(self.mk(@field(TypeIdx, @tagName(tb)))));
         },

@@ -139,6 +139,7 @@ pub const VFmt = struct {
         if (v.loc == .reg) return w.print("<runtime {f}>", .{fmtT(s, t)});
         if (s.isPtr(t)) return w.print("0x{x}", .{readPtr(v)});
         if (s.isCInt(t)) return w.print("{d}", .{readC(t, v.loc.mem)});
+        if (s.isFloat(t)) return w.print("{d}", .{State.readF(t, v.loc.mem)});
         switch (t.raw) {
             .bool => return w.writeAll(if (v.loc.mem[0] != 0) "true" else "false"),
             .int => return w.print("{f}", .{State.rdInt(v)}),

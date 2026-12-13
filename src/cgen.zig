@@ -191,6 +191,8 @@ const Gen = struct {
                 .ulong => "unsigned long",
                 .slonglong => "long long",
                 .ulonglong => "unsigned long long",
+                .float => "float",
+                .lfloat => "double",
                 else => return s.fail(null, "a {f} is only known while compiling: it can't be in C", .{fmt.fmtT(s, t)}),
             };
             name = try std.fmt.allocPrint(a, "{s}{s}", .{ quals, base });

@@ -21,6 +21,9 @@ pub const TypeIdx = enum(u32) {
     uint,
     ulong,
     ulonglong,
+    // c floating point: float, double
+    float,
+    lfloat,
     //
     builtin,
     Fn,
@@ -81,6 +84,8 @@ pub const BuiltinTypes = enum(u8) {
     uint, // () unsigned c longlong
     ulong, // () unsigned c longlong
     ulonglong, // () unsigned c longlong
+    float, // () c float
+    lfloat, // () c double
     arr, // (N,T) type of an array of N T's
     ptr, // (T) pointer to T
     refT, // (T) referance to T
@@ -319,6 +324,8 @@ pub const Type = struct {
             .ushort => .of(c_ushort),
             .slonglong => .of(c_longlong),
             .ulonglong => .of(c_ulonglong),
+            .float => .of(f32),
+            .lfloat => .of(f64),
             .int => .of(std.math.big.int.Const),
             .builtin => .of(BuiltinTypes),
             .type => .of(Type),

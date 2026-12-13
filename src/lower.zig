@@ -637,6 +637,24 @@ pub const State = struct {
     pub fn isCInt(self: *State, t: Type) bool {
         return !self.isPtr(t) and t.raw.get_cint() != null;
     }
+    pub fn isFloat(self: *State, t: Type) bool {
+        return !self.isPtr(t) and (t.raw == .float or t.raw == .lfloat);
+    }
+    /// a float at p, as the widest float
+    pub fn readF(t: Type, p: [*]const u8) f64 {
+        return switch (t.raw) {
+            .float => @as(*align(1) const f32, @ptrCast(p)).*,
+            .lfloat => @as(*align(1) const f64, @ptrCast(p)).*,
+            else => unreachable,
+        };
+    }
+    pub fn writeF(t: Type, p: [*]u8, x: f64) void {
+        switch (t.raw) {
+            .float => @as(*align(1) f32, @ptrCast(p)).* = @floatCast(x),
+            .lfloat => @as(*align(1) f64, @ptrCast(p)).* = x,
+            else => unreachable,
+        }
+    }
     pub fn isSigned(t: Type) bool {
         return switch (t.raw) {
             .schar, .sshort, .sint, .slong, .slonglong => true,
