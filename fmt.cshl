@@ -50,8 +50,7 @@ Format[int] = struct{
     @bind[len, @at@where(@if[n < 0, 2, 1])];
     @bind[t, @at@where(m / 10)];
     @loop @if[t > 0, { len = len + 1; t = t / 10; @repeat() }];
-    @bind[s, @at(@alloc[@arr[len, @uchar()]])];
-    // len + 0: its own storage, not len's
+    @bind[s, @at@where@arr[len, @uchar()]()];
     @bind[k, @at@where(len + 0)];
     @loop @if[(k == len) or (m > 0), {
       k = k - 1;
@@ -125,42 +124,47 @@ def fmt_rt =~ fn [io as io.writer,format as any,rest as any] !void tries(void){
   };
   {`code}
 };
-
-def pick =~ fn [c as comptime(bool), t as ast, f as ast] inline @if[c, t, f];
-def fmtvars =~ fn [rest as ast] inline {
+def fmt_vars =~ fn [rest as ast] inline {
   @bind[fields, @at@where('([]))];
   @bind[sets, @at@where('([]))];
+  @bind[binds, @at@where('([]))];
   @bind[k, @at@where(1)];
   def r = @gensym(r);
   @loop @if[k < @len(rest), {
     def n = @gensym(arg);
-    fields = '([..`fields, (
-      fn [n as ast, a as ast] inline
-      '(pick(@iscomptime(@typeof(\`a)),
-        def \`n = \`a,
-        let \`n = @unqualified(@typeof(\`a))()
-      ))
-    )(`n, `(@get[rest, k]))]);
-    sets = '([..`sets, (
-      fn [r as ast, n as ast, a as ast] inline
-        '(pick(@iscomptime(@typeof(\`a)),
-          {},
-          (\`r).(\`n) = \`a)
-        )
-    )(`r, `n, `(@get[rest, k]))]);
+    // the argument, worked out once, here: the struct only sees its name
+    def v = @gensym(val);
+    binds = '([..`binds, pick_bind(`v, `(@get[rest, k]))]);
+    fields = '([..`fields, pick_feild(`n, `v)]);
+    sets = '([..`sets, pick_set(`r, `n, `v)]);
     k = k + 1;
     @repeat()
   }];
   '{
+
+    def pick_set =~ fn [r as ast, n as ast, a as ast] inline
+      '(pick(@iscomptime(@typeof(\`a)),
+        {},
+        (\`r).(\`n) = \`a));
+    def pick_feild =~ fn [n as ast, a as ast] inline
+      '(pick(@iscomptime(@typeof(\`a)),
+        def \`n = \`a,
+        let \`n = @unqualified(@typeof(\`a))()));
+    def pick_bind =~ fn [v as ast, a as ast] inline
+      '(pick(@iscomptime(@typeof(\`a)),
+        def \`v = \`a,
+        let \`v = \`a));
+    def pick =~ fn [c as comptime(bool), t as ast, f as ast] inline @if[c, t, f];
+    ..`binds;
     let `r = (@struct{ ..`fields })();
     ..`sets;
     `r as @unqualified(@typeof(`r))
   }
 };
 def fmt =~ fn [writer as ast, format as ast, rest as @var(ast)] inline
-  '(fmt_rt(`writer, `format, fmtvars(`rest)));
-// def print =~ fn [format as ast, rest as @var(ast)]
+  '(fmt_rt(`writer, `format, fmt_vars(`rest)));
 
+/*
 def gpoint =~ fn [T as type] type {
   def point = struct{
     let x =T();
@@ -186,25 +190,16 @@ fn [] ii {
 
     try fmt(stdout,"%, % % %\n",p,p2,5,8);
     try fmt(stdout,"%, %\n",p2,p);
-    try fmt(stdout,"%, % % %\n",p,p2,6,9);
-    try fmt(stdout,"%, %\n",p2,p);
-    try fmt(stdout,"%, % % %\n",p,p2,7,0);
-    try fmt(stdout,"%, %\n",p2,p);
-
-    try fmt(stdout,"%, % % %\n",p,p2,8,1);
-    try fmt(stdout,"%, %\n",p2,p);
-    try fmt(stdout,"%, % % %\n",p,p2,9,2);
-    try fmt(stdout,"%, %\n",p2,p);
-    try fmt(stdout,"%, % % %\n",p,p2,0,3);
-    try fmt(stdout,"%, %\n",p2,p);
-
-    try fmt(stdout,"%, % % %\n",p,p2,1,4);
-    try fmt(stdout,"%, %\n",p2,p);
-    try fmt(stdout,"%, % % %\n",p,p2,2,5);
-    try fmt(stdout,"%, %\n",p2,p);
-    try fmt(stdout,"%, % % %\n",p,p2,3,6);
-    try fmt(stdout,"%, %\n",p2,p);
 
     void()
   } |> ifas(ii) _:is(err_t) (1,0)
+}
+*/
+struct{
+  def do_ct = do_ct;
+  def fmt_rt = fmt_rt;
+  def fmt_vars = fmt_vars;
+  def fmt = fmt ;
+  def Format = Format; 
+  @using @import @path "io.cshl";
 }
