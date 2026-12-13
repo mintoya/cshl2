@@ -1,0 +1,21 @@
+@using @import @path "lib/meta.cshl";
+@cinclude @path "c_types.h";
+// @c(comptime(T), X): C's value of X as a T, whatever C type T is: C makes
+// it, and the bytes are C's
+def P = @c(type, "struct cshl_point");
+def p = @c(comptime(P), "(struct cshl_point){ 3, 'a', 4 }");
+@if[(p.x == 3) and (p.y == 4), {}, @compileerror("p isn't {3, 'a', 4}")];
+@if[@sizeof(@typeof(p)) == @c(comptime(ull), "sizeof(struct cshl_point)"), {}, @compileerror("p isn't a struct cshl_point")];
+// C's char is its own type: a value of it is C's
+def one = @c(comptime(@c(type, "char")), "1");
+def hello = @c(comptime(@arr[6, @c(type, "char")]), "\"hello\"");
+@if[@sizeof(@typeof(hello)) == 6, {}, @compileerror("hello isn't 6 chars")];
+@if[@c(comptime(@bool()), "3 > 2"), {}, @compileerror("3 > 2 is false")];
+// an address only exists when the program runs
+@if[@compiles(@c(comptime(@ptr(@sint())), "0")) == false, {}, @compileerror("a pointer is compile time")];
+// what C won't make a T of isn't one
+@if[@compiles(@c(comptime(P), "1")) == false, {}, @compileerror("1 is a struct cshl_point")];
+fn [] ii {
+  let q = p;
+  if (q.x + q.y == (7 as @sint())) (0 as ii, 1 as ii)
+}

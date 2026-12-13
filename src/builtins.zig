@@ -461,7 +461,13 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
                 // a compile-time int: C's integer constant expression, which
                 // C knows before anything runs
                 const ut = try self.unq(t);
-                if (!self.isCInt(ut)) return self.fail(at, "@c is compile time only as a type or a C int, not a {f}", .{fmt.fmtT(self, t)});
+                if (!self.isCInt(ut)) {
+                    // anything else C has: its bytes, as C makes them
+                    const bytes = try self.cinfo.valueBytes(self, ut, text.items, at);
+                    const r = try self.newMem(t);
+                    @memcpy(r.loc.mem[0..bytes.len], bytes);
+                    return self.finish(i, r);
+                }
                 const x = (try self.cinfo.constant(self, text.items, at)) orelse
                     return self.fail(at, "`{s}` isn't an integer constant expression of the @cincludes", .{text.items});
                 if (!State.fitsC(ut, x)) return self.fail(at, "{d} doesn't fit in a {f}", .{ x, fmt.fmtT(self, t) });

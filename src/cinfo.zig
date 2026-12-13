@@ -16,6 +16,7 @@ const aro = if (options.c_types) @import("aro") else struct {};
 const lower = @import("lower.zig");
 const deps = @import("deps.zig");
 const types = @import("types.zig");
+const fmt = @import("fmt.zig");
 const SrcRef = @import("ast.zig").SrcRef;
 const State = lower.State;
 const Error = lower.Error;
@@ -32,6 +33,160 @@ const Raw = struct { name: []const u8, off: usize, qt: QualType };
 
 pub const CInfo = if (options.c_types) AroInfo else NoInfo;
 
+/// what the C output starts with (see cgen), then the @cincludes so far
+fn prefix(s: *State) Error!std.ArrayList(u8) {
+    var src: std.ArrayList(u8) = .empty;
+    try src.appendSlice(s.a, "#include <string.h>\n#include <stdio.h>\n");
+    for (s.includes.items) |inc| {
+        if (inc.len > 0 and (inc[0] == '<' or inc[0] == '"'))
+            try src.print(s.a, "#include {s}\n", .{inc})
+        else
+            try src.print(s.a, "#include \"{s}\"\n", .{inc});
+    }
+    return src;
+}
+
+/// the bytes of the data at label in assembly: the directives after it,
+/// up to what isn't one
+fn dataOf(a: std.mem.Allocator, text: []const u8, label: []const u8, out: *std.ArrayList(u8)) error{ OutOfMemory, Address, NotData }!void {
+    const little = @import("builtin").cpu.arch.endian() == .little;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    // the label: C's name, or with the _ some targets put before it
+    while (it.next()) |raw| {
+        const l = std.mem.trim(u8, raw, " \t\r");
+        if (!std.mem.endsWith(u8, l, ":")) continue;
+        const n = l[0 .. l.len - 1];
+        if (std.mem.eql(u8, n, label) or (n.len == label.len + 1 and n[0] == '_' and std.mem.eql(u8, n[1..], label))) break;
+    } else return error.NotData;
+    while (it.next()) |raw| {
+        var l = std.mem.trim(u8, raw, " \t\r");
+        if (std.mem.indexOfAny(u8, l, "#;")) |k| if (std.mem.indexOfScalar(u8, l, '"') == null) {
+            l = std.mem.trimEnd(u8, l[0..k], " \t");
+        };
+        if (l.len == 0) continue;
+        const sp = std.mem.indexOfAny(u8, l, " \t") orelse l.len;
+        const d = l[0..sp];
+        const arg = std.mem.trim(u8, l[sp..], " \t");
+        const width: usize = if (std.mem.eql(u8, d, ".byte")) 1 else if (std.mem.eql(u8, d, ".short") or std.mem.eql(u8, d, ".value") or std.mem.eql(u8, d, ".2byte") or std.mem.eql(u8, d, ".hword"))
+            2
+        else if (std.mem.eql(u8, d, ".long") or std.mem.eql(u8, d, ".int") or std.mem.eql(u8, d, ".4byte") or std.mem.eql(u8, d, ".word"))
+            4
+        else if (std.mem.eql(u8, d, ".quad") or std.mem.eql(u8, d, ".8byte") or std.mem.eql(u8, d, ".xword"))
+            8
+        else
+            0;
+        if (width != 0) {
+            var vs = std.mem.splitScalar(u8, arg, ',');
+            while (vs.next()) |v0| {
+                const v = std.mem.trim(u8, v0, " \t");
+                // a number, or what isn't one: a symbol, an address
+                const x: i128 = std.fmt.parseInt(i128, v, 0) catch return error.Address;
+                const u: u128 = @bitCast(x);
+                for (0..width) |k| {
+                    const sh: u7 = @intCast(8 * (if (little) k else width - 1 - k));
+                    try out.append(a, @truncate(u >> sh));
+                }
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, d, ".zero") or std.mem.eql(u8, d, ".space") or std.mem.eql(u8, d, ".skip")) {
+            var vs = std.mem.splitScalar(u8, arg, ',');
+            const n = std.fmt.parseInt(usize, std.mem.trim(u8, vs.next() orelse return error.NotData, " \t"), 0) catch return error.NotData;
+            const fill: u8 = if (vs.next()) |f| std.fmt.parseInt(u8, std.mem.trim(u8, f, " \t"), 0) catch return error.NotData else 0;
+            try out.appendNTimes(a, fill, n);
+            continue;
+        }
+        const zero_end = std.mem.eql(u8, d, ".asciz") or std.mem.eql(u8, d, ".string");
+        if (zero_end or std.mem.eql(u8, d, ".ascii")) {
+            if (arg.len < 2 or arg[0] != '"' or arg[arg.len - 1] != '"') return error.NotData;
+            const q = arg[1 .. arg.len - 1];
+            var k: usize = 0;
+            while (k < q.len) : (k += 1) {
+                if (q[k] != '\\') {
+                    try out.append(a, q[k]);
+                    continue;
+                }
+                k += 1;
+                if (k >= q.len) return error.NotData;
+                switch (q[k]) {
+                    '0'...'7' => {
+                        var v: u16 = 0;
+                        var m: usize = 0;
+                        while (m < 3 and k < q.len and q[k] >= '0' and q[k] <= '7') : (m += 1) {
+                            v = v * 8 + (q[k] - '0');
+                            k += 1;
+                        }
+                        k -= 1;
+                        try out.append(a, @truncate(v));
+                    },
+                    'x' => {
+                        var v: u16 = 0;
+                        while (k + 1 < q.len and std.ascii.isHex(q[k + 1])) {
+                            k += 1;
+                            v = v * 16 + (std.fmt.charToDigit(q[k], 16) catch unreachable);
+                        }
+                        try out.append(a, @truncate(v));
+                    },
+                    'n' => try out.append(a, '\n'),
+                    't' => try out.append(a, '\t'),
+                    'r' => try out.append(a, '\r'),
+                    'b' => try out.append(a, 8),
+                    'f' => try out.append(a, 12),
+                    else => |ch| try out.append(a, ch),
+                }
+            }
+            if (zero_end) try out.append(a, 0);
+            continue;
+        }
+        // anything else ends it: the next section, symbol or what's about it
+        return;
+    }
+}
+
+/// t as C type text, through __typeof__ so it reads as a type name anywhere;
+/// false when t isn't a C type
+fn spell(s: *State, t: Type, w: *std.ArrayList(u8)) Error!bool {
+    const a = s.a;
+    const lv = s.levels(t);
+    const q: []const u8 = if (lv[0].@"const" and lv[0].@"volatile") "const volatile " else if (lv[0].@"const") "const " else if (lv[0].@"volatile") "volatile " else "";
+    if (s.isPtr(t)) {
+        try w.appendSlice(a, "__typeof__(");
+        if (!try spell(s, try s.pointee(t), w)) return false;
+        try w.print(a, " *{s})", .{q});
+        return true;
+    }
+    try w.appendSlice(a, q);
+    const name: []const u8 = switch (t.raw) {
+        .void => "void",
+        .bool => "_Bool",
+        .schar => "signed char",
+        .uchar => "unsigned char",
+        .sshort => "short",
+        .ushort => "unsigned short",
+        .sint => "int",
+        .uint => "unsigned",
+        .slong => "long",
+        .ulong => "unsigned long",
+        .slonglong => "long long",
+        .ulonglong => "unsigned long long",
+        else => {
+            const e = s.entry(t) orelse return false;
+            switch (e) {
+                .@"opaque" => |n| try w.appendSlice(a, n),
+                .arr => |x| {
+                    try w.appendSlice(a, "__typeof__(");
+                    if (!try spell(s, x.elem, w)) return false;
+                    try w.print(a, "[{d}])", .{x.len});
+                },
+                .@"struct", .fnptr => return false,
+            }
+            return true;
+        },
+    };
+    try w.appendSlice(a, name);
+    return true;
+}
+
 /// built with -Dc-types=false: C has no types to give. @c(type, X) is an
 /// error, and an @opaqueType has no layout or members
 const NoInfo = struct {
@@ -39,6 +194,9 @@ const NoInfo = struct {
         return s.fail(at, "this compiler was built without C types (-Dc-types=false)", .{});
     }
     pub fn constant(_: *NoInfo, s: *State, _: []const u8, at: ?SrcRef) Error!?i128 {
+        return s.fail(at, "this compiler was built without C types (-Dc-types=false)", .{});
+    }
+    pub fn valueBytes(_: *NoInfo, s: *State, _: Type, _: []const u8, at: ?SrcRef) Error![]const u8 {
         return s.fail(at, "this compiler was built without C types (-Dc-types=false)", .{});
     }
     pub fn layoutOf(_: *NoInfo, _: *State, _: []const u8) Error!?types.Layout {
@@ -345,20 +503,57 @@ const AroInfo = struct {
         return s.fail(at, "C's {s} {s}", .{ w.buffered(), why });
     }
 
+    /// C's value of text as a T: its bytes, as C lays a T out. C works it
+    /// out itself: `const T cshl_v = (text);` compiled to assembly, where
+    /// cshl_v's initializer is its bytes, for the target. nothing is linked
+    /// or run, so the @cincludes can be anything; kept until a header it read
+    /// changes
+    pub fn valueBytes(_: *CInfo, s: *State, T: Type, text: []const u8, at: ?SrcRef) Error![]const u8 {
+        const a = s.a;
+        const io = s.io;
+        if (s.holdsPtr(T)) return s.fail(at, "a {f} holds an address, which only exists when the program runs", .{fmt.fmtT(s, T)});
+        var spelled: std.ArrayList(u8) = .empty;
+        if (!try spell(s, T, &spelled)) return s.fail(at, "a {f} isn't a C type: @c's compile-time values are C's", .{fmt.fmtT(s, T)});
+        var src = try prefix(s);
+        try src.print(a, "const __typeof__({s}) cshl_v = ({s});\n", .{ spelled.items, text });
+        const dir = ".zig-cache/cshl-c";
+        const key = std.hash.Wyhash.hash(0, src.items);
+        const out_path = try std.fmt.allocPrint(a, dir ++ "/cval-{x:0>16}.s", .{key});
+        const dep_path = try std.fmt.allocPrint(a, "{s}.d", .{out_path});
+        const cwd = std.Io.Dir.cwd();
+        if (!deps.fresh(io, a, out_path, dep_path)) {
+            const tmp = try std.fmt.allocPrint(a, dir ++ "/cval-{x:0>16}-{x}", .{ key, @intFromPtr(s) });
+            const in_path = try std.fmt.allocPrint(a, "{s}.c", .{tmp});
+            const tmp_out = try std.fmt.allocPrint(a, "{s}.s", .{tmp});
+            const tmp_dep = try std.fmt.allocPrint(a, "{s}.d", .{tmp});
+            cwd.createDirPath(io, dir) catch return s.fail(at, "can't make " ++ dir, .{});
+            cwd.writeFile(io, .{ .sub_path = in_path, .data = src.items }) catch return s.fail(at, "can't write {s}", .{in_path});
+            const cc = std.process.run(a, io, .{ .argv = &.{ s.zig, "cc", "-std=gnu11", "-w", "-S", "-MD", "-MF", tmp_dep, "-o", tmp_out, in_path } }) catch
+                return s.fail(at, "can't run {s} cc", .{s.zig});
+            cwd.deleteFile(io, in_path) catch {};
+            if (!cc.term.success()) return s.fail(at, "C can't make a {f} of `{s}`:\n{s}", .{ fmt.fmtT(s, T), text, cc.stderr });
+            // the rule first: a value that's there always has its rule beside it
+            cwd.rename(tmp_dep, cwd, dep_path, io) catch return s.fail(at, "can't write {s}", .{dep_path});
+            cwd.rename(tmp_out, cwd, out_path, io) catch return s.fail(at, "can't write {s}", .{out_path});
+        }
+        const asm_text = cwd.readFileAlloc(io, out_path, a, .limited(1 << 30)) catch return s.fail(at, "can't read {s}", .{out_path});
+        var bytes: std.ArrayList(u8) = .empty;
+        dataOf(a, asm_text, "cshl_v", &bytes) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Address => return s.fail(at, "C's `{s}` holds an address, which only exists when the program runs", .{text}),
+            error.NotData => return s.fail(at, "C's `{s}` isn't data the compiler can read: see {s}", .{ text, out_path }),
+        };
+        const size = try s.size(T);
+        if (bytes.items.len != size) return s.fail(at, "C's `{s}` is {d} bytes, and a {f} is {d}", .{ text, bytes.items.len, fmt.fmtT(s, T), size });
+        return bytes.items;
+    }
+
     fn parse(c: *CInfo, s: *State, at: ?SrcRef) Error!void {
         const includes = s.includes.items;
         if (c.tree != null and c.seen == includes.len and c.asks_seen == c.asks.items.len) return;
         const a = s.a;
         const io = s.io;
-        // what the C output starts with: see cgen
-        var src: std.ArrayList(u8) = .empty;
-        try src.appendSlice(a, "#include <string.h>\n#include <stdio.h>\n");
-        for (includes) |inc| {
-            if (inc.len > 0 and (inc[0] == '<' or inc[0] == '"'))
-                try src.print(a, "#include {s}\n", .{inc})
-            else
-                try src.print(a, "#include \"{s}\"\n", .{inc});
-        }
+        const src = try prefix(s);
         // named by what it includes: the same includes are preprocessed once,
         // and compilers running side by side (ccshl --test) don't share a file
         const dir = ".zig-cache/cshl-c";
