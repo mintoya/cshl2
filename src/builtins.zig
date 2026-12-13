@@ -457,6 +457,18 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
                 const ct = (try self.cinfo.lookup(self, text.items, at)) orelse return self.fail(at, "the @cincludes have no type `{s}`", .{text.items});
                 return self.finish(i, try self.typeVal(ct));
             }
+            if (self.isCt(t)) {
+                // a compile-time int: C's integer constant expression, which
+                // C knows before anything runs
+                const ut = try self.unq(t);
+                if (!self.isCInt(ut)) return self.fail(at, "@c is compile time only as a type or a C int, not a {f}", .{fmt.fmtT(self, t)});
+                const x = (try self.cinfo.constant(self, text.items, at)) orelse
+                    return self.fail(at, "`{s}` isn't an integer constant expression of the @cincludes", .{text.items});
+                if (!State.fitsC(ut, x)) return self.fail(at, "{d} doesn't fit in a {f}", .{ x, fmt.fmtT(self, t) });
+                const r = try self.newMem(t);
+                State.writeC(ut, r.loc.mem, x);
+                return self.finish(i, r);
+            }
             const ver = cx orelse return self.fail(at, "@c is C: it only runs at runtime", .{});
             if (t.raw != .void) try self.checkRuntime(t, at);
             const d = try self.newReg(ver, t);
@@ -467,6 +479,35 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             try want(self, vs, 1, b, at);
             const r = try self.materialize(cx, vs[0], at);
             return self.finish(i, try self.strVal(try std.fmt.allocPrint(self.a, "r{d}", .{r})));
+        },
+        .@"extern" => {
+            if (vs.len < 3) return self.fail(at, "@extern takes a name, a function, its arguments' types and its result's: @extern[name, f, [args..], R]", .{});
+            var it: ?*Scope = f.scope;
+            while (it) |s| : (it = s.parent) if (s.kind == .func) return self.fail(at, "@extern is only allowed at the top level", .{});
+            const name = try self.a.dupe(u8, try self.strOf(cx, vs[0], at));
+            try checkCName(self, name, at);
+            if (deref(vs[1].T).raw != .Fn or self.isPtr(vs[1].T)) return self.fail(at, "@extern's second is the function, not a {f}", .{fmt.fmtT(self, deref(vs[1].T))});
+            const func = self.functions.items[rd(u32, vs[1]).*];
+            const R = try self.typeOf(vs[vs.len - 1], at);
+            if (!(R.raw == .void and !self.isPtr(R))) try self.checkRuntime(R, at);
+            const ts = try self.a.alloc(Type, vs.len - 3);
+            for (vs[2 .. vs.len - 1], ts) |v, *t| {
+                t.* = try self.typeOf(v, at);
+                try self.checkRuntime(t.*, at);
+            }
+            // F as a function of exactly this signature, as `as @fnptr` makes
+            // it: its version, made in a function of its own that's never emitted
+            const holder = try self.newVersion(null, &.{}, self.mk(.void));
+            try self.push(.{ .tag = .eval, .node = .{ .call = &.{} }, .scope = self.root, .cx = holder, .base = 0 });
+            const depth = self.frames.items.len - 1;
+            try call.startSigCall(self, depth, func, try self.fnptrOf(ts, R));
+            try self.run(depth);
+            _ = self.pop();
+            const last = holder.ir.items[holder.ir.items.len - 1];
+            const ver = self.versions.items[last.node.@"fn".fnid];
+            for (self.externs.items) |e| if (e.ver == ver) return self.fail(at, "this function, with these types, is already @extern `{s}`", .{e.name});
+            try self.externs.append(self.a, .{ .name = name, .ver = ver });
+            return self.finish(i, try self.voidVal());
         },
         .cinclude => {
             try want(self, vs, 1, b, at);
@@ -524,6 +565,21 @@ pub fn resolvePath(self: *State, dir: []const u8, rel: []const u8) Error![]const
 }
 
 /// v's text, when it's a compile-time string
+/// an @extern's name: a C name, and not one the C output has already: its
+/// own (main, cshl_..., a letter and a number) or another @extern's
+fn checkCName(self: *State, name: []const u8, at: ?SrcRef) Error!void {
+    const ok = name.len > 0 and !std.ascii.isDigit(name[0]) and for (name) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_') break false;
+    } else true;
+    if (!ok) return self.fail(at, "`{s}` isn't a C name", .{name});
+    const generated = name.len > 1 and std.mem.indexOfScalar(u8, "ftraL", name[0]) != null and for (name[1..]) |ch| {
+        if (!std.ascii.isDigit(ch)) break false;
+    } else true;
+    if (generated or std.mem.startsWith(u8, name, "cshl_"))
+        return self.fail(at, "`{s}` is a name the C output gives its own", .{name});
+    for (self.externs.items) |e| if (std.mem.eql(u8, e.name, name)) return self.fail(at, "`{s}` is already an @extern", .{name});
+}
+
 fn cText(self: *State, v: Val) ?[]const u8 {
     const t = State.deref(v.T);
     if (v.loc != .mem or self.isPtr(t)) return null;

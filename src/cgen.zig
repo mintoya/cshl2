@@ -199,8 +199,31 @@ const Gen = struct {
         return name;
     }
 
+    /// a version's name in C: an @extern's is its own, else f and its id
+    fn fnName(g: *Gen, id: u32) Error![]const u8 {
+        return externName(g.s, id) orelse try std.fmt.allocPrint(g.s.a, "f{d}", .{id});
+    }
+
     fn isVoid(g: *Gen, t: Type) bool {
         return t.raw == .void and !g.s.isPtr(t);
+    }
+
+    /// r{d} gets the value written between setStart and setEnd. a struct
+    /// gets it through one it's copied from, which is initialized with it:
+    /// C can't assign a struct with a const member, only initialize one
+    fn setStart(g: *Gen, w: *std.Io.Writer, v: *Version, d: u32) Error!void {
+        const t = v.regs.items[d];
+        if (State.isUser(t.raw) and !g.s.isPtr(t))
+            try w.print("{{ {s} cshl_v = ", .{try g.ctype(t)})
+        else
+            try w.print("r{d} = ", .{d});
+    }
+    fn setEnd(g: *Gen, w: *std.Io.Writer, v: *Version, d: u32) Error!void {
+        const t = v.regs.items[d];
+        if (State.isUser(t.raw) and !g.s.isPtr(t))
+            try w.print("; memcpy(&r{d}, &cshl_v, sizeof r{d}); }}\n", .{ d, d })
+        else
+            try w.writeAll(";\n");
     }
 
     fn signature(g: *Gen, v: *Version, name: []const u8) Error![]const u8 {
@@ -302,15 +325,21 @@ const Gen = struct {
                         try w.print("r{d} = r{d} {s} r{d};\n", .{ m.d, m.l, op, m.r });
                 },
                 .cast => |c| try w.print("r{d} = ({s})r{d};\n", .{ c.d, try g.ctype(v.regs.items[c.d]), c.l }),
-                .@"fn" => |f| try w.print("r{d} = f{d};\n", .{ f.d, f.fnid }),
+                .@"fn" => |f| try w.print("r{d} = {s};\n", .{ f.d, try g.fnName(@intCast(f.fnid)) }),
                 .call => |c| {
-                    if (!g.isVoid(v.regs.items[c.d])) try w.print("r{d} = ", .{c.d});
+                    const void_ = g.isVoid(v.regs.items[c.d]);
+                    if (!void_) try g.setStart(w, v, c.d);
                     try w.print("r{d}(", .{c.@"fn"});
                     var k: usize = 0;
                     while (c.args[k] != cir.Reg_term) : (k += 1) try w.print("{s}r{d}", .{ if (k == 0) "" else ", ", c.args[k] });
-                    try w.writeAll(");\n");
+                    try w.writeAll(")");
+                    if (void_) try w.writeAll(";\n") else try g.setEnd(w, v, c.d);
                 },
-                .arg => |x| try w.print("r{d} = a{d};\n", .{ x.d, x.idx }),
+                .arg => |x| {
+                    try g.setStart(w, v, x.d);
+                    try w.print("a{d}", .{x.idx});
+                    try g.setEnd(w, v, x.d);
+                },
                 .ret => |r| if (r == cir.Reg_term) try w.writeAll("return;\n") else try w.print("return r{d};\n", .{r}),
                 .ldp => |x| try w.print("r{d} = &r{d};\n", .{ x.d, x.l }),
                 .@"if" => |r| {
@@ -335,7 +364,11 @@ const Gen = struct {
                 },
                 .c => |x| {
                     const text = x.sring.ptr[0..x.sring.len];
-                    if (g.isVoid(v.regs.items[x.d])) try w.print("{s};\n", .{text}) else try w.print("r{d} = ({s});\n", .{ x.d, text });
+                    if (g.isVoid(v.regs.items[x.d])) try w.print("{s};\n", .{text}) else {
+                        try g.setStart(w, v, x.d);
+                        try w.print("({s})", .{text});
+                        try g.setEnd(w, v, x.d);
+                    }
                 },
             }
         }
@@ -369,6 +402,12 @@ fn printValue(s: *State, v: Val, w: *Writer) Error!void {
     try w.writeAll("\");\n");
 }
 
+/// an @extern's version: external, under its name
+fn externName(s: *State, id: u32) ?[]const u8 {
+    for (s.externs.items) |e| if (e.ver.id == id) return e.name;
+    return null;
+}
+
 /// c_name: the C file's name, for #line back to its own lines
 pub fn emit(s: *State, w: *Writer, c_name: []const u8) Error!void {
     var g: Gen = .{ .s = s, .decls = .init(s.a) };
@@ -377,9 +416,11 @@ pub fn emit(s: *State, w: *Writer, c_name: []const u8) Error!void {
     var protos: Writer.Allocating = .init(s.a);
     for (s.versions.items) |v| {
         if (!v.done or v == s.init) continue;
-        const sig = try g.signature(v, try std.fmt.allocPrint(s.a, "f{d}", .{v.id}));
-        try protos.writer.print("static {s};\n", .{sig});
-        try fw.print("static {s} {{\n", .{sig});
+        const ext = externName(s, v.id);
+        const sig = try g.signature(v, try g.fnName(v.id));
+        const linkage = if (ext == null) "static " else "";
+        try protos.writer.print("{s}{s};\n", .{ linkage, sig });
+        try fw.print("{s}{s} {{\n", .{ linkage, sig });
         try g.body(v, fw);
         try fw.writeAll("}\n" ++ c_lines_again);
     }
@@ -387,17 +428,20 @@ pub fn emit(s: *State, w: *Writer, c_name: []const u8) Error!void {
     try g.body(s.init, fw);
     try fw.writeAll("}\n" ++ c_lines_again);
 
-    try fw.writeAll("int main(int argc, char **argv) {\n  (void)argc; (void)argv;\n");
-    const p = s.program.?;
-    if (s.main) |m| {
-        if (s.main_self) {
-            try fw.print("  return f{d}(cshl_init(){s});\n}}\n", .{ m.id, if (s.main_args) ", argc, (void *)argv" else "" });
-        } else try fw.print("  cshl_init();\n  return f{d}({s});\n}}\n", .{ m.id, if (s.main_args) "argc, (void *)argv" else "" });
-    } else {
-        // the top level is compile time: what it gives is its value, printed
-        try fw.writeAll("  cshl_init();\n");
-        try printValue(s, p, fw);
-        try fw.writeAll("  return 0;\n}\n");
+    // a file that gives nothing has no main: what it has is its @externs
+    if (s.hasProgram()) {
+        try fw.writeAll("int main(int argc, char **argv) {\n  (void)argc; (void)argv;\n");
+        const p = s.program.?;
+        if (s.main) |m| {
+            if (s.main_self) {
+                try fw.print("  return f{d}(cshl_init(){s});\n}}\n", .{ m.id, if (s.main_args) ", argc, (void *)argv" else "" });
+            } else try fw.print("  cshl_init();\n  return f{d}({s});\n}}\n", .{ m.id, if (s.main_args) "argc, (void *)argv" else "" });
+        } else {
+            // the top level is compile time: what it gives is its value, printed
+            try fw.writeAll("  cshl_init();\n");
+            try printValue(s, p, fw);
+            try fw.writeAll("  return 0;\n}\n");
+        }
     }
 
     var head: Writer.Allocating = .init(s.a);

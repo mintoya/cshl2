@@ -1,0 +1,12 @@
+@using @import @path "lib/meta.cshl";
+@cinclude @path "module.h";
+// a module: the file gives nothing, so it has no main, and nothing in it is
+// ever called by cshl. a function is made by being called, so @extern does
+// what a call would: makes it, and every path through it, with what each
+// path calls. module.c is the program, and takes both paths
+def pair = @c(type, "struct module_pair");
+def pair_sum =~ fn [p as pair] @sint() ~ p.a + p.b;
+def pair_diff =~ fn [p as pair] @sint() ~ p.a - p.b;
+@extern["module_combine", fn [p as pair, add as @sint()] @sint() ~
+  if add != 0 (pair_sum(p), pair_diff(p)), [pair, @sint()], @sint()];
+{}

@@ -14,12 +14,18 @@ const options = @import("options");
 /// only when built with C types: Aro and zig's API move
 const aro = if (options.c_types) @import("aro") else struct {};
 const lower = @import("lower.zig");
+const deps = @import("deps.zig");
 const types = @import("types.zig");
 const SrcRef = @import("ast.zig").SrcRef;
 const State = lower.State;
 const Error = lower.Error;
 const QualType = aro.QualType;
 const Type = types.Type;
+
+/// what the @cincludes are preprocessed with: the flags the C output is
+/// compiled with (see main), and the macros kept, so what's asked of C can
+/// use them
+const pp_flags = [_][]const u8{ "-std=gnu11", "-w", "-E", "-P", "-dD" };
 
 /// a member of an opaque type, as C has it
 const Raw = struct { name: []const u8, off: usize, qt: QualType };
@@ -30,6 +36,9 @@ pub const CInfo = if (options.c_types) AroInfo else NoInfo;
 /// error, and an @opaqueType has no layout or members
 const NoInfo = struct {
     pub fn lookup(_: *NoInfo, s: *State, _: []const u8, at: ?SrcRef) Error!?Type {
+        return s.fail(at, "this compiler was built without C types (-Dc-types=false)", .{});
+    }
+    pub fn constant(_: *NoInfo, s: *State, _: []const u8, at: ?SrcRef) Error!?i128 {
         return s.fail(at, "this compiler was built without C types (-Dc-types=false)", .{});
     }
     pub fn layoutOf(_: *NoInfo, _: *State, _: []const u8) Error!?types.Layout {
@@ -54,6 +63,13 @@ const AroInfo = struct {
     raws: std.AutoHashMapUnmanaged(types.TypeIdx, []const Raw) = .empty,
     /// the ones asked for, kept: a Field points at its member
     fields: std.AutoHashMapUnmanaged(struct { types.TypeIdx, usize }, State.Field) = .empty,
+    /// what's asked of C that isn't a name in it: each a declaration after
+    /// the @cincludes, which C then says the type or value of
+    asks: std.ArrayList([]const u8) = .empty,
+    /// how many of them the parse saw
+    asks_seen: usize = 0,
+    /// the declaration's name for each C text asked, by kind and text
+    asked: std.StringHashMapUnmanaged([]const u8) = .empty,
 
     /// the type a C type name names: C's words for its ints, "struct x",
     /// "union x", "enum x" or a typedef. null when C has no type by that name
@@ -68,8 +84,80 @@ const AroInfo = struct {
         };
         try c.parse(s, at);
         for (words) |w| if (std.mem.eql(u8, w[0], name)) return try c.toType(s, w[1], null, null, at);
-        const qt = (try c.find(s, name)) orelse return null;
+        const qt = (try c.find(s, name)) orelse (try c.typeOfText(s, name, at)) orelse return null;
         return try c.toType(s, qt, name, null, at);
+    }
+
+    /// the type C text of a type names, more than a name: `int (*)[4]`,
+    /// `__typeof__(qsort)`. null when it's no type: an expression isn't one
+    fn typeOfText(c: *CInfo, s: *State, text: []const u8, at: ?SrcRef) Error!?QualType {
+        const name = (try c.ask(s, 'q', text, "typedef __typeof__({s}) {s};\n", at)) orelse return null;
+        const comp = c.comp.?;
+        const tree = c.tree.?;
+        for (tree.root_decls.items) |i| switch (i.get(tree)) {
+            .typedef => |d| if (std.mem.eql(u8, tree.tokSlice(d.name_tok), name)) {
+                if (d.qt.isInvalid()) return null;
+                return switch (d.qt.type(comp)) {
+                    .typeof => |t| if (t.expr == null) t.base else null,
+                    else => null,
+                };
+            },
+            else => {},
+        };
+        return null;
+    }
+
+    /// the value of C text that's an integer constant expression: what the
+    /// @cincludes define, enum constants, sizeof, arithmetic on them. null
+    /// when it isn't one
+    pub fn constant(c: *CInfo, s: *State, text: []const u8, at: ?SrcRef) Error!?i128 {
+        const name = (try c.ask(s, 'k', text, "static const __typeof__(({s})) {s} = ({s});\n", at)) orelse return null;
+        const comp = c.comp.?;
+        const tree = c.tree.?;
+        for (tree.root_decls.items) |i| switch (i.get(tree)) {
+            .variable => |v| if (std.mem.eql(u8, tree.tokSlice(v.name_tok), name)) {
+                if (v.qt.isInvalid() or !v.qt.isInt(comp)) return null;
+                const init = v.initializer orelse return null;
+                const val = tree.value_map.get(init) orelse return null;
+                return val.toInt(i128, comp);
+            },
+            else => {},
+        };
+        return null;
+    }
+
+    /// the name of the declaration decl makes of text, parsed after the
+    /// @cincludes. decl's places are the text and the name, in that order
+    /// (`{s}` each; a third is the text again). null when C didn't take it:
+    /// then it's dropped, and the parse after is as if it was never asked
+    fn ask(c: *CInfo, s: *State, kind: u8, text: []const u8, comptime decl: []const u8, at: ?SrcRef) Error!?[]const u8 {
+        const key = try std.fmt.allocPrint(s.a, "{c}{s}", .{ kind, text });
+        if (c.asked.get(key)) |name| {
+            try c.parse(s, at);
+            return name;
+        }
+        const name = try std.fmt.allocPrint(s.a, "__cshl_{c}{d}", .{ kind, c.asks.items.len });
+        const n = comptime std.mem.count(u8, decl, "{s}");
+        const line = if (n == 3)
+            try std.fmt.allocPrint(s.a, decl, .{ text, name, text })
+        else
+            try std.fmt.allocPrint(s.a, decl, .{ text, name });
+        try c.asks.append(s.a, line);
+        try c.parse(s, at);
+        const tree = c.tree.?;
+        const there = for (tree.root_decls.items) |i| switch (i.get(tree)) {
+            .typedef => |d| if (std.mem.eql(u8, tree.tokSlice(d.name_tok), name)) break true,
+            .variable => |v| if (std.mem.eql(u8, tree.tokSlice(v.name_tok), name)) break true,
+            else => {},
+        } else false;
+        if (!there) {
+            // not C: parsed again without it when next needed
+            _ = c.asks.pop();
+            c.asks_seen = std.math.maxInt(usize);
+            return null;
+        }
+        try c.asked.put(s.a, key, name);
+        return name;
     }
 
     /// the C type a C type name names: "struct x", "union x", "enum x" or
@@ -259,7 +347,7 @@ const AroInfo = struct {
 
     fn parse(c: *CInfo, s: *State, at: ?SrcRef) Error!void {
         const includes = s.includes.items;
-        if (c.tree != null and c.seen == includes.len) return;
+        if (c.tree != null and c.seen == includes.len and c.asks_seen == c.asks.items.len) return;
         const a = s.a;
         const io = s.io;
         // what the C output starts with: see cgen
@@ -274,21 +362,27 @@ const AroInfo = struct {
         // named by what it includes: the same includes are preprocessed once,
         // and compilers running side by side (ccshl --test) don't share a file
         const dir = ".zig-cache/cshl-c";
-        const key = std.hash.Wyhash.hash(0, src.items);
+        // the flags too: a .i made with others isn't this one
+        const key = std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, std.mem.join(a, " ", &pp_flags) catch return error.OutOfMemory), src.items);
         const out_path = try std.fmt.allocPrint(a, dir ++ "/ctype-{x:0>16}.i", .{key});
+        // the headers it read: one changed since, and it's made again
+        const dep_path = try std.fmt.allocPrint(a, "{s}.d", .{out_path});
         const cwd = std.Io.Dir.cwd();
-        if (cwd.access(io, out_path, .{})) |_| {} else |_| {
+        if (!deps.fresh(io, a, out_path, dep_path)) {
             // written under this State's own names, then moved into place whole
             const tmp = try std.fmt.allocPrint(a, dir ++ "/ctype-{x:0>16}-{x}", .{ key, @intFromPtr(s) });
             const in_path = try std.fmt.allocPrint(a, "{s}.c", .{tmp});
             const tmp_out = try std.fmt.allocPrint(a, "{s}.i", .{tmp});
+            const tmp_dep = try std.fmt.allocPrint(a, "{s}.d", .{tmp});
             cwd.createDirPath(io, dir) catch return s.fail(at, "can't make " ++ dir, .{});
             cwd.writeFile(io, .{ .sub_path = in_path, .data = src.items }) catch return s.fail(at, "can't write {s}", .{in_path});
-            // the flags the C output is compiled with: see main
-            const cc = std.process.run(a, io, .{ .argv = &.{ s.zig, "cc", "-std=gnu11", "-w", "-E", "-P", "-o", tmp_out, in_path } }) catch
+            const argv = try std.mem.concat(a, []const u8, &.{ &.{ s.zig, "cc" }, &pp_flags, &.{ "-MD", "-MF", tmp_dep, "-o", tmp_out, in_path } });
+            const cc = std.process.run(a, io, .{ .argv = argv }) catch
                 return s.fail(at, "can't run {s} cc", .{s.zig});
             cwd.deleteFile(io, in_path) catch {};
             if (!cc.term.success()) return s.fail(at, "the @cincludes didn't preprocess:\n{s}", .{cc.stderr});
+            // the rule first: a .i that's there always has its rule beside it
+            cwd.rename(tmp_dep, cwd, dep_path, io) catch return s.fail(at, "can't write {s}", .{dep_path});
             cwd.rename(tmp_out, cwd, out_path, io) catch return s.fail(at, "can't write {s}", .{out_path});
         }
 
@@ -308,13 +402,20 @@ const AroInfo = struct {
         if (d.inputs.items.len != 1) return s.fail(at, "aro didn't take its input", .{});
         const builtin = comp.generateBuiltinMacros(.include_system_defines) catch return s.fail(at, "aro's builtin macros failed", .{});
         const pp = try a.create(aro.Preprocessor);
-        pp.* = aro.Preprocessor.init(comp, .{ .base_file = d.inputs.items[0].id }) catch return error.OutOfMemory;
-        pp.preprocessSources(.{ .main = d.inputs.items[0], .builtin = builtin }) catch return s.fail(at, "aro couldn't read the @cincludes", .{});
+        // what's asked follows the @cincludes, as if written after them
+        var all: std.ArrayList(u8) = .empty;
+        try all.appendSlice(a, comp.getSource(d.inputs.items[0].id).buf);
+        try all.append(a, '\n');
+        for (c.asks.items) |line| try all.appendSlice(a, line);
+        const main = comp.addSourceFromBuffer("<cshl>", all.items) catch return s.fail(at, "aro couldn't read the @cincludes", .{});
+        pp.* = aro.Preprocessor.init(comp, .{ .base_file = main.id }) catch return error.OutOfMemory;
+        pp.preprocessSources(.{ .main = main, .builtin = builtin }) catch return s.fail(at, "aro couldn't read the @cincludes", .{});
         const tree = try a.create(aro.Tree);
         tree.* = aro.Parser.parse(pp) catch return s.fail(at, "aro couldn't parse the @cincludes", .{});
         c.comp = comp;
         c.tree = tree;
         c.seen = includes.len;
+        c.asks_seen = c.asks.items.len;
         // what was looked up is looked up again, in the new parse
         c.names = .empty;
         c.raws = .empty;

@@ -78,6 +78,8 @@ pub const Function = struct {
 };
 
 /// A runtime function: its IR and the type of each register.
+pub const Extern = struct { name: []const u8, ver: *Version };
+
 pub const Version = struct {
     id: u32,
     func: ?*Function,
@@ -420,6 +422,8 @@ pub const State = struct {
     main_args: bool = false,
     /// the program is a callable: init gives it, and main passes it on
     main_self: bool = false,
+    /// @extern's functions: each version, emitted external under its name
+    externs: List(Extern) = .empty,
 
     pub fn create(a: Allocator, io: std.Io) Error!*State {
         const s = try a.create(State);
@@ -1761,6 +1765,17 @@ pub const State = struct {
                 flat[flat.len - 1] = args[1];
                 self.become(i, .bargs, .{ .bargs = try self.new(BargsSt, .{ .b = b, .args = flat }) });
             },
+            .@"extern" => {
+                if (args.len != 4 or args[2] != .call or !isId(args[2].call[0], "[]"))
+                    return self.fail(at, "@extern takes a name, a function, [argument types] and a result type", .{});
+                const items = args[2].call[1..];
+                const flat = try self.a.alloc(Ast, items.len + 3);
+                flat[0] = args[0];
+                flat[1] = args[1];
+                @memcpy(flat[2 .. flat.len - 1], items);
+                flat[flat.len - 1] = args[3];
+                self.become(i, .bargs, .{ .bargs = try self.new(BargsSt, .{ .b = b, .args = flat }) });
+            },
             else => {
                 const syntax: u32 = switch (b) {
                     .gensym, .unbind, .bind => 1,
@@ -2446,8 +2461,26 @@ pub const State = struct {
             try self.emit(self.init, .{ .ret = cir.Reg_term });
         self.init.done = true;
         self.program = v;
+        // a program has C's main: an @extern can be main only when the file
+        // gives none, nothing
+        if (self.hasProgram()) for (self.externs.items) |e| if (std.mem.eql(u8, e.name, "main"))
+            return self.fail(null, "the file gives a program, which is C's main: an @extern main is for a file that gives nothing", .{});
         // every body is made: compile-time memory is as it'll stay
         try self.placeAddresses();
+    }
+
+    /// the root file gave something: a program, which C's main runs. a file
+    /// that gives nothing (void) has no main of its own
+    pub fn hasProgram(self: *State) bool {
+        const t = deref(self.program.?.T);
+        return !(t.raw == .void and !self.isPtr(t));
+    }
+
+    /// there's a C main to run: the program's, or an @extern main
+    pub fn hasMain(self: *State) bool {
+        if (self.hasProgram()) return true;
+        for (self.externs.items) |e| if (std.mem.eql(u8, e.name, "main")) return true;
+        return false;
     }
 
     // ------------------------------------------------------------ printing

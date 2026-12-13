@@ -1,0 +1,20 @@
+@using @import @path "lib/meta.cshl";
+@cinclude @path "extern.h";
+// @extern[name, f, [args..], R]: f as the C function name, external, with
+// exactly that signature; what kind of function it is, C declares (noreturn)
+def pair = @c(type, "struct cshl_pair");
+// what an @extern calls is lowered with it
+def twice =~ fn [x as @sint()] @sint() ~ x * 2;
+@extern["ext_add", fn [a as @sint(), b as @sint()] @sint() ~ twice(a + b) / 2, [@sint(), @sint()], @sint()];
+@extern["ext_mul_pair", fn [p as pair] @sint() ~ p.a * p.b, [pair], @sint()];
+@extern["ext_quit", fn [c as @sint()] void ~ @c(void, "exit(", @regname(c), ")"), [@sint()], void];
+// a signature it doesn't have, a name the C output has, one taken
+@if[@compiles(@extern["ext_x", fn [a as @sint()] @sint() ~ a, [@uint()], @sint()]) == false, {}, @compileerror("a different signature is taken")];
+@if[@compiles(@extern["f3", fn [a as @sint()] @sint() ~ a, [@sint()], @sint()]) == false, {}, @compileerror("f3 is taken")];
+@if[@compiles(@extern["ext_add", fn [a as @sint()] @sint() ~ a, [@sint()], @sint()]) == false, {}, @compileerror("ext_add is taken twice")];
+// the program: C calls them by name, and ext_quit doesn't return
+fn [] ii {
+  if @c(@sint(), "ext_use()") == 54 (
+    { @c(void, "ext_quit(0)"); 1 as ii },
+    2 as ii)
+}

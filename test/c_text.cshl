@@ -1,0 +1,33 @@
+@using @import @path "lib/meta.cshl";
+@cinclude @path "c_types.h";
+@cinclude "stdlib.h";
+@cinclude "stdio.h";
+// @c(type, X): X is any C type, not only a name
+def sum_t = @c(type, "__typeof__(cshl_point_sum)");
+@if[@c(type, "int (*)[4]") == @ptr(@arr[4, @sint()]), {}, @compileerror("int (*)[4] isn't @ptr(@arr[4, @sint()])")];
+@if[@c(type, "struct cshl_point *") == @ptr(@c(type, "struct cshl_point")), {}, @compileerror("struct cshl_point * isn't a pointer to it")];
+// an expression isn't a type, nor is what isn't C
+@if[@compiles(@c(type, "1 + 2")) == false, {}, @compileerror("1 + 2 is a type")];
+@if[@compiles(@c(type, "not ( C")) == false, {}, @compileerror("not ( C is a type")];
+@if[@c(type, "cshl_ulong_t") == @ulong(), {}, @compileerror("a type isn't found after what isn't C")];
+// @c(comptime(T), X): C's integer constant expression X, a compile-time T:
+// what the @cincludes define, sizeof, arithmetic on them
+def seek_end = @c(comptime(@sint()), "SEEK_END");
+def point_size = @c(comptime(ull), "sizeof(struct cshl_point)");
+@if[@c(comptime(@sint()), "(SEEK_END + 1) * 2") == (seek_end + 1) * 2, {}, @compileerror("arithmetic isn't C's")];
+@if[@compiles(@c(comptime(@uchar()), "1000")) == false, {}, @compileerror("1000 fits a @uchar()")];
+@if[@compiles(@c(comptime(@sint()), "cshl_point_sum")) == false, {}, @compileerror("a function is an integer constant")];
+@if[@compiles(@c(comptime(@ptr(@sint())), "0")) == false, {}, @compileerror("a pointer is compile time")];
+// the program: what C says at compile time is what it says at runtime
+fn [] ii {
+  let p = @c(type, "struct cshl_point")();
+  p.x = 3 as @sint();
+  p.y = 4 as @sint();
+  def sum = @c(sum_t, "cshl_point_sum");
+  let b = @arr[@c(comptime(ull), "2 * sizeof(int)"), uc]();
+  def same = (sum(@where p) == 7)
+    and (seek_end == @c(@sint(), "SEEK_END"))
+    and (point_size == @c(ull, "sizeof(struct cshl_point)"))
+    and (@sizeof(@typeof(b)) as ull == @c(ull, "2 * sizeof(int)"));
+  if same (0 as ii, 1 as ii)
+}

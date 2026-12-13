@@ -3,6 +3,7 @@ const Ast = @import("ast.zig");
 const parse = @import("parse.zig");
 const lower = @import("lower.zig");
 const cgen = @import("cgen.zig");
+const deps = @import("deps.zig");
 const clap = @import("clap");
 test "inc" {
     _ = Ast;
@@ -91,7 +92,13 @@ pub fn main(init: std.process.Init) !void {
         try out.interface.flush();
         return;
     }
-    const exe = try build(init, arena, code, std.fs.path.stem(path), zig) orelse std.process.exit(1);
+    // no main: nothing to run. its C is compiled, to an object, which is
+    // what a file of @externs is for
+    if (!s.hasMain()) {
+        _ = try build(init, arena, code, std.fs.path.stem(path), zig, false) orelse std.process.exit(1);
+        return;
+    }
+    const exe = try build(init, arena, code, std.fs.path.stem(path), zig, true) orelse std.process.exit(1);
     // the program's own arguments: what came after the file
     const argv = try arena.alloc([]const u8, files.len);
     argv[0] = exe;
@@ -126,21 +133,27 @@ fn compile(s: *lower.State, path: []const u8) ![]const u8 {
 }
 
 /// Compiles C with `zig cc`; the executable's path, or null (with why printed).
-fn build(init: std.process.Init, a: std.mem.Allocator, code: []const u8, name: []const u8, zig: []const u8) !?[]const u8 {
+/// not linked: an object, for C with no main
+fn build(init: std.process.Init, a: std.mem.Allocator, code: []const u8, name: []const u8, zig: []const u8, link: bool) !?[]const u8 {
     const dir = ".zig-cache/cshl-c";
     try std.Io.Dir.cwd().createDirPath(init.io, dir);
     const c_path = try std.fmt.allocPrint(a, "{s}/{s}.c", .{ dir, name });
-    const exe_path = try std.fmt.allocPrint(a, "{s}/{s}.out", .{ dir, name });
+    const exe_path = try std.fmt.allocPrint(a, "{s}/{s}.{s}", .{ dir, name, if (link) "out" else "o" });
     const cwd = std.Io.Dir.cwd();
-    // the same C as the last build's, and its executable is there: zig cc
-    // would make the same one, and starting it isn't free
+    // the headers it read
+    const dep_path = try std.fmt.allocPrint(a, "{s}/{s}.d", .{ dir, name });
+    // the same C as the last build's, and its executable is there and newer
+    // than the headers: zig cc would make the same one, and starting it isn't free
     if (cwd.readFileAlloc(init.io, c_path, a, .limited(1 << 26))) |old| {
-        if (std.mem.eql(u8, old, code)) if (cwd.access(init.io, exe_path, .{})) |_| return exe_path else |_| {};
+        if (std.mem.eql(u8, old, code) and deps.fresh(init.io, a, exe_path, dep_path)) return exe_path;
     } else |_| {}
     // the C is written only once zig cc succeeds, so a failed build is redone
     const tmp_path = try std.fmt.allocPrint(a, "{s}/{s}.tmp.c", .{ dir, name });
     try cwd.writeFile(init.io, .{ .sub_path = tmp_path, .data = code });
-    const cc = try std.process.run(a, init.io, .{ .argv = &.{ zig, "cc", "-std=gnu11", "-w", "-o", exe_path, tmp_path } });
+    const cc = try std.process.run(a, init.io, .{ .argv = if (link)
+        &.{ zig, "cc", "-std=gnu11", "-w", "-MD", "-MF", dep_path, "-o", exe_path, tmp_path }
+    else
+        &.{ zig, "cc", "-std=gnu11", "-w", "-c", "-MD", "-MF", dep_path, "-o", exe_path, tmp_path } });
     if (!cc.term.success()) {
         std.debug.print("zig cc failed on {s}:\n{s}", .{ tmp_path, cc.stderr });
         return null;
@@ -244,10 +257,22 @@ fn testFile(init: std.process.Init, a: std.mem.Allocator, path: []const u8, name
         else => return err,
     };
     if (expect_err) |e| return try std.fmt.allocPrint(a, "expected the error \"{s}\", but it compiled", .{e});
-    // a test is a program, `fn [] ii { ... }`: it passes when it exits 0
-    if (s.main == null) return "isn't a program: end it with fn [] ii { ... }, which exits 0 when it holds";
+    // a test is a program, `fn [] ii { ... }`: it passes when it exits 0. or
+    // it's a module, giving nothing: the C beside it, x.c for x.cshl, is the
+    // program, with the module's object linked in
     const stem = try std.fmt.allocPrint(a, "test_{s}", .{std.fs.path.stem(name)});
-    const exe = try build(init, a, code, stem, zig) orelse return "the C didn't compile";
+    const exe = if (s.hasMain())
+        try build(init, a, code, stem, zig, true) orelse return "the C didn't compile"
+    else blk: {
+        const c_main = try std.fmt.allocPrint(a, "{s}.c", .{path[0 .. path.len - ".cshl".len]});
+        std.Io.Dir.cwd().access(init.io, c_main, .{}) catch
+            return "isn't a program: end it with fn [] ii { ... }, which exits 0 when it holds, or give nothing and put the C program beside it as a .c";
+        const obj = try build(init, a, code, stem, zig, false) orelse return "the C didn't compile";
+        const host = try std.fmt.allocPrint(a, ".zig-cache/cshl-c/{s}.host.out", .{stem});
+        const cc = try std.process.run(a, init.io, .{ .argv = &.{ zig, "cc", "-std=gnu11", "-w", "-o", host, c_main, obj } });
+        if (!cc.term.success()) return try std.fmt.allocPrint(a, "{s} didn't compile with the module:\n{s}", .{ c_main, cc.stderr });
+        break :blk host;
+    };
     const run = try std.process.run(a, init.io, .{ .argv = &.{exe} });
     const code_ok = switch (run.term) {
         .exited => |c| c == 0,
