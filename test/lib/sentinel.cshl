@@ -9,6 +9,12 @@ def sentinel =~ fn (v as comptime(any)) type {
     def Sentinel = v;
     def item = T;
     def iterate =~ un(_)_;
+    def static =~ fn [a as @refT(any)] @this() {
+      def base_t =~  @unqualified @typeof a;
+      if @get[a,@len[base_t]-1] != (@this().Sentinel as comptime(T))
+        (@compileerror("sentinel doesnt end with sentinel"));
+     cons(@this()) [p = @where(a)]
+    };
   };
   Convert[r] = @struct{
     def to =~ conversions [
