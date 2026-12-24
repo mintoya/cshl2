@@ -168,20 +168,46 @@ def float_bits =~ bits [
   sign     :bool: 1,
 ];
 Format[bool] = struct{
-  def fmt =~ fn [self as bool, io as io.writer]
+  def fmt =~ fn [self as bool, io as any]
     !void tries(void){
       if (self) (try io:write("true"),try io:write("false"));
     };
 };
 fn [] ii {
   def out = file.Writer.init(file.stdout()):writer();
+  defer out:flush();
+
   let fen1 = @c(@float(),"(float)(5.5)");
   let nfen1 = @c(@float(),"(float)(-5.5)");
+
   let fba = bitcast(float_bits)fen1;
   fba.sign = true;
   fen1 = bitcast(typeof fen1)fba;
+  do_ct {
+    @using @import @path "test/lib/list.cshl";
+    @using @import @path "test/lib/alloc.cshl";
+    def TextWriter = struct{
+      let dest = @ptr(list(uc))();
+      def write =~ fn [self as @this(), msg as any] !void {
+        def bytes = io.writer.toslice(msg);
+        def buf = @at(self.dest);
+        let alloc = comptime_alloc();
+        buf:insert(alloc, buf.len, bytes);
+        (!void).of {}
+      };
+    };
+    let l = list(uc)();
+    def fm =~ cons(TextWriter) [dest = @where(l)];
+    fmt(fm,"hello %%",6 as ii,7 as ull);
+    let buf =~ @at l.items.ptr as @ptr(@arr[l.len,uc]);
+    @log buf;
+  };
 
-  fmt(out,"%\n",@c(bool,@regname fen1, "==" ,@regname nfen1));
-  out:flush();
+  fmt(out,
+    "%\n",
+    @c(bool,
+      @regname(fen1 as any),
+      "==",
+      @regname(nfen1 as any)));
   0
 }

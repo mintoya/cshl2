@@ -16,7 +16,7 @@ def FILE = @opaqueType("FILE");
 def cchar = @opaqueType("char");
 def FILEPTR = @ptr(FILE);
 def fwrite_raw =~ fn [file as FILEPTR,buffer as slice(uc)] ull
-  @c(ull, "fwrite(", @regname(buffer.ptr), ", ", @regname(@sizeof(uc) as ull), ", ", @regname(buffer.len), ", ", @regname(file), ")");
+  @c(ull, "fwrite(", @regname(buffer.ptr as @ptr(uc)), ", ", @regname(@sizeof(uc) as ull), ", ", @regname(buffer.len as ull), ", ", @regname(file), ")");
 def fread_raw =~ fn [file as FILEPTR,buffer as slice(uc)] ull
   @c(ull, "fread(", @regname(buffer.ptr), ", ", @regname(@sizeof(uc) as ull), ", ", @regname(buffer.len), ", ", @regname(file), ")");
 def fread =~ fn [file as FILEPTR,buffer as slice(uc)] !ull {
@@ -125,7 +125,6 @@ def io = @struct{
     def flush =~ fn [self as Self] !void {
       (@at self.v).f(self.v,slice(const uc)(),true)
     };
-    undef toslice;
   };
   def reader = @struct{
     let v = @ptr(ReaderV)();
@@ -178,7 +177,7 @@ def file = @struct{
     def f =~ fn [p as @ptr(io.WriterV), msg as slice(const uc), flush as bool] !void {
       def self = @at(p as @ptr(Self));
       if flush (
-        if @c(ii, "fflush(", @regname(self.file), ")") != 0 (
+        if @c(ii, "fflush(", @regname(self.file as FILEPTR), ")") != 0 (
           (!void).of ioErrors.io as err_t,
           (!void).of {}),
         {

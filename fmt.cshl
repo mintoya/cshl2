@@ -5,6 +5,21 @@
 @using @import @path "test/lib/slice.cshl";
 @using @import @path "io.cshl";
 
+@using @import @path "test/lib/list.cshl";
+@using @import @path "test/lib/alloc.cshl";
+
+// Both writers accept the same messages. Copies share the destination.
+def TextWriter = struct{
+  let dest = @ptr(list(uc))();
+  def write =~ fn [self as @this(), msg as any] !void {
+    def bytes = io.writer.toslice(msg);
+    def buf = @at(self.dest);
+    let alloc = comptime_alloc();
+    buf:insert(alloc, buf.len, bytes);
+    (!void).of {}
+  };
+};
+
 trait Format = ~fn [T as type] type ~struct{
   def requires = struct{
     def fmt =~signature~(T,io.writer)~!void;
@@ -12,8 +27,30 @@ trait Format = ~fn [T as type] type ~struct{
   def provides = struct{};
 };
 
+Format[int] = struct{
+  def int_text =~ fn [n as int] comptime(any) {
+    let m =~ if n < 0 (0 - n, n);
+    let len =~ if n<0 (2,1);
+    @bind[t, @at@where(m / 10)];
+    @loop @if[t > 0, { len = len + 1; t = t / 10; @repeat() }];
+    @bind[s, @at@where@arr[len, @uchar()]()];
+    @bind[k, @at@where(len + 0)];
+    @loop @if[(k == len) or (m > 0), {
+      k = k - 1;
+      @get[s, k] = ch"0" + ((m % 10) as uc);
+      m = m / 10;
+      @repeat()
+    }];
+    @if[n < 0, { @get[s, 0] = ch"-"; }, {}];
+    s
+  };
+  def fmt =~ fn [i as int,io as any] !void
+    tries(void){try io:write(int_text(i));};
+  undef int_text;
+};
+
 Format[ull] = struct{
-  def fmt =~ fn [i as ull,io as io.writer] !void tries(void){
+  def fmt =~ fn [i as ull,io as any] !void tries(void){
     let buf = @arr[20,uc]();
     let s =~ slice(uc).array @where buf;
     let k = 20 as ull;
@@ -30,62 +67,26 @@ Format[ull] = struct{
   };
 };
 Format[ill] = struct{
-  def fmt =~ fn [i as ill,io as io.writer] !void tries(void){
+  def fmt =~ fn [i as ill,io as any] !void tries(void){
     if i < (0 as ill) ({
-      try io:write("-"); 0 - i },i)
-    |> Format[ull].fmt(_ as ull, io)
+      try io:write("-");
+      // Negate only after bringing the minimum signed value into range.
+      ((0 - (i + 1)) as ull) + 1 },i as ull)
+    |> Format[ull].fmt(_, io)
   };
 };
 Format[ii] = struct{
-  def fmt =~ fn [i as ii,io as io.writer] !void 
+  def fmt =~ fn [i as ii,io as any] !void
     tries(void){try Format[ill].fmt(i as ill, io);};
 };
 Format[ui] = struct{
-  def fmt =~ fn [i as ui,io as io.writer] !void 
+  def fmt =~ fn [i as ui,io as any] !void
     tries(void){try Format[ull].fmt(i as ull, io);};
 };
-Format[int] = struct{
-  def int_text =~ fn [n as int] comptime(any) {
-    @bind[m, @at@where(@if[n < 0, 0 - n, n])];
-    @bind[len, @at@where(@if[n < 0, 2, 1])];
-    @bind[t, @at@where(m / 10)];
-    @loop @if[t > 0, { len = len + 1; t = t / 10; @repeat() }];
-    @bind[s, @at@where@arr[len, @uchar()]()];
-    @bind[k, @at@where(len + 0)];
-    @loop @if[(k == len) or (m > 0), {
-      k = k - 1;
-      @get[s, k] = ch"0" + ((m % 10) as uc);
-      m = m / 10;
-      @repeat()
-    }];
-    @if[n < 0, { @get[s, 0] = ch"-"; }, {}];
-    s
-  };
-  def fmt =~ fn [i as int,io as io.writer] !void
-    tries(void){try io:write(int_text(i));};
-  undef int_text;
-};
-
-
-
 def do_ct =~ fn [body as ast] inline '((fn [] comptime(any) `body)());
-def fmt_rt =~ fn [io as io.writer,format as any,rest as any] !void tries(void){
-  let code =~ 
-  do_ct{
-    let text = '([]);
-    range(0,@len(@typeof rest)) 
-    |> each {
-      def nameast = @id@fieldname(@typeof(rest),_);
-      def getValue =~ un(a) '((`@id".")(rest,`a));
-      def try_format =~ un(a) '
-        try Format[@unqualified @typeof `a].fmt(`a,io);
-      text = '([..`text, `(try_format getValue nameast)]);
-    };
-    text
-  } 
-  |>
-  do_ct{
-    def text = _;
+def format_code =~ fn [format as any, text as astval] ast {
+    def literal =~ fn [code as astval, bytes as any] ast
+      '([..`code, (try io:write(`bytes))]);
     @if[@iscomptime(@typeof(format)) and (@unqualified(@membertype[@typeof(format)]) == uc), {},
       @compileerror("the format is a compile-time string: an array of comptime(uc)")];
     def seg =~ fn [str as any, a as int, b as int] comptime(any) {
@@ -101,14 +102,14 @@ def fmt_rt =~ fn [io as io.writer,format as any,rest as any] !void tries(void){
     @loop @if[i < @len(format), {
       @if[(@get[format, i] == ch"/") and (i + 1 < @len(format)), {
         @if[@get[format, i + 1] == ch"%", {
-          @if[i > start, { code = '([..`code, (try io:write(`(seg(format, start, i))))]); }, {}];
+          @if[i > start, { code = literal(code, seg(format, start, i)); }, {}];
           start = i + 1;
           i = i + 1;
         }, {}];
       },
       @if[@get[format, i] == ch"%", {
         @if[f + 1 >= @len(text), @compileerror("the format has more %s than there are values"), {}];
-        @if[i > start, { code = '([..`code, (try io:write(`(seg(format, start, i))))]); }, {}];
+        @if[i > start, { code = literal(code, seg(format, start, i)); }, {}];
         code = '([..`code, `@get[text, f + 1]]);
         f = f + 1;
         start = i + 1;
@@ -118,10 +119,26 @@ def fmt_rt =~ fn [io as io.writer,format as any,rest as any] !void tries(void){
     }];
     @if[f + 1 != @len(text), @compileerror("there are more values than %s in the format"), {}];
     @if[@len(format) > start, {
-      code = '([..`code, (try io:write(`(seg(format, start, @len(format)))))]);
+      code = literal(code, seg(format, start, @len(format)));
     }, {}];
     code
-  };
+};
+
+def fmt_rt =~ fn [io as any,format as any,rest as any] !void tries(void){
+  let code =~
+  do_ct{
+    let text = '([]);
+    range(0,@len(@typeof rest))
+    |> each {
+      def nameast = @id@fieldname(@typeof(rest),_);
+      def getValue =~ un(a) '((`@id".")(rest,`a));
+      def try_format =~ un(a) '
+        try Format[@unqualified @typeof `a].fmt(`a,io);
+      text = '([..`text, `(try_format getValue nameast)]);
+    };
+    text
+  }
+  |> format_code(format, _);
   {`code}
 };
 def fmt_vars =~ fn [rest as ast] inline {
@@ -135,7 +152,7 @@ def fmt_vars =~ fn [rest as ast] inline {
     // the argument, worked out once, here: the struct only sees its name
     def v = @gensym(val);
     binds = '([..`binds, pick_bind(`v, `(@get[rest, k]))]);
-    fields = '([..`fields, pick_feild(`n, `v)]);
+    fields = '([..`fields, pick_field(`n, `v)]);
     sets = '([..`sets, pick_set(`r, `n, `v)]);
     k = k + 1;
     @repeat()
@@ -146,7 +163,7 @@ def fmt_vars =~ fn [rest as ast] inline {
       '(pick(@iscomptime(@typeof(\`a)),
         {},
         (\`r).(\`n) = \`a));
-    def pick_feild =~ fn [n as ast, a as ast] inline
+    def pick_field =~ fn [n as ast, a as ast] inline
       '(pick(@iscomptime(@typeof(\`a)),
         def \`n = \`a,
         let \`n = @unqualified(@typeof(\`a))()));
@@ -164,42 +181,26 @@ def fmt_vars =~ fn [rest as ast] inline {
 def fmt =~ fn [writer as ast, format as ast, rest as @var(ast)] inline
   '(fmt_rt(`writer, `format, fmt_vars(`rest)));
 
-/*
-def gpoint =~ fn [T as type] type {
-  def point = struct{
-    let x =T();
-    let y =T();
-  };
-  `(if Format[T] != void ('{
-    Format[point] = struct{
-      def ofmt = fmt;
-      def fmt =~ fn [p as point,io as io.writer] !void 
-        tries(void)
-          try ofmt(io,"{%,%}",p.x,p.y);
-      undef ofmt;
-    };
-  },'{
-  }));
-  point
+def fmt_render =~ fn [format as any, rest as any] comptime(any) {
+  let buf = list(uc)();
+  let out = TextWriter();
+  out.dest = (@where buf);
+  def result = fmt_rt(out, format, rest);
+  if result:is(err_t) (@compileerror("compile-time formatting failed"));
+  let bytes = @arr[buf.len, uc]();
+  range(0 as ull, buf.len) |> each{ @get[bytes,_] = buf:get(_); };
+  bytes
 };
-fn [] ii {
-  def stdout = file.Writer.init(file.stdout()):writer();
-  def p =~ cons(gpoint(ii)) [x = 1,y = 2];
-  def p2 =~ cons(gpoint typeof p) [ x = p, y =~ cons() [x = 3, y = 4]];
-  tries(void){
+def fmt_ct =~ fn [format as ast, rest as @var(ast)] inline
+  '((fn [] comptime(any) fmt_render(`format, fmt_vars(`rest)))());
 
-    try fmt(stdout,"%, % % %\n",p,p2,5,8);
-    try fmt(stdout,"%, %\n",p2,p);
-
-    void()
-  } |> ifas(ii) _:is(err_t) (1,0)
-}
-*/
 struct{
   def do_ct = do_ct;
   def fmt_rt = fmt_rt;
   def fmt_vars = fmt_vars;
-  def fmt = fmt ;
-  def Format = Format; 
+  def fmt = fmt;
+  def fmt_ct = fmt_ct;
+  def fmt_render = fmt_render;
+  def Format = Format;
   @using @import @path "io.cshl";
 }

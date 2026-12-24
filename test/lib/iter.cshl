@@ -2,23 +2,23 @@
 @using @import @path "meta.cshl";
 
 
-trait Iterable =~ fn [T as type] type @struct{
+trait Iterable =~ fn [T as type] type struct{
   def iter_result =~ fn [T as type] volatile(type) 
     if @iscomptime(T) (volatile(T),T);
-  def requires = @struct{
+  def requires = struct{
     def next =~ signature~(@refT(T))(iter_result( ?(T.item) ))
   };
-  @unbind iter_result;
-  def provides = @struct{};
+  undef iter_result;
+  def provides = struct{};
 };
 def range =~ fn [start as any, end as @typeof(start)] any { 
   // its block can't see start and end: they're runtime. they go in after
-  def result = @struct{
+  def result = struct{
     def item = @unqualified(@typeof(start));
     let place = item();
     let end = item();
   };
-  Iterable[result] = @struct{
+  Iterable[result] = struct{
     def next =~ fn [self as @refT(result)]
       (if @iscomptime(result.item) (volatile(?(result.item)), ?(result.item))) {
       if self.place < self.end
@@ -26,17 +26,15 @@ def range =~ fn [start as any, end as @typeof(start)] any {
          @returntype().of null)
     };
   };
-  let r = result();
-  r.place = start;
-  r.end = end;
-  r
+  cons(result)
+    [place = start, end = end]
 };
 
-def forever = @struct{
+def forever = struct{
   def item = ull;
   let place = 0 as ull;
 };
-Iterable[forever] = @struct{
+Iterable[forever] = struct{
   def next =~ fn [self as @refT(forever)] ?ull
     (@returntype().of postinc(self.place,1));
 };
@@ -45,7 +43,7 @@ def next_result =~ fn [T as type] type ~
   if @iscomptime(T) (volatile(?T), ?T);
 
 
-def callable_of =~ fn [g as any] type @struct{
+def callable_of =~ fn [g as any] type struct{
   def Self = @this();
   def call = g;
   `'@bind[`@id("()"), fn [this as Self, x as any] any ~ call(x)];
@@ -55,12 +53,12 @@ def as_callable =~ fn [f as any] any ~
   @if[@typeof(f) == @Fn(), callable_of(f)(), f];
 
 def mapped =~ fn [I as type, F as type] type {
-  def result = @struct{
+  def result = struct{
     def item = @typeof(@zero(F)(@zero(I.item)));
     let inner = @ptr(I)();
     let f = @zero(F);
   };
-  Iterable[result] = @struct{
+  Iterable[result] = struct{
     def next =~ fn [self as @refT(result)] next_result(result.item) {
       // a zero map has nothing under it: nothing to give
       if (self.inner as ull) == (0 as ull) (@returntype().of(null), {
@@ -83,12 +81,12 @@ def map =~ fn [it as @refT(any), f as any] any {
 def map_ =~ fn [a as ast] inline '{ map(_,`a) };
 
 def filtered =~ fn [I as type, F as type] type {
-  def result = @struct{
+  def result = struct{
     def item = I.item;
     let inner = @ptr(I)();
     let f = @zero(F);
   };
-  Iterable[result] = @struct{
+  Iterable[result] = struct{
     def next =~ fn [self as @refT(result)] next_result(result.item) {
       let res = @returntype().of(null);
       // a zero filter has nothing under it. otherwise: goes again past each
@@ -115,13 +113,13 @@ def filter =~ fn [it as @refT(any), f as any] any {
 def filter_ =~ fn [a as ast] inline '{ filter(_, `a) };
 
 def untilled =~ fn [I as type, F as type] type {
-  def result = @struct{
+  def result = struct{
     def item = I.item;
     let inner = @ptr(I)();
     let f = @zero(F);
     let done = false;
   };
-  Iterable[result] = @struct{
+  Iterable[result] = struct{
     def next =~ fn [self as @refT(result)] next_result(result.item) {
       let res = @returntype().of(null);
       // a zero until has nothing under it
@@ -155,14 +153,14 @@ def flatmap =~ fn [iter as @refT(any),f as any] any {
   def firstnext = Iterable[@unqualified(@typeof iter)].next;
   def nextnext  = Iterable[inner_state].next;
 
-  def rT = @struct{
+  def rT = struct{
     def item = innermost_type;
     let parent = (@ptr@typeof(iter))();
     let child  = inner_state();
     let started = false as bool;
     let yiter = @zero(@typeof(yiter));
   };
-  Iterable[rT] = @struct{
+  Iterable[rT] = struct{
     def next =~ fn [self as @refT(rT)] ?(innermost_type) {
       let yield = null as @returntype();
       loop {
@@ -227,7 +225,7 @@ def lfold =~ fn (iter as any, start as any, folder as any) any {
   state
 };
 
-@struct{
+struct{
   def Iterable = Iterable;
   def range = range;
   def forever = forever;
