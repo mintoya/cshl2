@@ -50,7 +50,7 @@ def sum =~ fn [M as any] type {
       // the member its type is, whatever qualifies it (a compile-time v too)
       r.tag = index(@unqualified(@typeof(v))) as uc;
       // its bytes: setting up storage, not assigning, so a const v goes in too
-      def B = @arr[@sizeof(@typeof(v)), uc];
+      def B = @arr[@sizeof(@unqualified(@typeof(v))), uc];
       @at((@where r.data) as @ptr(B)) = @at((@where v) as @ptr(B));
       r
     };
@@ -172,7 +172,7 @@ def narrow =~ fn [v as any, T as type] T @if[is_sum(T), {
   let r = T();
   r.tag = @get[@at tags, v.tag];
   // as many bytes as the smaller of the two holds: T can be wider than S
-  @if[@sizeof(@typeof(v.data)) < @sizeof(@typeof(r.data)),
+  @if[@sizeof(@unqualified(@typeof(v.data))) < @sizeof(@unqualified(@typeof(r.data))),
     @at((@where r.data) as @ptr(@typeof(v.data))) = v.data,
     r.data = @at((@where v.data) as @ptr(@typeof(r.data)))];
   r

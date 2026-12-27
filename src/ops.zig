@@ -123,8 +123,7 @@ pub fn get(self: *State, cx: ?*Version, x: Val, idx: Val, at: ?SrcRef) Error!Val
     const e = self.entry(t) orelse return self.fail(at, "@get takes an array or an ast, not a {f}", .{fmt.fmtT(self, t)});
     if (e != .arr) return self.fail(at, "@get takes an array or an ast, not a {f}", .{fmt.fmtT(self, t)});
     const es = try self.size(e.arr.elem);
-    var et = try self.partOf(t, e.arr.elem);
-    if (t.decorators.@"comptime") et.decorators.@"comptime" = true;
+    const et = try self.partOf(t, e.arr.elem);
     // a place in compile-time memory, at an index worked out while compiling
     if (x.loc == .mem and (cx == null or self.isCt(idx.T))) {
         const k = try self.usizeOf(cx, idx, at);
@@ -256,6 +255,8 @@ pub fn convert(self: *State, cx: ?*Version, v: Val, T: Type, at: ?SrcRef) Error!
     // a reference to an ast takes the caller's ast, whatever it's typed
     if (T.decorators.@"&" and T.raw == .ast and self.levels(T).len == 1)
         return placeOf(self, cx, v, at);
+    if (cx != null and self.isCt(T) and !self.isCt(vt))
+        return self.fail(at, "a runtime value can't be compile time", .{});
     if (T.decorators.@"&") {
         if (!teq(try self.unq(vt), try self.unq(deref(T))))
             return self.fail(at, "a {f} can't be a {f}", .{ fmt.fmtT(self, vt), fmt.fmtT(self, T) });
@@ -266,20 +267,14 @@ pub fn convert(self: *State, cx: ?*Version, v: Val, T: Type, at: ?SrcRef) Error!
     if (teq(vt, T)) return value(self, cx, v, at);
     const uv = try self.unq(vt);
     const ut = try self.unq(T);
-    if (teq(uv, ut)) {
-        if (T.decorators.@"comptime" and cx != null and !self.isCt(vt)) return self.fail(at, "a runtime value can't be compile time", .{});
-        return retype(self, cx, v, T, at);
-    }
+    if (teq(uv, ut)) return retype(self, cx, v, T, at);
     // arrays whose items differ only in being compile time
     if (self.entry(uv)) |ea| if (self.entry(ut)) |eb| if (ea == .arr and eb == .arr and ea.arr.len == eb.arr.len) {
         var x = ea.arr.elem;
         var y = eb.arr.elem;
         x.decorators.@"comptime" = false;
         y.decorators.@"comptime" = false;
-        if (teq(x, y)) {
-            if (self.isCt(eb.arr.elem) and cx != null and !self.isCt(ea.arr.elem)) return self.fail(at, "a runtime value can't be compile time", .{});
-            return retype(self, cx, v, T, at);
-        }
+        if (teq(x, y)) return retype(self, cx, v, T, at);
     };
     const vint = uv.raw == .int and !self.isPtr(uv);
     if (vint and self.isCInt(ut)) {
@@ -299,7 +294,6 @@ pub fn convert(self: *State, cx: ?*Version, v: Val, T: Type, at: ?SrcRef) Error!
     }
     if (vint and (ut.raw == .bool and !self.isPtr(ut))) return self.fail(at, "an int isn't a bool", .{});
     if (self.isCInt(uv) and ut.raw == .int and !self.isPtr(ut)) {
-        if (cx != null) return self.fail(at, "a runtime value can't be an @int()", .{});
         return self.intVal(try self.bigOf(cx, v, at));
     }
     // floats and C's numbers: each to each, as C converts them

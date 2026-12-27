@@ -4,7 +4,6 @@ const parse = @import("parse.zig");
 const lower = @import("lower.zig");
 const cgen = @import("cgen.zig");
 const deps = @import("deps.zig");
-const reuse = @import("reuse.zig");
 const clap = @import("clap");
 test "inc" {
     _ = Ast;
@@ -13,7 +12,6 @@ test "inc" {
     _ = @import("ir.zig");
     _ = lower;
     _ = cgen;
-    _ = reuse;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -124,13 +122,11 @@ var prof_cgen_ns: u64 = 0;
 /// The file, lowered to C.
 fn compile(s: *lower.State, path: []const u8) ![]const u8 {
     // the C file build writes it to, for #line back to its own lines
-    const c_name = try std.fmt.allocPrint(s.a, ".zig-cache/cshl-c/{s}.c", .{std.fs.path.stem(path)});
     const t0 = std.Io.Timestamp.now(s.io, .awake);
     try s.runRoot(path);
-    if (reuse_registers) try reuse.all(s);
     const t1 = std.Io.Timestamp.now(s.io, .awake);
     var out: std.Io.Writer.Allocating = .init(s.a);
-    cgen.emit(s, &out.writer, c_name) catch |e| switch (e) {
+    cgen.emit(s, &out.writer) catch |e| switch (e) {
         error.WriteFailed => return error.OutOfMemory,
         else => |x| return x,
     };

@@ -1,7 +1,3 @@
-//! cshl-lsp: a language server over stdio. What a name means in cshl is what
-//! running the compile-time code makes it, so this runs the compiler itself
-//! on each open file and reports what it found. Nothing is built or run: the
-//! compiler goes as far as lower.State.runRoot.
 const std = @import("std");
 const clap = @import("clap");
 const cshl = @import("cshl");

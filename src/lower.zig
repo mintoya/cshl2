@@ -886,9 +886,9 @@ pub const State = struct {
         return self.of(self.mk(.Fn), u32, id);
     }
     pub fn strType(self: *State, n: usize) Error!Type {
-        var e = self.mk(.uchar);
-        e.decorators.@"comptime" = true;
-        return self.arrOf(n, e);
+        var t = try self.arrOf(n, self.mk(.uchar));
+        t.decorators.@"comptime" = true;
+        return t;
     }
     pub fn strVal(self: *State, s: []const u8) Error!Val {
         const v = try self.newMem(try self.strType(s.len));

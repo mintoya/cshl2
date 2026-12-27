@@ -315,8 +315,8 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
         },
         .sizeof, .alignof => {
             try want(self, vs, 1, b, at);
-            const t = if (deref(vs[0].T).raw == .type) try self.typeOf(vs[0], at) else deref(vs[0].T);
-            const l = try self.layout(t);
+            const t = if (deref(vs[0].T).raw == .type) try self.typeOf(vs[0], at) else vs[0].T;
+            const l: types.Layout = if (b == .sizeof and t.decorators.@"&") .of(*anyopaque) else try self.layout(t);
             return self.finish(i, try self.intOf(if (b == .sizeof) l.size else l.alignment));
         },
         .offsetof => {
@@ -591,6 +591,6 @@ fn cText(self: *State, v: Val) ?[]const u8 {
     const t = State.deref(v.T);
     if (v.loc != .mem or self.isPtr(t)) return null;
     const e = self.entry(t) orelse return null;
-    if (e != .arr or e.arr.elem.raw != .uchar or self.isPtr(e.arr.elem) or !self.isCt(e.arr.elem)) return null;
+    if (e != .arr or e.arr.elem.raw != .uchar or self.isPtr(e.arr.elem) or !self.isCt(t)) return null;
     return v.loc.mem[0..e.arr.len];
 }

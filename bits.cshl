@@ -1,11 +1,9 @@
+@using @import @path "fmt.cshl";
 @using @import @path "test/lib/meta.cshl";
 @using @import @path "test/lib/dot.cshl";
 @using @import @path "test/lib/assign.cshl";
-@using @import @path "test/lib/traits.cshl";
 @using @import @path "test/lib/errors.cshl";
 @using @import @path "test/lib/iter.cshl";
-@using @import @path "test/lib/slice.cshl";
-@using @import @path "fmt.cshl";
 
 
 def bitT =~ fn 
@@ -21,45 +19,36 @@ def bitT =~ fn
     def read  =~ fn [self as Self] T {
       def bytes = (self.ptr as ull) as @ptr(@arr(0, uc));
       let r = 0 as ull;
-      let b = 0 as ull;
-      loop {
-        if b < (width as ull) ({
-          def p = (self.offset as ull) + b;
-          def byte = @get[@at bytes, p / 8] as ull;
-          r = r bor (((byte shr (p % 8)) band 1) shl b);
-          b = b + 1;
-          @repeat();
-        }, {});
+      range(0 as ull,width)
+      |> each {
+        def p = (self.offset as ull) + _;
+        def byte = @get[@at bytes, p / 8] as ull;
+        r = r bor (((byte shr (p % 8)) band 1) shl _);
       };
       @if[T == bool, r != 0, r as T]
     };
     def write =~ fn [self as Self, value as T] T {
       def bytes = (self.ptr as ull) as @ptr(@arr(0, uc));
       def x = value as ull;
-      let b = 0 as ull;
-      loop {
-        if b < (width as ull) ({
-          def p = (self.offset as ull) + b;
+      range(0 as ull, width)
+      |> each{
+          def p = (self.offset as ull) + _;
           def sh = p % 8;
           def byte = @get[@at bytes, p / 8] as ull;
-          def bit = (x shr b) band 1;
+          def bit = (x shr _) band 1;
           @get[@at bytes, p / 8] = ((byte band ((1 shl sh) bxor 255)) bor (bit shl sh)) as uc;
-          b = b + 1;
-          @repeat();
-        }, {});
       };
       value
     };
   };
-  // a pointer assigns as pointers do; a ref is where the bits are, so
-  // r = v writes v's bits and r:read() reads them
   def R = struct{
     let ptr = P();
     def Self = @this();
     def read =~ fn [self as Self] T self.ptr:read();
   };
   Assign[R] = struct{
-    def assign =~ fn [self as ast, value as ast] inline '((`self).ptr:write(`value));
+    def assign =~ fn [self as ast, value as ast] inline 
+      '((`self).ptr:write(`value));
   };
   P |> struct{
     def ptr = _;
@@ -168,40 +157,21 @@ def float_bits =~ bits [
   sign     :bool: 1,
 ];
 Format[bool] = struct{
-  def fmt =~ fn [self as bool, io as any]
-    !void tries(void){
-      if (self) (try io:write("true"),try io:write("false"));
-    };
+  def fmt =~ fn [self as bool, io as any] !void 
+      io:write if (self) ("true ", "false");
 };
 fn [] ii {
   def out = file.Writer.init(file.stdout()):writer();
   defer out:flush();
 
-  let fen1 = @c(@float(),"(float)(5.5)");
-  let nfen1 = @c(@float(),"(float)(-5.5)");
+  let fen1 = @c(float,"5.5");
+  def nfen1 = @c(float,"-5.5");
 
   let fba = bitcast(float_bits)fen1;
-  fba.sign = true;
-  fen1 = bitcast(typeof fen1)fba;
-  do_ct {
-    @using @import @path "test/lib/list.cshl";
-    @using @import @path "test/lib/alloc.cshl";
-    def TextWriter = struct{
-      let dest = @ptr(list(uc))();
-      def write =~ fn [self as @this(), msg as any] !void {
-        def bytes = io.writer.toslice(msg);
-        def buf = @at(self.dest);
-        let alloc = comptime_alloc();
-        buf:insert(alloc, buf.len, bytes);
-        (!void).of {}
-      };
-    };
-    let l = list(uc)();
-    def fm =~ cons(TextWriter) [dest = @where(l)];
-    fmt(fm,"hello %%",6 as ii,7 as ull);
-    let buf =~ @at l.items.ptr as @ptr(@arr[l.len,uc]);
-    @log buf;
-  };
+  fmt(out,"false?: %\n",fba.sign:read());
+  fba.sign = fba.sign:read() xor true;
+  fen1 = bitcast(float)fba;
+
 
   fmt(out,
     "%\n",

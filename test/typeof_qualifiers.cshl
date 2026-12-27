@@ -1,7 +1,14 @@
 // typeof preserves qualifiers; unqualified explicitly removes them.
 @using @import @path "lib/meta.cshl";
+comptime_assert(@typeof("abc") == @comptime(@arr[3, @uchar()]));
+comptime_assert(@membertype(@typeof("")) == @uchar());
+comptime_assert(@typeof(@get["abc", 0]) == uc);
+comptime_assert(@typeof(@get[@zero(@arr[1, @comptime(uc)]), 0]) == @comptime(uc));
 let x = 3 as ii;
 comptime_assert(@typeof(x) == @refT(ii));
+comptime_assert(@sizeof(x) == @sizeof(@ptr(ii)));
+comptime_assert(@sizeof(@typeof(x)) == @sizeof(@ptr(ii)));
+comptime_assert(@sizeof(x as any) == @sizeof(ii));
 comptime_assert(@unqualified(@typeof(x)) == ii);
 comptime_assert(@isreferance(@typeof(x)));
 comptime_assert(@compiles(@refT(@typeof(x))) == false);

@@ -47,17 +47,6 @@ const Gen = struct {
     }
 
     /// a #line before the next line when the source it's from isn't where C takes it to be
-    fn lineFor(g: *Gen, loc: *const astm.SrcRef, w: *Writer) Error!void {
-        if (loc.src.* != .disk) return;
-        const line = try g.lineOf(loc.src, loc.off);
-        if (g.at_src == loc.src and g.at_line == line) return;
-        try w.print("#line {d} \"", .{line});
-        try cString(w, loc.src.disk.filename);
-        try w.writeAll("\"\n");
-        g.at_src = loc.src;
-        g.at_line = line;
-    }
-
     fn key(t: Type) u64 {
         var x = t;
         x.decorators.@"&" = false;
@@ -259,7 +248,6 @@ const Gen = struct {
         g.at_src = null;
         for (v.ir.items) |it| {
             const n = it.node;
-            try g.lineFor(it.loc, w);
             // one line each: C takes the next to be one further on
             defer if (g.at_src != null) {
                 g.at_line += 1;
@@ -411,7 +399,7 @@ fn externName(s: *State, id: u32) ?[]const u8 {
 }
 
 /// c_name: the C file's name, for #line back to its own lines
-pub fn emit(s: *State, w: *Writer, c_name: []const u8) Error!void {
+pub fn emit(s: *State, w: *Writer) Error!void {
     var g: Gen = .{ .s = s, .decls = .init(s.a) };
     var funcs: Writer.Allocating = .init(s.a);
     const fw = &funcs.writer;
@@ -502,10 +490,6 @@ pub fn emit(s: *State, w: *Writer, c_name: []const u8) Error!void {
         if (!first) try w.writeByte('\n');
         if (!first) line += 1;
         first = false;
-        if (l.len == 1 and l[0] == 1) {
-            try w.print("#line {d} \"", .{line + 1});
-            try cString(w, c_name);
-            try w.writeAll("\"");
-        } else try w.writeAll(l);
+        if (!(l.len == 1 and l[0] == 1)) try w.writeAll(l);
     }
 }

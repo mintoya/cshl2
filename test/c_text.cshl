@@ -28,6 +28,6 @@ fn [] ii {
   def same = (sum(@where p) == 7)
     and (seek_end == @c(@sint(), "SEEK_END"))
     and (point_size == @c(ull, "sizeof(struct cshl_point)"))
-    and (@sizeof(@typeof(b)) as ull == @c(ull, "2 * sizeof(int)"));
+    and (@sizeof(@unqualified(@typeof(b))) as ull == @c(ull, "2 * sizeof(int)"));
   if same (0 as ii, 1 as ii)
 }

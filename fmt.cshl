@@ -1,8 +1,8 @@
 @using @import @path "test/lib/meta.cshl";
 @using @import @path "test/lib/traits.cshl";
 @using @import @path "test/lib/errors.cshl";
-@using @import @path "test/lib/iter.cshl";
 @using @import @path "test/lib/slice.cshl";
+@using @import @path "test/lib/iter.cshl";
 @using @import @path "io.cshl";
 
 @using @import @path "test/lib/list.cshl";
@@ -51,17 +51,14 @@ Format[int] = struct{
 
 Format[ull] = struct{
   def fmt =~ fn [i as ull,io as any] !void tries(void){
-    let buf = @arr[20,uc]();
-    let s =~ slice(uc).array @where buf;
+    let s =~ slice(uc).array @where @arr[20,uc]();
     let k = 20 as ull;
     let j = i;
     range(ull(),20)
-    |> each{
-      if (j != 0) or (k == (20 as ull)) ({
-        k = k - 1;
-        @get[buf,k] = ch"0" + ((j % 10) as uc);
-        j = j / 10;
-      }, {});
+    |> each if (j != 0) or (k == (20 as ull)) {
+      k = k - 1;
+      s:get(k) = ch"0" + ((j % 10) as uc);
+      j = j / 10;
     };
     try io:write(s:sub(k, 20 as ull));
   };
@@ -70,18 +67,18 @@ Format[ill] = struct{
   def fmt =~ fn [i as ill,io as any] !void tries(void){
     if i < (0 as ill) ({
       try io:write("-");
-      // Negate only after bringing the minimum signed value into range.
-      ((0 - (i + 1)) as ull) + 1 },i as ull)
+      ((0 - (i + 1)) as ull) + 1 
+    },i as ull)
     |> Format[ull].fmt(_, io)
   };
 };
 Format[ii] = struct{
   def fmt =~ fn [i as ii,io as any] !void
-    tries(void){try Format[ill].fmt(i as ill, io);};
+    tries(void)try Format[ill].fmt(i as ill, io);
 };
 Format[ui] = struct{
   def fmt =~ fn [i as ui,io as any] !void
-    tries(void){try Format[ull].fmt(i as ull, io);};
+    tries(void) try Format[ull].fmt(i as ull, io);
 };
 def do_ct =~ fn [body as ast] inline '((fn [] comptime(any) `body)());
 def format_code =~ fn [format as any, text as astval] ast {
@@ -203,4 +200,6 @@ struct{
   def fmt_render = fmt_render;
   def Format = Format;
   @using @import @path "io.cshl";
+  @using @import @path "test/lib/traits.cshl";
+  @using @import @path "test/lib/slice.cshl";
 }

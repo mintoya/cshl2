@@ -1,0 +1,12 @@
+@using @import @path "lib/meta.cshl";
+
+fn [] ii {
+  let n = 3 as ii;
+  @if[@compiles(n as comptime(ii)), @compileerror("accepted runtime value"), {}];
+  @if[@compiles(n as comptime(ull)), @compileerror("accepted runtime value"), {}];
+  @if[@compiles(n as comptime(@float())), @compileerror("accepted runtime value"), {}];
+  @if[@compiles(n as @int()), @compileerror("accepted runtime value"), {}];
+  def k = 3 as comptime(ii);
+  comptime_assert((k as @int()) == 3);
+  (k as ii) - n
+}

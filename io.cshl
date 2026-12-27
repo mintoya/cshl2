@@ -112,10 +112,10 @@ def io = @struct{
   def writer = @struct{
     let v = @ptr(WriterV)();
     def Self = @this();
-    def toslice =~ fn [msg as any] slice(const uc) ~  match @typeof(msg) [
+    // The returned slice can point into msg, so borrow the caller’s storage.
+    def toslice =~ fn [msg as @refT(any)] slice(const uc) ~ match @unqualified(@typeof(msg)) [
       slice(uc)             |> {bitcast(slice(const uc)) msg},
       slice(const uc)       |> {msg},
-      const slice(const uc) |> {bitcast(slice(const uc)) msg},
       uc    |> {cons(slice(const uc)) [ptr =~ @where msg, len = 1]},
       else  |> {bitcast(slice(const uc)) slice(uc).array(@where msg)},
     ];
