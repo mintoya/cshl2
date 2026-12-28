@@ -1,0 +1,20 @@
+@using @import @path "lib/meta.cshl";
+
+def ordinary =~ fn [] void @suspend();
+def inner = @coroutine[[n as ii], ii, { @suspend(n); @suspend(n + 1) }];
+def outer = @coroutine[[n as ii], ii, {
+  let child = inner(n);
+  @suspend(@resume(child));
+  @suspend(@resume(child))
+}];
+
+fn [] ii {
+  let n = 2 as ii;
+  @if[@compiles(@resume(n)), @compileerror("ordinary value can resume")];
+  @if[@compiles(@suspend(1)), @compileerror("ordinary caller can suspend")];
+  @if[@compiles(ordinary()), @compileerror("ordinary callee can suspend")];
+  let a = outer(n);
+  let ok = (@resume(a) == 2);
+  ok = ok and (@resume(a) == 3);
+  if ok (0 as ii, 1 as ii)
+}

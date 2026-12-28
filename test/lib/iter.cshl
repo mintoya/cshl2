@@ -198,17 +198,17 @@ def each =~ fn [a as ast] inline {
   def r    = @gensym(r);
   def iter = @gensym(iter);
   '{
-    let `iter = (_);
+    def `iter = (@where _);
     loop {
-      def `item = Iterable[@unqualified(@typeof(`iter))].next(`iter);
+      def `item = Iterable[@unqualified(@typeof(@at `iter))].next(@at `iter);
       if (`item):is(@typeof(null)) ({}, {
         def `r =~
-          narrow(`item, @unqualified(@typeof(`iter)).item)
+          narrow(`item, @unqualified(@typeof(@at `iter)).item)
           |> `a;
         @repeat();
       });
     };
-    `iter
+    @at `iter
   }
 };
 

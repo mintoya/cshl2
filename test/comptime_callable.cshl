@@ -1,0 +1,50 @@
+@using @import @path "lib/meta.cshl";
+@using @import @path "lib/arrays.cshl";
+
+def Unary = comptime_callable(array(type, ii, ii));
+def inc =~ fn [x as ii] ii x + 1;
+def twice =~ fn [x as any] any x + x;
+let f = inc as Unary;
+comptime_assert(f(3) == 4);
+f = twice as Unary;
+comptime_assert(f(3) == 6);
+
+def Counter = struct{
+  let n = 0 as ii;
+  `'@bind[`@id("()"), fn [self as @refT(@this()), x as ii] ii {
+    self.n = self.n + x;
+    self.n
+  }];
+};
+let a = Counter();
+let b = Counter();
+def first = a as Unary;
+def second = b as Unary;
+comptime_assert(first(2) == 2);
+comptime_assert(first(2) == 4);
+comptime_assert(second(2) == 2);
+comptime_assert(a.n == 4);
+comptime_assert(b.n == 2);
+
+def Binary = comptime_callable(array(type, ii, ii, ii));
+def sub = (fn [x as ii, y as ii] ii x - y) as Binary;
+comptime_assert(sub(9, 2) == 7);
+def Nullary = comptime_callable(array(type, type));
+def get_type = (fn [] type ull) as Nullary;
+comptime_assert(get_type() == ull);
+comptime_assert(comptime_callable(array(type, ii, ii)) == Unary);
+comptime_assert(@sizeof(Unary) == @sizeof(Fn));
+comptime_assert(@compiles(sub(1)) == false);
+comptime_assert(@compiles(comptime_callable(array(type))) == false);
+def Big = comptime_callable(array(type, int, int));
+def plus_one = (fn [n as int] int n + 1) as Big;
+comptime_assert(plus_one(999999999999999999999) == 1000000000000000000000);
+def Callback = callable(array(type, ii, ii));
+fn [] ii {
+  def k = twice as Unary;
+  comptime_assert(k(3 as @comptime(ii)) == 6);
+  let runtime = inc as Callback;
+  let input = 3 as ii;
+  @if[@compiles(first(input)), @compileerror("comptime callable accepted runtime input")];
+  runtime(input) - 4
+}

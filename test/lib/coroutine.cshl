@@ -1,0 +1,51 @@
+@using @import @path "meta.cshl";
+
+// co [name as T, ...] Output { ... } creates a constructor.
+// Output is the yield type. Check running() after resume() to see whether it yielded.
+// Arguments are captured once. A reference must outlive the instance.
+// Keep started instances at stable addresses since locals can point into them.
+def co =~ fn [decl as ast] inline {
+  def rest = @if[@len(decl) == 2, @get[decl, 1], '{}];
+  @if[@len(rest) != 2, @compileerror("expected coroutine [parameters] Output { body }")];
+  '(coroutine_raw[`@get[decl, 0], `@get[rest, 0], `@get[rest, 1]])
+};
+
+// Like @fn, take the parameter list, yield type and body separately.
+def coroutine_raw =~ fn [params as ast, O as ast, body as ast] inline {
+  def iter_path = @path("iter.cshl");
+  def name =~ fn [p as ast] ast @get[p, 1];
+  def step = @gensym(step);
+  def initial = @gensym(initial);
+  def made = @gensym(instance);
+  '{
+    def `step = @coroutine[`params, `O, {
+      def yield = @suspend;
+      `body
+    }];
+    fn [..`params] any {
+      let `initial = (`step)(..`@apply(name, params));
+      def Frame = @unqualified(@typeof(`initial));
+      def Output = @unqualified(@typeof(@resume(`initial)));
+      def Instance = struct{
+        def Self = @this();
+        def item = Output;
+        let frame = @zero(Frame);
+        def running =~ fn [self as @refT(Self)] bool @running(self.frame);
+        def resume =~ fn [self as @refT(Self)] Output @resume(self.frame);
+      };
+      (@import `iter_path).Iterable[Instance] = struct{
+        def next =~ fn [self as @refT(Instance)] ?Output {
+          def value = self:resume();
+          if self:running() (@returntype().of(value), @zero(@returntype()))
+        };
+      };
+      let `made = Instance();
+      (`made).frame = `initial;
+      `made
+    }
+  }
+};
+struct{
+  def coroutine_raw = coroutine_raw;
+  def co = co;
+}

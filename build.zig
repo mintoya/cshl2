@@ -6,6 +6,7 @@ pub fn build(b: *std.Build) void {
 
     const ir_preprocess = b.addSystemCommand(&.{ "zig", "cc", "-std=c23", "-fdefer-ts", "-Wno-pragma-once-outside-header", "-E", "-P" });
     ir_preprocess.addFileArg(b.path("src/ir.c"));
+    ir_preprocess.addFileInput(b.path("src/ir_alloc.h"));
     ir_preprocess.addArg("-o");
     const ir_source = ir_preprocess.addOutputFileArg("ir-expanded.h");
     const ir_c = b.addTranslateC(.{

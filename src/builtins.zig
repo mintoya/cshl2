@@ -61,6 +61,17 @@ fn memberName(x: Ast) Ast {
     return x;
 }
 
+fn signatureVersion(self: *State, func: *Function, sig: Type) Error!*Version {
+    const holder = try self.newVersion(null, &.{}, self.mk(.void));
+    try self.push(.{ .tag = .eval, .node = .{ .call = &.{} }, .scope = self.root, .cx = holder, .base = 0 });
+    const depth = self.frames.items.len - 1;
+    try call.startSigCall(self, depth, func, sig);
+    try self.run(depth);
+    _ = self.pop();
+    const last = holder.ir.items[holder.ir.items.len - 1];
+    return self.versions.items[last.node.@"fn".fnid];
+}
+
 pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
     const f = self.fr(i);
     const at = srcOf(f.node);
@@ -251,6 +262,7 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
                     .arr => |x| return self.finish(i, try self.intOf(x.len)),
                     .@"struct" => |ms| return self.finish(i, try self.intOf(ms.len)),
                     .fnptr => |ts| return self.finish(i, try self.intOf(ts.len)),
+                    .coroutine => {},
                     .@"opaque" => return self.finish(i, try self.intOf(try self.cinfo.memberCount(self, tt))),
                 };
             }
@@ -478,13 +490,58 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             const ver = cx orelse return self.fail(at, "@c is C: it only runs at runtime", .{});
             if (t.raw != .void) try self.checkRuntime(t, at);
             const d = try self.newReg(ver, t);
+            ver.body().addresses.clobber();
             try self.emit(ver, .{ .c = .{ .d = d, .sring = .{ .len = text.items.len, .ptr = text.items.ptr } } });
             return self.finish(i, if (t.raw == .void and !self.isPtr(t)) try self.voidVal() else regVal(ver, d, t, false));
+        },
+        .running, .@"resume" => {
+            try want(self, vs, 1, b, at);
+            const instance = vs[0];
+            const t = deref(instance.T);
+            const entry = self.entry(t);
+            if (entry == null or entry.? != .coroutine)
+                return self.fail(at, "@{s} expects a coroutine instance", .{@tagName(b)});
+            const v = self.versions.items[entry.?.coroutine.version];
+            if (b == .running) {
+                const state = v.framed.?.fields[0];
+                const pc = try self.subVal(cx, instance, state.off, state.T, at);
+                return self.finish(i, try ops.binop(self, cx, .@"!=", pc, try self.intOf(1), at));
+            }
+            if (!instance.T.decorators.@"&" or self.isPtr(t) or self.levels(t)[0].@"const")
+                return self.fail(at, "@resume takes a mutable coroutine instance", .{});
+            const caller = cx orelse return self.fail(at, "@resume requires a runtime context", .{});
+            const sig = v.framed.?.signature;
+            const d = try self.newReg(caller, sig);
+            try self.emit(caller, .{ .@"fn" = .{ .fnid = v.id, .d = d } });
+            return self.callFnptr(i, regVal(caller, d, sig, false), &.{instance}, at);
+        },
+        .@"suspend" => {
+            if (cx == null or !cx.?.body().coroutine)
+                return self.fail(at, "@suspend is only available in a coroutine step", .{});
+            const ver = cx.?.body();
+            const empty = if (ver.given) |t| self.plainIs(t, .void) else vs.len == 0;
+            try want(self, vs, if (empty) 0 else 1, b, at);
+            const r: Reg = if (empty) cir.Reg_term else blk: {
+                if (ver.given) |t| break :blk try self.materialize(cx, try ops.convert(self, cx, vs[0], t, at), at);
+                if (self.plainIs(try self.unq(vs[0].T), .void)) return self.fail(at, "use @suspend() for a void yield", .{});
+                if (vs[0].T.raw != .int) break :blk try self.materialize(cx, vs[0], at);
+                // Until the result type is known, the offset indexes literals.
+                const d = try self.newReg(ver, self.mk(.int));
+                const off = ver.suspend_literals.items.len;
+                try ver.suspend_literals.append(self.a, try ops.value(self, null, vs[0], at));
+                try self.emit(ver, .{ .rom = .{ .d = d, .off = off } });
+                break :blk d;
+            };
+            try self.emit(ver, .{ .@"suspend" = r });
+            return self.finish(i, try self.voidVal());
         },
         .regname => {
             try want(self, vs, 1, b, at);
             if (vs[0].loc != .reg) return self.fail(at, "@regname takes a runtime value: a compile-time one has no register", .{});
             try self.use(cx, vs[0], at);
+            const space = &cx.?.body().addresses;
+            try space.invalidate(self.a, vs[0].loc.reg.r);
+            try self.emit(cx.?, .{ .pin = vs[0].loc.reg.r });
             return self.finish(i, try self.strVal(try std.fmt.allocPrint(self.a, "r{d}", .{vs[0].loc.reg.r})));
         },
         .@"extern" => {
@@ -504,14 +561,7 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             }
             // F as a function of exactly this signature, as `as @fnptr` makes
             // it: its version, made in a function of its own that's never emitted
-            const holder = try self.newVersion(null, &.{}, self.mk(.void));
-            try self.push(.{ .tag = .eval, .node = .{ .call = &.{} }, .scope = self.root, .cx = holder, .base = 0 });
-            const depth = self.frames.items.len - 1;
-            try call.startSigCall(self, depth, func, try self.fnptrOf(ts, R));
-            try self.run(depth);
-            _ = self.pop();
-            const last = holder.ir.items[holder.ir.items.len - 1];
-            const ver = self.versions.items[last.node.@"fn".fnid];
+            const ver = try signatureVersion(self, func, try self.fnptrOf(ts, R));
             for (self.externs.items) |e| if (e.ver == ver) return self.fail(at, "this function, with these types, is already @extern `{s}`", .{e.name});
             try self.externs.append(self.a, .{ .name = name, .ver = ver });
             return self.finish(i, try self.voidVal());

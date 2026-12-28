@@ -1,0 +1,33 @@
+@using @import @path "lib/meta.cshl";
+def A = struct{ let n = ii(); };
+def B = struct{ let n = ii(); };
+Convert[A] = struct{
+  def to =~ conversions [
+    conversion(B, fn [a as A] B { let b = B(); b.n = a.n + 1; b }),
+  ];
+};
+Convert[B] = struct{
+  def from =~ conversions [
+    conversion(@const(A), fn [a as @const(A)] B { let b = B(); b.n = a.n + 2; b }),
+    conversion(ii, fn [n as ii] B { let b = B(); b.n = n; b }),
+  ];
+};
+comptime_assert(converts(@const(A), @volatile(B)));
+comptime_assert(converts(@refT(A), B));
+comptime_assert(converts(@comptime(ii), B));
+comptime_assert(converts(A, @refT(B)) == false);
+def take =~ fn [b as B] ii b.n;
+fn [] ii {
+  let a = A();
+  a.n = 3;
+  def qualified = @as[a, @const(A)];
+  comptime_assert(@typeof(qualified as @volatile(B)) == @volatile(B));
+  comptime_assert(@typeof(qualified as @const(B)) == @const(B));
+  let ok = (qualified as B).n == 5;
+  ok = ok and ((qualified as @volatile(B)).n == 4);
+  ok = ok and (take(@as[a,@volatile(A)]) == 4);
+  ok = ok and ((@as[6,@comptime(ii)] as B).n == 6);
+  @if[@compiles(a as @refT(B)), @compileerror("converted value to a reference")];
+  @if[@compiles(a as @comptime(B)), @compileerror("converted runtime to comptime")];
+  if ok (0 as ii, 1 as ii)
+}

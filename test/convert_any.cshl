@@ -1,0 +1,44 @@
+@using @import @path "lib/meta.cshl";
+def A = struct{ let n = ii(); };
+def B = struct{ let n = ii(); };
+def C = struct{ let n = ii(); };
+def D = struct{ let n = ii(); };
+Convert[A] = struct{
+  def to =~ conversions [
+    conversion(any, fn [a as A, T as type] T { let r = T(); r.n = 10; r }),
+    conversion(B, fn [a as A] B { let r = B(); r.n = 20; r }),
+  ];
+};
+Convert[C] = struct{
+  def from =~ conversions [
+    conversion(any, fn [v as any] C { let r = C(); r.n = 30; r }),
+    conversion(A, fn [a as A] C { let r = C(); r.n = 40; r }),
+    conversion(ii, fn [n as ii] C { let r = C(); r.n = n; r }),
+  ];
+};
+Convert[ui] = struct{
+  def to =~ conversions [
+    conversion(any, fn [n as ui] ii 99),
+  ];
+};
+def take =~ fn [x as C] ii x.n;
+comptime_assert(converts(A, D));
+comptime_assert(converts(D, C));
+comptime_assert(converts(A, @refT(D)) == false);
+fn [] ii {
+  let a = A();
+  a.n = 5;
+  let ok = (a as B).n == 20;
+  ok = ok and ((a as C).n == 40);
+  ok = ok and ((@as[a, @const(A)] as C).n == 40);
+  ok = ok and ((a as D).n == 10);
+  ok = ok and ((D() as C).n == 30);
+  ok = ok and (take(D()) == 30);
+  ok = ok and (take(7 as ii) == 7);
+  ok = ok and ((a as any).n == 5);
+  ok = ok and ((a as A).n == 5);
+  ok = ok and (((8 as ui) as ii) == 8);
+  def maybe = a as ?A;
+  ok = ok and maybe:is(A) and (maybe:get(A).n == 5);
+  if ok (0 as ii, 1 as ii)
+}

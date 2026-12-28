@@ -1,0 +1,69 @@
+@using @import @path "lib/meta.cshl";
+@using @import @path "lib/iter.cshl";
+@using @import @path "lib/coroutine.cshl";
+def plus =~ fn [x as ii, y as ii] ii x + y;
+def Counter =~ co [start as ii, increment as ii] any {
+  let n = start;
+  yield(n);
+  n = plus(n, increment);
+  yield(n);
+  yield(n + 1)
+};
+// A pointer into the frame survives a yield, even on the loop back edge.
+def Countdown =~ co [start as ii] ii {
+  let n = start;
+  def saved = @where(n);
+  @loop @if[n > 0, {
+    yield(@at saved);
+    @at(saved) = n - 1;
+    @repeat()
+  }];
+  yield(0 as ii);
+};
+def Flags =~ co [] any { yield(true); yield(false) };
+def Once =~ co [] any {
+  yield(42 as ii);
+};
+def Update = coroutine_raw[[dest as @refT(ii), amount as ii, twice as bool], ii, {
+  dest = dest + amount;
+  yield(dest);
+  @if[twice, {
+    dest = dest + amount;
+    yield(dest);
+  }];
+}];
+fn [] ii {
+  def Empty =~ co [] ii {};
+  let empty = Empty();
+  let exhausted = Iterable[@unqualified(@typeof(empty))].next(empty):is(@typeof(null));
+  let a = Counter(3, 4);
+  let b = Counter(10, 2);
+  let ok = exhausted and (a:resume() == 3);
+  ok = ok and (b:resume() == 10);
+  ok = ok and (a:resume() == 7);
+  ok = ok and (b:resume() == 12);
+  ok = ok and (a:resume() == 8) and a:running();
+  ok = ok and (a:resume() == 0) and (a:running() == false);
+  ok = ok and (a:resume() == 0);
+  let c = Countdown(2);
+  ok = ok and (c:resume() == 2);
+  ok = ok and (c:resume() == 1);
+  ok = ok and (c:resume() == 0) and c:running();
+  ok = ok and (c:resume() == 0) and (c:running() == false);
+  let once = Once();
+  ok = ok and (once:resume() == 42);
+  ok = ok and (once:resume() == 0) and (once:running() == false);
+  let count = 0 as ii;
+  Flags() |> each { count = count + 1; };
+  ok = ok and (count == 2);
+  let total = 0 as ii;
+  Counter(3, 4) |> each { total = total + _; };
+  ok = ok and (total == 18);
+  let x = 5 as ii;
+  let updates = Update(x, 2, true);
+  ok = ok and (x == 5);
+  ok = ok and (updates:resume() == 7) and (x == 7);
+  ok = ok and (updates:resume() == 9) and (x == 9);
+  ok = ok and (updates:resume() == 0) and (updates:running() == false);
+  if ok (0 as ii, 1 as ii)
+}

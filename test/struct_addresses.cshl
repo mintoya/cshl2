@@ -1,0 +1,34 @@
+@using @import @path "lib/meta.cshl";
+
+def Words = @arr[4, ii];
+def second =~ fn [values as @refT(Words)] @refT(ii) @get[values, 1];
+def view =~ fn [p as @refT(@ptr(ii))] @ptr(ui) {
+  let scratch = 0 as ii;
+  scratch = scratch + 1;
+  p as @ptr(ui)
+};
+def forward =~ fn [p as @refT(@ptr(ii))] @ptr(ui) view(p);
+
+fn [] ii {
+  def S = struct{
+    let words = Words();
+    def middle = second(words);
+    let p = @where(middle);
+    // Neither a successful probe nor a failed one can change the layout.
+    def checked = @typeof(p = @where(@get[words, 2]));
+    def rejected = @compiles({ p = @where(@get[words, 3]); missing });
+    def unsigned = @at(forward(p));
+    undef p;
+    def last = @at((@where middle) + 2);
+  };
+  comptime_assert(@sizeof(S) == @sizeof(Words));
+  let a = S();
+  let b = S();
+  a.unsigned = 15 as ui;
+  b.middle = 9 as ii;
+  a.last = 7 as ii;
+  let ok = (@get[a.words, 1] == 15) and (a.middle == 15);
+  ok = ok and (b.unsigned == 9) and (@get[b.words, 1] == 9);
+  ok = ok and (@get[a.words, 3] == 7) and (b.last == 0);
+  if ok (0 as ii, 1 as ii)
+}

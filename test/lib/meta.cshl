@@ -134,4 +134,6 @@
   @using @import @path "convert.cshl";
   // == and !=: equality a type opts into
   @using @import @path "equality.cshl";
+
+  @using @import @path "callable.cshl";
 }

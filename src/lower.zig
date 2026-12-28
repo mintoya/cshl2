@@ -26,6 +26,7 @@ const call = @import("call.zig");
 const quote = @import("quote.zig");
 const fmt = @import("fmt.zig");
 const irm = @import("ir.zig");
+const storage_map = @import("storage.zig");
 const cinfo = @import("cinfo.zig");
 const IrNode = irm.IrNode;
 const Reg = IrNode.Reg;
@@ -61,6 +62,7 @@ pub const PendingReg = struct { ver: *Version, r: Reg, fnptr: bool };
 pub const Cached = struct { val: Val, args: []const Val };
 
 pub const Function = struct {
+    coroutine: bool = false,
     id: u32,
     params: []const Ast,
     ret: Ast,
@@ -81,6 +83,8 @@ pub const Function = struct {
 pub const Extern = struct { name: []const u8, ver: *Version };
 
 pub const Version = struct {
+    coroutine: bool = false,
+    framed: ?*@import("regframe.zig").Frame = null,
     id: u32,
     func: ?*Function,
     args: []const Type,
@@ -88,6 +92,7 @@ pub const Version = struct {
     /// each node with where in the source the code it came from is written
     ir: List(irm.Ir) = .empty,
     regs: List(Type) = .empty,
+    addresses: storage_map.Space = .{},
     done: bool = false,
     loops: u32 = 0,
     /// an inlined call's own: a function of its own, whose code goes where
@@ -97,6 +102,7 @@ pub const Version = struct {
     /// as @this() is a struct's before its block is done
     pending: ?TypeIdx = null,
     /// registers that have that type, where they are: they get the real one
+    suspend_literals: List(Val) = .empty,
     pending_regs: List(PendingReg) = .empty,
     /// the result as the function gives it: the real type, & for a reference
     given: ?Type = null,
@@ -238,7 +244,7 @@ pub const StructSt = struct { idx: TypeIdx, items: []const Ast, i: usize = 0, co
 pub const StructSrc = struct { items: []const Ast, scope: *Scope, runtime: bool };
 pub const FileSt = struct { path: []const u8, items: []const Ast, i: usize = 0 };
 /// @compiles, and @typeof: what's evaluated leaves no runtime code
-pub const CompSt = struct { ir_len: usize, regs_len: usize, loops: u32, arg: Ast, typeof: bool = false };
+pub const CompSt = struct { mark: storage_map.Mark, ir_len: usize, regs_len: usize, loops: u32, arg: Ast, typeof: bool = false };
 pub const ApplySt = struct { f: Val, items: []const Ast, out: List(Ast) = .empty, k: usize = 1 };
 pub const BargsSt = struct { b: B, args: []const Ast, syntax: u32 = 0, k: usize = 0 };
 pub const MethodSt = struct { name: []const u8, args: []const Ast };
@@ -418,9 +424,6 @@ pub const State = struct {
     building: std.AutoHashMapUnmanaged(TypeIdx, *Scope) = .empty,
     /// structs with fields made at runtime
     rt_structs: std.AutoHashMapUnmanaged(TypeIdx, StructSrc) = .empty,
-    /// registers holding a compile-time typed value: constants by type, not
-    /// by happening to be known
-    ct_regs: std.AutoHashMapUnmanaged(struct { body: *Version, r: Reg }, void) = .empty,
     /// @any() results still being worked out, and whose
     pending: std.AutoHashMapUnmanaged(TypeIdx, *Version) = .empty,
     whendone: List(struct { node: Ast, scope: *Scope }) = .empty,
@@ -564,6 +567,9 @@ pub const State = struct {
         if (depth > 8) return false;
         if (self.isPtr(t)) return self.reachesCt(try self.pointee(t), depth + 1);
         if (self.entry(t)) |e| switch (e) {
+            .coroutine => |c| for (self.versions.items[c.version].framed.?.fields) |field| {
+                if (try self.reachesCt(field.T, depth + 1)) return true;
+            },
             .arr => |a| return self.reachesCt(a.elem, depth + 1),
             .@"struct" => |ms| for (ms) |m| {
                 if (m.storage) |storage| if (storage.type) |backing| {
@@ -719,7 +725,7 @@ pub const State = struct {
             .@"struct" => |ms| for (ms) |m| {
                 if (m.field and try self.cLayout(m.type, depth + 1)) changed = true;
             },
-            .fnptr => {},
+            .fnptr, .coroutine => {},
         }
         if (changed) self.types.relayout(&self.decors, t.raw);
         return changed;
@@ -748,7 +754,7 @@ pub const State = struct {
                 try key.appendSlice(self.a, "o");
                 try key.appendSlice(self.a, n);
             },
-            .@"struct" => unreachable,
+            .@"struct", .coroutine => unreachable,
         }
         if (self.interned.get(key.items)) |t| return t;
         const t = try self.types.add(self.a, &self.decors, e);
@@ -1005,6 +1011,7 @@ pub const State = struct {
     }
     pub fn newReg(self: *State, ver: *Version, t: Type) Error!Reg {
         try ver.body().regs.append(self.a, deref(t));
+        try ver.body().addresses.slots.append(self.a, .{});
         return @intCast(ver.body().regs.items.len - 1);
     }
     pub fn emit(self: *State, ver: *Version, n: IrNode) Error!void {
@@ -1103,6 +1110,9 @@ pub const State = struct {
     pub fn holdsPtr(self: *State, t: Type) bool {
         if (self.isPtr(t)) return true;
         if (self.entry(t)) |e| switch (e) {
+            .coroutine => |c| for (self.versions.items[c.version].framed.?.fields) |field| {
+                if (self.holdsPtr(field.T)) return true;
+            },
             .arr => |a| return self.holdsPtr(a.elem),
             .@"struct" => |ms| for (ms) |m| {
                 if (m.storage) |storage| if (storage.type) |backing| {
@@ -1164,6 +1174,9 @@ pub const State = struct {
             }
             const e = self.entry(w.t) orelse continue;
             switch (e) {
+                .coroutine => |c| for (self.versions.items[c.version].framed.?.fields) |field| {
+                    if (self.holdsPtr(field.T)) try work.append(self.a, .{ .off = w.off + field.off, .t = field.T });
+                },
                 .arr => |a| if (self.holdsPtr(a.elem)) {
                     const n = try self.size(a.elem);
                     for (0..a.len) |k| try work.append(self.a, .{ .off = w.off + k * n, .t = a.elem });
@@ -1199,6 +1212,8 @@ pub const State = struct {
                 try self.use(cx, v, at);
                 if (!r.ind) return r.r;
                 const d = try self.newReg(ver, t);
+                const space = &ver.body().addresses;
+                if ((try self.size(t)) == @sizeOf(usize)) space.define(d, space.load(space.get(r.r)));
                 try self.emit(ver, .{ .mov = .{ .kind = cir.MOV_PV, .l = r.r, .r = d, .size = try self.size(t) } });
                 return d;
             },
@@ -1208,8 +1223,6 @@ pub const State = struct {
                 try self.checkRuntime(rt, at);
                 const n = try self.size(rt);
                 const d = try self.newReg(ver, rt);
-                // a register @compiles rolled back is made again: as what it is now
-                if (self.isCt(t)) try self.ct_regs.put(self.a, .{ .body = ver.body(), .r = d }, {}) else _ = self.ct_regs.remove(.{ .body = ver.body(), .r = d });
                 if (n != 0) {
                     // read into a register, never written or pointed at: the
                     // same bytes are the same place. what holds an address
@@ -1235,11 +1248,18 @@ pub const State = struct {
             return self.castReg(ver, try self.constReg(ver, self.mk(.ulonglong), 0), try self.ptrTo(t));
         const r = try self.materialize(cx, v, at);
         const d = try self.newReg(ver, try self.ptrTo(t));
+        const space = &ver.body().addresses;
+        space.define(d, try space.addressOf(self.a, r));
         try self.emit(ver, .{ .ldp = .{ .l = r, .d = d } });
         return d;
     }
     pub fn castReg(self: *State, ver: *Version, r: Reg, t: Type) Error!Reg {
         const d = try self.newReg(ver, t);
+        const from = ver.body().regs.items[r];
+        const addr = ver.body().addresses.get(r);
+        if (addr.origin != .unknown and (self.isPtr(t) or self.isCInt(t)) and
+            (try self.size(t)) >= @sizeOf(usize) and (try self.size(from)) >= @sizeOf(usize))
+            ver.body().addresses.define(d, addr);
         try self.emit(ver, .{ .cast = .{ .l = r, .d = d } });
         return d;
     }
@@ -1263,6 +1283,7 @@ pub const State = struct {
         ot.decorators.@"comptime" = true;
         const o = try self.constReg(ver, ot, @intCast(off));
         const s = try self.newReg(ver, try self.ptrTo(self.mk(.uchar)));
+        ver.body().addresses.define(s, ver.body().addresses.get(p).add(off));
         try self.emit(ver, .{ .math = .{ .op = cir.MathKind_add, .l = bp, .r = o, .d = s } });
         return regVal(ver, try self.castReg(ver, s, pt), ft, true);
     }
@@ -1432,6 +1453,7 @@ pub const State = struct {
                 if (f.cx) |ver| {
                     ver.body().ir.items.len = st.ir_len;
                     ver.body().regs.items.len = st.regs_len;
+                    ver.body().addresses.restore(st.mark, st.regs_len);
                     ver.body().loops = st.loops;
                 }
                 self.frames.items.len = i + 1;
@@ -1748,14 +1770,15 @@ pub const State = struct {
         const f = self.fr(i);
         const at = srcOf(f.node);
         switch (b) {
-            .@"fn" => {
-                if (args.len != 3) return self.fail(at, "@fn takes [params], a return type and a body", .{});
+            .@"fn", .coroutine => {
+                if (args.len != 3) return self.fail(at, "@{s} takes [params], a return type and a body", .{@tagName(b)});
                 const ps = args[0];
-                if (ps != .call or !isId(ps.call[0], "[]")) return self.fail(at, "@fn's parameters are a [] list", .{});
+                if (ps != .call or !isId(ps.call[0], "[]")) return self.fail(at, "@{s}'s parameters are a [] list", .{@tagName(b)});
                 for (ps.call[1..]) |p| if (p != .call or p.call.len != 3 or !isId(p.call[0], "as") or p.call[1] != .id)
                     return self.failN(p, "a parameter is `name as T`", .{});
                 const func = try self.new(Function, .{
                     .id = @intCast(self.functions.items.len),
+                    .coroutine = b == .coroutine,
                     .params = ps.call[1..],
                     .ret = args[1],
                     .body = args[2],
@@ -1837,6 +1860,7 @@ pub const State = struct {
             .compiles, .typeof => {
                 if (args.len != 1) return self.fail(at, "@{s} takes one expression", .{@tagName(b)});
                 const st = try self.new(CompSt, .{
+                    .mark = if (f.cx) |v| v.body().addresses.mark() else .{},
                     .ir_len = if (f.cx) |v| v.body().ir.items.len else 0,
                     .regs_len = if (f.cx) |v| v.body().regs.items.len else 0,
                     .loops = if (f.cx) |v| v.body().loops else 0,
@@ -2135,107 +2159,17 @@ pub const State = struct {
     const StoragePlace = struct {
         memory: ?usize = null,
         version: ?*Version = null,
-        register: Reg = 0,
-        indirect: bool = false,
+        allocation: u32 = 0,
         offset: usize = 0,
-        /// an offset only known at runtime: no place in a layout
-        runtime_offset: bool = false,
 
         fn same(a: StoragePlace, b: StoragePlace) bool {
-            return a.memory == b.memory and a.version == b.version and
-                a.register == b.register and a.indirect == b.indirect;
+            return a.memory == b.memory and a.version == b.version and a.allocation == b.allocation;
+        }
+
+        fn backing(p: StoragePlace) Reg {
+            return p.version.?.addresses.backing(p.allocation);
         }
     };
-
-    // Follow only single-definition registers. A computed address whose
-    // offset is not known has no fixed position in an instance layout.
-    fn regDefinition(ver: *Version, r: Reg) ?IrNode {
-        var result: ?IrNode = null;
-        for (ver.body().ir.items) |inst| {
-            const dest: ?Reg = switch (inst.node) {
-                .mov => |m| if (m.kind == cir.MOV_VV or m.kind == cir.MOV_PV) m.r else null,
-                .rom => |n| n.d,
-                .math => |n| n.d,
-                .cast => |n| n.d,
-                .ldp => |n| n.d,
-                .arg => |n| n.d,
-                .call => |n| n.d,
-                .@"fn" => |n| n.d,
-                .c => |n| n.d,
-                else => null,
-            };
-            if (dest != null and dest.? == r) {
-                if (result != null) return null;
-                result = inst.node;
-            }
-        }
-        return result;
-    }
-
-    fn regInteger(self: *State, ver: *Version, r: Reg, depth: usize) ?i128 {
-        if (depth > 128) return null;
-        const n = regDefinition(ver, r) orelse return null;
-        return switch (n) {
-            // only a compile-time constant: a runtime one is runtime,
-            // whatever it happens to be
-            .rom => |v| if (self.isCInt(ver.body().regs.items[r]) and self.ct_regs.contains(.{ .body = ver.body(), .r = r })) readC(ver.body().regs.items[r], self.rom.items.ptr + v.off) else null,
-            .cast => |v| self.regInteger(ver, v.l, depth + 1),
-            .mov => |v| if (v.kind == cir.MOV_VV) self.regInteger(ver, v.l, depth + 1) else null,
-            else => null,
-        };
-    }
-
-    fn regStorage(self: *State, ver: *Version, r: Reg, depth: usize, at: ?SrcRef) Error!StoragePlace {
-        if (depth > 128) return self.fail(at, "a struct member's storage can't be resolved", .{});
-        if (regDefinition(ver, r)) |n| switch (n) {
-            .ldp => |v| return .{ .version = ver.body(), .register = v.l },
-            .cast => |v| {
-                // A narrowing integer conversion can destroy an address.
-                const dest = ver.body().regs.items[v.d];
-                const source = ver.body().regs.items[v.l];
-                if ((try self.size(dest)) >= @sizeOf(usize) and (try self.size(source)) >= @sizeOf(usize))
-                    return self.regStorage(ver, v.l, depth + 1, at);
-            },
-            .mov => |v| if (v.kind == cir.MOV_VV) return self.regStorage(ver, v.l, depth + 1, at),
-            .call => |v| {
-                // Ordinary conversion and reference-returning functions can
-                // preserve a caller's storage even when emitted out of line.
-                if (regDefinition(ver, v.@"fn")) |callee| if (callee == .@"fn") {
-                    const target = self.versions.items[callee.@"fn".fnid];
-                    var returned: ?StoragePlace = null;
-                    for (target.body().ir.items) |inst| if (inst.node == .ret) {
-                        const p = try self.regStorage(target, inst.node.ret, depth + 1, at);
-                        if (returned) |old| {
-                            if (!old.same(p) or old.offset != p.offset) {
-                                returned = null;
-                                break;
-                            }
-                        } else returned = p;
-                    };
-                    if (returned) |p| if (p.version == target.body() and p.indirect) {
-                        if (regDefinition(target, p.register)) |arg| if (arg == .arg) {
-                            var caller = try self.regStorage(ver, v.args[arg.arg.idx], depth + 1, at);
-                            caller.offset += p.offset;
-                            return caller;
-                        };
-                    };
-                };
-            },
-            .math => |v| if (v.op == cir.MathKind_add or v.op == cir.MathKind_sub) {
-                if (self.regInteger(ver, v.r, 0)) |amount| {
-                    var place = try self.regStorage(ver, v.l, depth + 1, at);
-                    const lt = ver.body().regs.items[v.l];
-                    const scale = if (self.isPtr(lt)) try self.size(try self.pointee(lt)) else 1;
-                    const off = @as(i128, @intCast(place.offset)) + (if (v.op == cir.MathKind_add) amount else -amount) * @as(i128, @intCast(scale));
-                    place.offset = std.math.cast(usize, off) orelse return self.fail(at, "a struct member points before its storage", .{});
-                    return place;
-                }
-                return .{ .version = ver.body(), .register = r, .runtime_offset = true };
-            },
-            else => {},
-        };
-        return .{ .version = ver.body(), .register = r, .indirect = true };
-    }
 
     fn storagePlace(self: *State, v: Val, name: []const u8, at: ?SrcRef) Error!StoragePlace {
         const place: StoragePlace = switch (v.loc) {
@@ -2245,13 +2179,15 @@ pub const State = struct {
                 break :blk .{ .memory = allocation.base, .offset = addr - allocation.base };
             },
             .reg => |r| blk: {
-                const p = if (r.ind) try self.regStorage(r.ver, r.r, 0, at) else StoragePlace{ .version = r.ver.body(), .register = r.r };
-                if (p.runtime_offset) return self.fail(at, "`{s}` is at an offset only known at runtime, and a struct's members are where its block put them: keep the offset in a field and index with it in a function", .{name});
-                if (p.indirect) return self.fail(at, "a struct member's backing storage must be known during construction", .{});
-                break :blk p;
+                const body = r.ver.body();
+                const addr = if (r.ind) body.addresses.get(r.r) else try body.addresses.addressOf(self.a, r.r);
+                if (addr.origin == .dynamic) return self.fail(at, "`{s}` is at an offset only known at runtime, and a struct's members are where its block put them: keep the offset in a field and index with it in a function", .{name});
+                if (addr.origin != .local) return self.fail(at, "a struct member's backing storage must be known during construction", .{});
+                const off = std.math.cast(usize, addr.offset) orelse return self.fail(at, "a struct member points before its storage", .{});
+                break :blk .{ .version = body, .allocation = addr.id, .offset = off };
             },
         };
-        const span = if (place.memory) |addr| self.allocOf(addr).?.len else try self.size(place.version.?.regs.items[place.register]);
+        const span = if (place.memory) |addr| self.allocOf(addr).?.len else try self.size(place.version.?.regs.items[place.backing()]);
         if (place.offset > span or (try self.size(deref(v.T))) > span - place.offset)
             return self.fail(at, "a struct member extends beyond its backing storage", .{});
         return place;
@@ -2271,8 +2207,8 @@ pub const State = struct {
                 }
             };
             if (seen) continue;
-            const span: usize = if (p.memory) |addr| self.allocOf(addr).?.len else try self.size(p.version.?.regs.items[p.register]);
-            var alignment: usize = if (p.version) |ver| (try self.layout(ver.regs.items[p.register])).alignment else self.allocOf(p.memory.?).?.alignment;
+            const span: usize = if (p.memory) |addr| self.allocOf(addr).?.len else try self.size(p.version.?.regs.items[p.backing()]);
+            var alignment: usize = if (p.version) |ver| (try self.layout(ver.regs.items[p.backing()])).alignment else self.allocOf(p.memory.?).?.alignment;
             for (members, places) |m, loc| if (loc) |q| {
                 if (!p.same(q)) continue;
                 const l = try self.layout(m.type);
@@ -2283,7 +2219,7 @@ pub const State = struct {
             const base = std.mem.alignForward(usize, end, alignment);
             const initial = try self.mem(span);
             if (p.memory) |addr| @memcpy(initial[0..span], @as([*]const u8, @ptrFromInt(addr))[0..span]);
-            members[i].storage = .{ .offset = base, .size = span, .alignment = @intCast(alignment), .type = if (p.memory) |addr| self.allocOf(addr).?.type else p.version.?.regs.items[p.register], .value = initial };
+            members[i].storage = .{ .offset = base, .size = span, .alignment = @intCast(alignment), .type = if (p.memory) |addr| self.allocOf(addr).?.type else p.version.?.regs.items[p.backing()], .value = initial };
             for (members, places) |*m, loc| if (loc) |q| {
                 if (p.same(q)) m.offset = base + q.offset;
             };
@@ -2299,7 +2235,7 @@ pub const State = struct {
     fn ownStorage(self: *State, scope: *Scope, p: StoragePlace) bool {
         const own = scope.own orelse return true;
         if (p.memory) |addr| return self.allocOf(addr).?.seq >= own.alloc;
-        return p.version == own.body and p.register >= own.regs;
+        return p.version == own.body and p.backing() >= own.regs;
     }
 
     /// the struct's members: what its block bound. a reference to storage
@@ -2386,10 +2322,10 @@ pub const State = struct {
             const b = (scope.names.get(m.name) orelse continue) orelse continue;
             const p = try self.storagePlace(b, m.name, at);
             if (p.memory != null) continue;
-            const root_type = p.version.?.regs.items[p.register];
+            const root_type = p.version.?.regs.items[p.backing()];
             const dst = try self.subVal(cx, r, storage.offset, root_type, at);
             const address = try self.addrOf(cx, dst, at);
-            try self.emit(ver, .{ .mov = .{ .kind = cir.MOV_VP, .l = p.register, .r = address, .size = storage.size } });
+            try self.emit(ver, .{ .mov = .{ .kind = cir.MOV_VP, .l = p.backing(), .r = address, .size = storage.size } });
         }
         return r;
     }
@@ -2419,6 +2355,7 @@ pub const State = struct {
                 if (f.cx) |ver| {
                     ver.body().ir.items.len = st.ir_len;
                     ver.body().regs.items.len = st.regs_len;
+                    ver.body().addresses.restore(st.mark, st.regs_len);
                 }
                 if (st.typeof) return self.finish(i, try self.typeVal(v.T));
                 return self.finish(i, try self.ctBoolVal(true));
@@ -2492,6 +2429,11 @@ pub const State = struct {
         return self.callFnptr(i, st.fp, self.vals.items[f.base..], at);
     }
 
+    pub fn callAddress(ver: *Version, target: ?*Version, args: []const Reg, d: Reg) void {
+        const known = if (target) |t| t.done and !t.coroutine else false;
+        ver.body().addresses.call(if (known) &target.?.body().addresses else null, args, d);
+    }
+
     pub fn callFnptr(self: *State, i: usize, fp: Val, vs: []const Val, at: ?SrcRef) Error!void {
         const f = self.fr(i);
         const ts = self.entry(deref(fp.T)).?.fnptr;
@@ -2512,7 +2454,11 @@ pub const State = struct {
         const R = ts[ts.len - 1];
         const ref = R.decorators.@"&";
         const d = try self.newReg(ver, if (ref) try self.ptrTo(deref(R)) else R);
-        try self.emit(ver, .{ .call = .{ .@"fn" = try self.materialize(f.cx, fp, at), .d = d, .args = args.items.ptr } });
+        const ptr = try self.materialize(f.cx, fp, at);
+        const callee = ver.body().addresses.get(ptr);
+        const target = if (callee.origin == .function) self.versions.items[callee.id] else null;
+        callAddress(ver, target, args.items, d);
+        try self.emit(ver, .{ .call = .{ .@"fn" = ptr, .d = d, .args = args.items.ptr } });
         if (ref) return self.finish(i, regVal(ver, d, R, true));
         return self.finish(i, if (R.raw == .void and !self.isPtr(R)) try self.voidVal() else regVal(ver, d, R, false));
     }

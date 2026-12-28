@@ -180,7 +180,7 @@ fn spell(s: *State, t: Type, w: *std.ArrayList(u8)) Error!bool {
                     if (!try spell(s, x.elem, w)) return false;
                     try w.print(a, "[{d}])", .{x.len});
                 },
-                .@"struct", .fnptr => return false,
+                .@"struct", .coroutine, .fnptr => return false,
             }
             return true;
         },

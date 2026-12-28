@@ -68,12 +68,6 @@ tu_def(
       Reg d;
       ull off;
     }),
-    /*
-    (Ir_ram, struct { //
-      Reg d;
-      ull off;
-    }),
-    */
     (Ir_math, struct { // only integers and pointers
       mathKind op;
       Reg l,
@@ -108,5 +102,11 @@ tu_def(
         ull len;
         const uc *ptr;
       } sring;
-    })
+    }),
+    // Reserve this register under its original name for the whole function.
+    (Ir_pin, Reg),
+    // Return a register (Reg_term for void), resuming at the next instruction.
+    (Ir_suspend, Reg)
 );
+
+#include "ir_alloc.h"

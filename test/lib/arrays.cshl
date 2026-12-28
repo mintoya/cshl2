@@ -1,0 +1,90 @@
+@using @import @path "bind.cshl";
+@using @import @path "fn.cshl";
+@using @import @path "types.cshl";
+
+// array(ii, 3, 5, 8) or array(type, uc, ull). The type also allows array(ii).
+def array =~ fn [T as ast, items as @var(ast)] inline {
+  def out = @gensym(out);
+  let sets = '([]);
+  let k = 1;
+  @loop @if[k < @len(items), {
+    sets = '([..`sets, @get[`out, `(k - 1)] = `@get[items,k]]);
+    k = k + 1;
+    @repeat()
+  }];
+  '{
+    @bind[`out, @at@where(@zero(@arr[`(@len(items) - 1), `T]))];
+    ..`sets;
+    @as[`out, @any()]
+  }
+};
+
+// Join fixed arrays at compile time. Bind each input once, including empty
+// arrays, then allocate the final length and copy each element once.
+def concat =~ fn [first as ast, rest as @var(ast)] inline {
+  def out = @gensym(out);
+  def offset = @gensym(offset);
+  def head = @gensym(head);
+  let size = '(@len(`head));
+  let bindings = '([]);
+  let sources = '([`head]);
+  let k = 1;
+  @loop @if[k < @len(rest), {
+    def part = @gensym(part);
+    bindings = '([..`bindings, @bind[`part, `@get[rest, k]]]);
+    sources = '([..`sources, `part]);
+    size = '(`size + @len(`part));
+    k = k + 1;
+    @repeat()
+  }];
+  def i = @gensym(index);
+  def copy =~ fn [part as ast] ast '{
+    @if[@membertype(@typeof(`part)) != @membertype(@typeof(`head)),
+      @compileerror("concat expects arrays of the same element type")];
+    @bind[`i, @at@where(0)];
+    @loop @if[`i < @len(`part), {
+      @get[`out, `offset] = @get[`part, `i];
+      `offset = `offset + 1;
+      `i = `i + 1;
+      @repeat()
+    }];
+  };
+  '(@fn[[], @comptime(@any()), {
+    @bind[`head, `first];
+    ..`bindings;
+    @bind[`out, @at@where(@zero(@arr[`size, @membertype(@typeof(`head))]))];
+    @bind[`offset, @at@where(0)];
+    ..`@apply(copy, sources);
+    `out
+  }]())
+};
+
+// generate(ii, 4, un(i) (i * i) as ii) passes a zero-based index.
+def generate =~ fn [T as type, n as int, make as any] @arr[n,T] {
+  let out = @zero(@arr[n,T]);
+  let i = ull();
+  @loop @if[i < n, {
+    @get[out,i] = make(i);
+    i = i + 1;
+    @repeat()
+  }];
+  out
+};
+
+def fill =~ fn [T as type, n as int, value as T] @arr[n,T] {
+  let out = @zero(@arr[n,T]);
+  let i = ull();
+  @loop @if[i < n, {
+    @get[out,i] = value;
+    i = i + 1;
+    @repeat()
+  }];
+  out
+};
+
+@struct{
+  def array = array;
+  def concat = concat;
+  def generate = generate;
+  def fill = fill;
+}

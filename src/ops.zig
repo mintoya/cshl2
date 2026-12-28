@@ -147,6 +147,8 @@ pub fn get(self: *State, cx: ?*Version, x: Val, idx: Val, at: ?SrcRef) Error!Val
     const ir = try self.materialize(cx, iv, at);
     const d = try self.newReg(ver, try self.ptrTo(et));
     try self.emit(ver, .{ .math = .{ .op = cir.MathKind_add, .l = pe, .r = ir, .d = d } });
+    const offset: ?i128 = if (self.isCt(idx.T)) readC(it, iv.loc.mem) *| @as(i128, es) else null;
+    ver.body().addresses.define(d, ver.body().addresses.get(p).add(offset));
     var rt = et;
     rt.decorators.@"&" = x.T.decorators.@"&";
     return regVal(ver, d, rt, true);
@@ -221,6 +223,7 @@ pub fn copy(self: *State, cx: ?*Version, v: Val, at: ?SrcRef) Error!Val {
             const ver = cx.?;
             const r = try self.materialize(cx, v, at);
             const d = try self.newReg(ver, t);
+            ver.body().addresses.define(d, ver.body().addresses.get(r));
             try self.emit(ver, .{ .mov = .{ .kind = cir.MOV_VV, .l = r, .r = d, .size = try self.size(t) } });
             return regVal(ver, d, t, false);
         },
@@ -322,9 +325,11 @@ pub fn convert(self: *State, cx: ?*Version, v: Val, T: Type, at: ?SrcRef) Error!
         const ver = cx.?;
         return regVal(ver, try self.castReg(ver, l, T), T, false);
     }
-    const scalarV = self.isCInt(uv) or self.isPtr(uv) or (uv.raw == .bool and !self.isPtr(uv));
-    const scalarT = self.isCInt(ut) or self.isPtr(ut) or (ut.raw == .bool and !self.isPtr(ut));
-    if (scalarV and scalarT and !(uv.raw == .bool and self.isPtr(ut)) and !(ut.raw == .bool and self.isPtr(uv))) {
+    const boolV = uv.raw == .bool and !self.isPtr(uv);
+    const boolT = ut.raw == .bool and !self.isPtr(ut);
+    const scalarV = self.isCInt(uv) or self.isPtr(uv) or boolV;
+    const scalarT = self.isCInt(ut) or self.isPtr(ut) or boolT;
+    if (scalarV and scalarT and !(boolV and self.isPtr(ut)) and !(boolT and self.isPtr(uv))) {
         if (cx == null or self.isCt(v.T)) {
             const r = try self.newMem(T);
             const x: i128 = if (self.isPtr(uv)) @intCast(readPtr(v)) else readC(uv, v.loc.mem);
@@ -359,6 +364,8 @@ pub fn assign(self: *State, cx: ?*Version, dest: Val, src: Val, at: ?SrcRef) Err
         .reg => |r| {
             try self.use(cx, dest, at);
             const l = try self.materialize(cx, s, at);
+            const space = &r.ver.body().addresses;
+            try space.store(self.a, r.r, r.ind);
             try self.emit(r.ver, .{ .mov = .{ .kind = if (r.ind) cir.MOV_VP else cir.MOV_VV, .l = l, .r = r.r, .size = n } });
         },
     }
@@ -555,6 +562,16 @@ pub fn binop(self: *State, cx: ?*Version, b: B, a0: Val, b0: Val, at: ?SrcRef) E
     const l = try self.materialize(cx, x, at);
     const r = try self.materialize(cx, y, at);
     const d = try self.newReg(ver, rt);
+    const base = ver.body().addresses.get(l);
+    if (base.origin != .unknown and self.isCInt(ty) and (b == .@"+" or b == .@"-")) {
+        var offset: ?i128 = null;
+        if (self.isCt(b0.T) and y.loc == .mem) {
+            const step: i128 = if (self.isPtr(tx)) @intCast(try self.size(try self.pointee(tx))) else 1;
+            const bytes = readC(ty, y.loc.mem) *| step;
+            offset = if (b == .@"+") bytes else 0 -| bytes;
+        }
+        ver.body().addresses.define(d, base.add(offset));
+    }
     try self.emit(ver, .{ .math = .{ .op = mathKind(b), .l = l, .r = r, .d = d } });
     return regVal(ver, d, rt, false);
 }

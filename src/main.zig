@@ -114,7 +114,7 @@ pub fn main(init: std.process.Init) !void {
     });
 }
 
-/// --reuse-registers: run reuse.zig on every function before it's C
+/// --reuse-registers: share storage when emitting C
 var reuse_registers = false;
 var prof_lower_ns: u64 = 0;
 var prof_cgen_ns: u64 = 0;
@@ -126,7 +126,7 @@ fn compile(s: *lower.State, path: []const u8) ![]const u8 {
     try s.runRoot(path);
     const t1 = std.Io.Timestamp.now(s.io, .awake);
     var out: std.Io.Writer.Allocating = .init(s.a);
-    cgen.emit(s, &out.writer) catch |e| switch (e) {
+    cgen.emit(s, &out.writer, reuse_registers) catch |e| switch (e) {
         error.WriteFailed => return error.OutOfMemory,
         else => |x| return x,
     };

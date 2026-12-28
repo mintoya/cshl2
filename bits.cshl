@@ -156,10 +156,6 @@ def float_bits =~ bits [
   exponent :ui  : 8,
   sign     :bool: 1,
 ];
-Format[bool] = struct{
-  def fmt =~ fn [self as bool, io as any] !void 
-      io:write if (self) ("true ", "false");
-};
 fn [] ii {
   def out = file.Writer.init(file.stdout()):writer();
   defer out:flush();

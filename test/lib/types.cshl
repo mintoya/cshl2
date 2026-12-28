@@ -17,6 +17,7 @@ def type  = @type();
   def ic    = @schar()     as type;
   def float    = @float()     as type;
   def lfloat    = @lfloat()     as type;
+  def Fn    = @Fn() as type;
 
 
   def int   = @int()      as type;

@@ -1,0 +1,19 @@
+// error: backing storage must be known during construction
+@using @import @path "lib/meta.cshl";
+
+// A pointer loaded after a possibly aliasing write cannot use its old target.
+def redirect =~ fn [p as @refT(@ptr(ii)), q as @ptr(ii)] void {
+  p = q;
+};
+fn [] ii {
+  def S = struct{
+    let a = 1 as ii;
+    let b = 2 as ii;
+    let p = @where(a);
+    redirect(p, @where(b));
+    def view = @at(p);
+    undef p;
+  };
+  let x = S();
+  x.view
+}

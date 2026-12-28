@@ -1,0 +1,46 @@
+@using @import @path "lib/meta.cshl";
+@using @import @path "lib/arrays.cshl";
+
+def text = concat("ab", "", "cd", "!");
+comptime_assert(@len(text) == 5);
+comptime_assert(@get[text,2] == ch"c");
+comptime_assert(@get[text,4] == ch"!");
+def args = array(type, uc, ull);
+def sig = concat(args, array(type, ii));
+comptime_assert(@len(sig) == 3);
+comptime_assert(@get[sig,0] == uc);
+comptime_assert(@get[sig,1] == ull);
+comptime_assert(@get[sig,2] == ii);
+def nums = concat(array(ii), array(ii, 1, 2), fill(ii, 2, 3));
+comptime_assert(@get[nums,3] == 3);
+def square =~ fn [i as ull] ii (i * i) as ii;
+def types = fill(type, 3, ii);
+comptime_assert(@get[types,2] == ii);
+def squares = generate(ii, 4, square);
+comptime_assert(@get[squares,3] == 9);
+def signature =~ fn [params as @var(ast)] inline
+  '(array(type, ..`params));
+def with_result =~ fn [params as any, result as type] any
+  concat(params, array(type, result));
+def extended = with_result(signature(uc, ull), ii);
+comptime_assert(@get[extended,2] == ii);
+comptime_assert(@len(concat(array(type))) == 0);
+comptime_assert(@len(concat("", "")) == 0);
+comptime_assert(@len(generate(ii, 0, square)) == 0);
+comptime_assert(@compiles(concat(array(ii), array(uc))) == false);
+def repeated = array(int, 7, 7, 7);
+comptime_assert(@get[repeated,2] == 7);
+fn [] ii {
+  def local = concat(array(type, uc), array(type, ii));
+  comptime_assert(@get[local,1] == ii);
+  let x = 4 as ii;
+  let a = array(ii, postinc(x,1), postinc(x,1), x);
+  let b = fill(ii, 3, x);
+  let c = generate(ii, 5, square);
+  def s = concat("inside", " ", "fn");
+  comptime_assert(@iscomptime(@typeof(s)));
+  comptime_assert(@len(s) == 9);
+  let ok = (@get[a,0] == 4) and (@get[a,1] == 5) and (@get[a,2] == 6);
+  ok = ok and (@get[b,2] == 6) and (@get[c,4] == 16);
+  if ok (0 as ii, 1 as ii)
+}

@@ -27,6 +27,7 @@ const Function = lower.Function;
 const Arg = lower.Arg;
 const Error = lower.Error;
 const ops = @import("ops.zig");
+const regframe = @import("regframe.zig");
 const builtins = @import("builtins.zig");
 const call = @import("call.zig");
 const quote = @import("quote.zig");
@@ -241,6 +242,12 @@ pub fn stCall(self: *State, i: usize) Error!void {
             const R = try self.typeOf(self.pop(), srcOf(func.ret));
             st.R = R;
             st.callee.ret = R;
+            if (func.coroutine) {
+                if (st.program or st.sig != null)
+                    return self.fail(at, "a coroutine constructor cannot serve as an ordinary function pointer or entry point", .{});
+                if (R.decorators.@"&" or (self.isCt(R) and (R.raw != .any or R.decorators.@"comptime")))
+                    return self.fail(at, "a coroutine needs a runtime result type or any", .{});
+            }
             if (st.program) {
                 if (self.isCt(R) or deref(R).raw == .any or self.plainIs(R, .inlineast)) return self.fail(at, "the program's function runs at runtime", .{});
                 if (!teq(deref(R), self.mk(.sint))) return self.fail(at, "the program's function gives an @sint(), the exit code, not a {f}", .{fmt.fmtT(self, R)});
@@ -269,7 +276,7 @@ pub fn stCall(self: *State, i: usize) Error!void {
             // comptime(any) isn't inferred: it runs while compiling, as any
             // other compile-time result does
             const infer = ret_raw == .any and !self.isPtr(R) and !R.decorators.@"comptime";
-            if (infer and st.ccx == null) {
+            if (infer and !func.coroutine and st.ccx == null) {
                 st.mode = .inl;
                 st.callee.ret = null;
                 f.step = 4;
@@ -278,9 +285,9 @@ pub fn stCall(self: *State, i: usize) Error!void {
             // in @typeof, a runtime function's type is its result type: it
             // doesn't run. a compile-time one runs, effects and all, as it would
             // anywhere: what it gives is what the rest is typed by
-            if (!infer and st.sig == null and !st.program and underTypeof(self, i) and !self.isCt(R))
+            if (!func.coroutine and !infer and st.sig == null and !st.program and underTypeof(self, i) and !self.isCt(R))
                 return self.finish(i, try self.newMem(R));
-            if (infer) {} else if (self.isCt(R) or (ret_raw == .void and !self.isPtr(R) and st.ccx == null)) {
+            if (func.coroutine or infer) {} else if (self.isCt(R) or (ret_raw == .void and !self.isPtr(R) and st.ccx == null)) {
                 st.mode = .ct;
                 // from runtime code, what goes in has to be compile time as
                 // it's given: whether a runtime value happens to be known
@@ -304,7 +311,7 @@ pub fn stCall(self: *State, i: usize) Error!void {
                 f.step = 4;
                 return self.pushEval(func.body, st.callee, null);
             }
-            if (st.ccx == null) {
+            if (!func.coroutine and st.ccx == null) {
                 st.mode = .interp;
                 f.step = 4;
                 return self.pushEval(func.body, st.callee, null);
@@ -350,6 +357,7 @@ pub fn stCall(self: *State, i: usize) Error!void {
             }
             // a reference result comes back as where it is
             const ver = try self.newVersion(func, cargs.items, if (RV.decorators.@"&") try self.ptrTo(deref(RV)) else RV);
+            ver.coroutine = func.coroutine;
             if (ph) |idx| {
                 ver.pending = idx;
                 try self.pending.put(self.a, idx, ver);
@@ -369,6 +377,8 @@ pub fn stCall(self: *State, i: usize) Error!void {
                 const t = deref(v.T);
                 const ref = pt.decorators.@"&";
                 const d = try self.newReg(ver, if (ref) try self.ptrTo(t) else t);
+                if (self.isPtr(ver.regs.items[d]) or self.isCInt(ver.regs.items[d]))
+                    ver.addresses.define(d, .{ .origin = .parameter, .id = argi });
                 try self.emit(ver, .{ .arg = .{ .idx = argi, .d = d } });
                 argi += 1;
                 var bt = t;
@@ -433,13 +443,17 @@ pub fn stCall(self: *State, i: usize) Error!void {
                     if (ver.given == null) {
                         if (try resolve(self, i, ver, v, at)) return;
                     }
-                    if (deref(st.R).raw == .void and !self.isPtr(st.R)) {
+                    if (func.coroutine and !self.plainIs(try self.unq(v.T), .void))
+                        return self.fail(srcOf(func.body), "a coroutine body must end in void, use @suspend to yield a value", .{});
+                    if (func.coroutine or (deref(st.R).raw == .void and !self.isPtr(st.R))) {
                         try self.emit(ver, .{ .ret = cir.Reg_term });
                     } else {
                         const r = try ops.convert(self, ver, v, st.R, at);
                         const out = if (st.R.decorators.@"&") try self.addrOf(ver, r, at) else try self.materialize(ver, r, at);
+                        ver.addresses.result = ver.addresses.get(out);
                         try self.emit(ver, .{ .ret = out });
                     }
+                    if (func.coroutine) try regframe.make(self, ver);
                     ver.done = true;
                     if (st.sig != null) return emitFnptr(self, i);
                     return emitCall(self, i);
@@ -516,6 +530,7 @@ pub fn emitFnptr(self: *State, i: usize) Error!void {
     const st = f.p.call;
     const cx = st.ccx.?;
     const d = try self.newReg(cx, st.sig.?);
+    cx.body().addresses.define(d, .{ .origin = .function, .id = st.ver.?.id });
     try self.emit(cx, .{ .@"fn" = .{ .fnid = st.ver.?.id, .d = d } });
     return self.finish(i, regVal(cx, d, st.sig.?, false));
 }
@@ -531,6 +546,7 @@ fn callRegs(self: *State, st: *CallSt, ver: *Version, cx: *Version, at: ?SrcRef)
     const fp = try self.newReg(cx, try self.fnptrOf(ver.args, ver.ret));
     try self.emit(cx, .{ .@"fn" = .{ .fnid = ver.id, .d = fp } });
     const d = try self.newReg(cx, ver.ret);
+    State.callAddress(cx, ver, args.items, d);
     try self.emit(cx, .{ .call = .{ .@"fn" = fp, .d = d, .args = args.items.ptr } });
     // its result type isn't known yet: these get it when it is
     if (ver.given == null) {
@@ -567,6 +583,37 @@ fn callInferred(self: *State, i: usize, ver: *Version, ref: bool, at: ?SrcRef) E
     return emitCall(self, i);
 }
 
+// Inspect only suspensions retained after speculative lowering.
+fn coroutineResult(self: *State, ver: *Version, at: ?SrcRef) Error!Type {
+    var result: ?Type = null;
+    var literal = false;
+    for (ver.ir.items) |it| {
+        if (it.node != .@"suspend") continue;
+        const r = it.node.@"suspend";
+        const t = if (r == cir.Reg_term) self.mk(.void) else try self.unq(ver.regs.items[r]);
+        if (t.raw == .int) {
+            literal = true;
+            continue;
+        }
+        if (result) |expected| {
+            if (!teq(expected, t)) return self.fail(it.loc.*, "coroutine yields {f}, expected {f}", .{ fmt.fmtT(self, t), fmt.fmtT(self, expected) });
+        }
+        result = t;
+    }
+    const t = result orelse self.mk(if (literal) .sint else .void);
+    try self.checkRuntime(t, at);
+    if (literal and self.plainIs(t, .void)) return self.fail(at, "cannot mix empty and valued coroutine results", .{});
+    if (ver.suspend_literals.items.len != 0) for (ver.ir.items) |*it| {
+        if (it.node != .rom) continue;
+        const rom = &it.node.rom;
+        if (ver.regs.items[rom.d].raw != .int) continue;
+        const value = try ops.convert(self, null, ver.suspend_literals.items[rom.off], t, it.loc.*);
+        rom.off = try self.romConst(value.loc.mem[0..try self.size(t)]);
+        ver.regs.items[rom.d] = t;
+    };
+    return t;
+}
+
 /// the body of an @any() result's version gave v: its type is the result
 /// type, from now on and for the calls made meanwhile. true if the call is
 /// done (a compile-time result)
@@ -575,6 +622,13 @@ fn resolve(self: *State, i: usize, ver: *Version, v: Val, at: ?SrcRef) Error!boo
     const ph = ver.pending.?;
     defer _ = self.pending.remove(ph);
     const ref = st.R.decorators.@"&";
+    if (ver.coroutine) {
+        const result = try coroutineResult(self, ver, at);
+        ver.given = result;
+        ver.ret = result;
+        st.R = result;
+        return false;
+    }
     if (self.isCt(v.T)) {
         if (ver.pending_regs.items.len != 0)
             return self.fail(at, "this function gives a compile-time value, but it's called at runtime while it's lowered", .{});
@@ -602,11 +656,29 @@ fn resolve(self: *State, i: usize, ver: *Version, v: Val, at: ?SrcRef) Error!boo
     return false;
 }
 
+/// Initialize the argument registers in a fresh frame without running the body.
+fn instantiate(self: *State, i: usize, st: *CallSt, ver: *Version, at: ?SrcRef) Error!void {
+    const frame = ver.framed orelse return self.fail(at, "recursive coroutine frame has no known size", .{});
+    const empty = try self.newMem(frame.T);
+    const instance = if (st.ccx) |cx| regVal(cx, try self.materialize(cx, empty, at), frame.T, false) else empty;
+    var arg: usize = 0;
+    for (st.ptypes.items, st.pvals.items) |pt, v| {
+        if (noArg(self, pt, v)) continue;
+        const field = frame.fields[regframe.first_register + arg];
+        const dest = try self.subVal(st.ccx, instance, field.off, field.T, at);
+        const value = if (pt.decorators.@"&") try ops.where(self, st.ccx, v, false, at) else v;
+        _ = try ops.assign(self, st.ccx, dest, value, at);
+        arg += 1;
+    }
+    return self.finish(i, instance);
+}
+
 pub fn emitCall(self: *State, i: usize) Error!void {
     const f = self.fr(i);
     const st = f.p.call;
     const at = srcOf(f.node);
     const ver = st.ver.?;
+    if (ver.coroutine) return instantiate(self, i, st, ver, at);
     const cx = st.ccx.?;
     const d = try callRegs(self, st, ver, cx, at);
     if (deref(st.R).raw == .void and !self.isPtr(st.R)) return self.finish(i, try self.voidVal());

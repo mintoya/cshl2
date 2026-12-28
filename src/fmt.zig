@@ -86,6 +86,7 @@ pub const TFmt = struct {
                 for (ts[0 .. ts.len - 1], 0..) |p, k| try w.print("{s}{f}", .{ if (k == 0) "" else ", ", x.sub(p) });
                 try w.print(") {f}", .{x.sub(ts[ts.len - 1])});
             },
+            .coroutine => try w.writeAll("coroutine"),
             .@"opaque" => |n| try w.writeAll(n),
             .@"struct" => |ms| try structText(x, t.raw, ms, w),
         } else try w.writeAll(shortName(t.raw));

@@ -1,0 +1,9 @@
+// Macro expansions must work without importing meta.cshl into the caller.
+@using @import @path "lib/arrays.cshl";
+@bind[args, array(@type(), @ulonglong(), @ulonglong(), @ulonglong(), @uchar())];
+@bind[sig, concat(array(@type(), @ptr(@void())), args)];
+@if[@len(sig) != 5, @compileerror("wrong signature length")];
+@if[@get[sig, 0] != @ptr(@void()), @compileerror("missing context")];
+@if[@get[sig, 3] != @ulonglong(), @compileerror("wrong last parameter")];
+@if[@get[sig, 4] != @uchar(), @compileerror("wrong return type")];
+@fn[[], @sint(), 0]

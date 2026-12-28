@@ -1,0 +1,24 @@
+@using @import @path "lib/meta.cshl";
+
+def Source = struct{ let n = ii(); };
+def Borrow = struct{ let p = @ptr(Source)(); };
+Convert[Borrow] = struct{
+  def from =~ conversions [
+    conversion(any, fn [value as @refT(any)] Borrow {
+      let b = Borrow();
+      b.p = @where(value);
+      b
+    }),
+  ];
+};
+def take =~ fn [b as Borrow] Borrow b;
+fn [] ii {
+  let s = Source();
+  s.n = 3;
+  let a = s as Borrow;
+  let b = take(s);
+  s.n = 8;
+  let ok = (a.p == @where(s)) and (b.p == @where(s));
+  ok = ok and ((@at a.p).n == 8) and ((@at b.p).n == 8);
+  if ok (0 as ii, 1 as ii)
+}

@@ -17,7 +17,10 @@ const astm = @import("ast.zig");
 
 pub const Error = lower.Error || Writer.Error;
 
+const regframe = @import("regframe.zig");
+
 const Gen = struct {
+    reuse: bool,
     s: *State,
     decls: Writer.Allocating,
     names: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
@@ -54,10 +57,9 @@ const Gen = struct {
         return @as(u64, @backingInt(x.raw)) << 32 | @as(u32, @bitCast(x.decorators));
     }
 
-    /// whether pointer t points at something volatile
-    fn volPointee(g: *Gen, t: Type) bool {
-        if (!g.s.isPtr(t)) return false;
-        return g.s.levels(t)[1].@"volatile";
+    fn volatileAccess(g: *Gen, t: Type, indirect: bool) bool {
+        if (indirect and !g.s.isPtr(t)) return false;
+        return g.s.levels(t)[@intFromBool(indirect)].@"volatile";
     }
 
     /// t's C spelling, as a declaration's type; typedefs it needs go first
@@ -115,6 +117,17 @@ const Gen = struct {
                     const id = g.n;
                     g.n += 1;
                     try g.decls.writer.print("typedef {s} (*t{d})({s});\n", .{ rn, id, ps.items });
+                    name = try std.fmt.allocPrint(a, "{s}t{d}", .{ quals, id });
+                },
+                .coroutine => |c| {
+                    var fields: List(u8) = .empty;
+                    for (s.versions.items[c.version].framed.?.fields, 0..) |field, k| {
+                        if ((try s.size(field.T)) == 0) continue;
+                        try fields.print(a, " {s} f{d};", .{ try g.ctype(field.T), k });
+                    }
+                    const id = g.n;
+                    g.n += 1;
+                    try g.decls.writer.print("typedef struct {{{s} }} t{d};\n", .{ fields.items, id });
                     name = try std.fmt.allocPrint(a, "{s}t{d}", .{ quals, id });
                 },
                 .@"struct" => |ms| {
@@ -212,7 +225,7 @@ const Gen = struct {
     fn setEnd(g: *Gen, w: *std.Io.Writer, v: *Version, d: u32) Error!void {
         const t = v.regs.items[d];
         if (State.isUser(t.raw) and !g.s.isPtr(t))
-            try w.print("; memcpy(&r{d}, &cshl_v, sizeof r{d}); }}\n", .{ d, d })
+            try w.print("; {s}(&r{d}, &cshl_v, sizeof r{d}); }}\n", .{ if (g.volatileAccess(t, false)) "cshl_vcpy" else "memcpy", d, d })
         else
             try w.writeAll(";\n");
     }
@@ -230,24 +243,60 @@ const Gen = struct {
 
     fn body(g: *Gen, v: *Version, w: *Writer) Error!void {
         const s = g.s;
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const external = v.framed != null;
+        const slots: regframe.Slots = if (external) v.framed.?.slots else if (g.reuse and v.regs.items.len > 1) try regframe.allocate(a, s, v, false) else .{};
+        var field: usize = regframe.first_register;
         for (v.regs.items, 0..) |t, k| {
+            if (slots.get(@intCast(k)) != k) continue;
             if (g.isVoid(t)) continue;
-            // a register is declared, then set: its own const can't be C's
-            const lv = s.levels(t);
-            var rt = t;
-            if (lv[0].@"const") {
-                const nl = try s.a.dupe(Decor, lv);
-                nl[0].@"const" = false;
-                rt = try s.withLevels(t, nl);
+            if (external and slots.regs[k].persistent != 0) {
+                // Keep @regname references in opaque C bound to the same lvalue.
+                if (try s.size(t) != 0) {
+                    try w.print("#define r{d} (a0->f{d})\n", .{ k, field });
+                } else try w.print("  {s} r{d};\n", .{ try g.ctype(try regframe.writable(s, t)), k });
+                field += 1;
+                continue;
             }
+            const rt = try regframe.writable(s, t);
             try w.print("  {s} r{d};\n", .{ try g.ctype(rt), k });
         }
+        // Recompute derived addresses before the entry dispatch, including
+        // on resumes that jump past the original ldp.
+        if (external) for (v.ir.items) |it| {
+            if (it.node != .ldp) continue;
+            const x = it.node.ldp;
+            if (slots.regs[x.d].rebuild != 0)
+                try w.print("  r{d} = &r{d};\n", .{ x.d, slots.get(x.l) });
+        };
         var loops: List(u32) = .empty;
         var nloops: u32 = 0;
         var depth: usize = 1;
         g.at_src = null;
+        if (external) {
+            if (g.isVoid(v.ret))
+                try w.writeAll("  if (a0->f0 == 1) return;\n")
+            else
+                try w.print("  if (a0->f0 == 1) return ({s}){{0}};\n", .{try g.ctype(v.ret)});
+            var id: u32 = 1;
+            for (v.ir.items) |inst| {
+                if (inst.node != .@"suspend") continue;
+                if (id == 1) try w.writeAll("  switch (a0->f0) {\n");
+                id += 1;
+                try w.print("    case {d}: goto resume{d};\n", .{ id, id });
+            }
+            if (id != 1) try w.writeAll("  }\n");
+        }
+        var resume_id: u32 = 1;
         for (v.ir.items) |it| {
             const n = it.node;
+            if (n == .pin) continue;
+            if (external and n == .arg) continue;
+            if (n == .mov and n.mov.kind == cir.MOV_VV and n.mov.l != n.mov.r and
+                slots.get(n.mov.l) == slots.get(n.mov.r)) continue;
+            if (external and n == .ldp and slots.regs[n.ldp.d].rebuild != 0) continue;
             // one line each: C takes the next to be one further on
             defer if (g.at_src != null) {
                 g.at_line += 1;
@@ -263,9 +312,8 @@ const Gen = struct {
                 .mov => |m| if (m.size != 0) {
                     const dp = m.kind == cir.MOV_VP or m.kind == cir.MOV_PP;
                     const sp = m.kind == cir.MOV_PV or m.kind == cir.MOV_PP;
-                    // through a pointer to what's volatile: every access happens
-                    const vol = (dp and g.volPointee(v.regs.items[m.r])) or (sp and g.volPointee(v.regs.items[m.l]));
-                    try w.print("{s}({s}r{d}, {s}r{d}, {d});\n", .{ if (vol) "cshl_vcpy" else "memcpy", if (dp) "" else "&", m.r, if (sp) "" else "&", m.l, m.size });
+                    const vol = g.volatileAccess(v.regs.items[m.r], dp) or g.volatileAccess(v.regs.items[m.l], sp);
+                    try w.print("{s}({s}r{d}, {s}r{d}, {d});\n", .{ if (vol) "cshl_vcpy" else "memcpy", if (dp) "" else "&", slots.get(m.r), if (sp) "" else "&", slots.get(m.l), m.size });
                 } else try w.writeAll(";\n"),
                 .rom => |r| {
                     const len = try s.size(v.regs.items[r.d]);
@@ -277,11 +325,11 @@ const Gen = struct {
                     const end = @min(r.off + len, s.rom.items.len);
                     const bytes: []const u8 = if (r.off < end) s.rom.items[r.off..end] else &.{};
                     if (addr) {
-                        try w.print("memcpy(&r{d}, cshl_rom + {d}, sizeof r{d});\n", .{ r.d, r.off, r.d });
+                        try w.print("memcpy(&r{d}, cshl_rom + {d}, sizeof r{d});\n", .{ slots.get(r.d), r.off, slots.get(r.d) });
                     } else if (std.mem.allEqual(u8, bytes, 0)) {
-                        try w.print("memset(&r{d}, 0, {d});\n", .{ r.d, len });
+                        try w.print("memset(&r{d}, 0, {d});\n", .{ slots.get(r.d), len });
                     } else {
-                        try w.print("memcpy(&r{d}, \"", .{r.d});
+                        try w.print("memcpy(&r{d}, \"", .{slots.get(r.d)});
                         for (0..len) |k| try w.print("\\x{x:0>2}", .{if (k < bytes.len) bytes[k] else 0});
                         try w.print("\", {d});\n", .{len});
                     }
@@ -310,30 +358,47 @@ const Gen = struct {
                         else => "",
                     };
                     if (m.op == cir.MathKind_cmp)
-                        try w.print("r{d} = (r{d} > r{d}) - (r{d} < r{d});\n", .{ m.d, m.l, m.r, m.l, m.r })
+                        try w.print("r{d} = (r{d} > r{d}) - (r{d} < r{d});\n", .{ slots.get(m.d), slots.get(m.l), slots.get(m.r), slots.get(m.l), slots.get(m.r) })
                     else
-                        try w.print("r{d} = r{d} {s} r{d};\n", .{ m.d, m.l, op, m.r });
+                        try w.print("r{d} = r{d} {s} r{d};\n", .{ slots.get(m.d), slots.get(m.l), op, slots.get(m.r) });
                 },
-                .cast => |c| try w.print("r{d} = ({s})r{d};\n", .{ c.d, try g.ctype(v.regs.items[c.d]), c.l }),
-                .@"fn" => |f| try w.print("r{d} = {s};\n", .{ f.d, try g.fnName(@intCast(f.fnid)) }),
+                .cast => |c| try w.print("r{d} = ({s})r{d};\n", .{ slots.get(c.d), try g.ctype(v.regs.items[c.d]), slots.get(c.l) }),
+                .@"fn" => |f| try w.print("r{d} = {s};\n", .{ slots.get(f.d), try g.fnName(@intCast(f.fnid)) }),
                 .call => |c| {
                     const void_ = g.isVoid(v.regs.items[c.d]);
-                    if (!void_) try g.setStart(w, v, c.d);
-                    try w.print("r{d}(", .{c.@"fn"});
+                    if (!void_) try g.setStart(w, v, slots.get(c.d));
+                    try w.print("r{d}(", .{slots.get(c.@"fn")});
                     var k: usize = 0;
-                    while (c.args[k] != cir.Reg_term) : (k += 1) try w.print("{s}r{d}", .{ if (k == 0) "" else ", ", c.args[k] });
+                    while (c.args[k] != cir.Reg_term) : (k += 1) try w.print("{s}r{d}", .{ if (k == 0) "" else ", ", slots.get(c.args[k]) });
                     try w.writeAll(")");
-                    if (void_) try w.writeAll(";\n") else try g.setEnd(w, v, c.d);
+                    if (void_) try w.writeAll(";\n") else try g.setEnd(w, v, slots.get(c.d));
                 },
                 .arg => |x| {
-                    try g.setStart(w, v, x.d);
+                    try g.setStart(w, v, slots.get(x.d));
                     try w.print("a{d}", .{x.idx});
-                    try g.setEnd(w, v, x.d);
+                    try g.setEnd(w, v, slots.get(x.d));
                 },
-                .ret => |r| if (r == cir.Reg_term) try w.writeAll("return;\n") else try w.print("return r{d};\n", .{r}),
-                .ldp => |x| try w.print("r{d} = &r{d};\n", .{ x.d, x.l }),
+                .ret, .@"suspend" => |r| {
+                    if (n == .@"suspend") resume_id += 1;
+                    if (external) {
+                        if (n == .@"suspend")
+                            try w.print("a0->f0 = {d}; ", .{resume_id})
+                        else
+                            try w.writeAll("a0->f0 = 1; ");
+                    }
+                    if (r != cir.Reg_term)
+                        try w.print("return r{d};", .{slots.get(r)})
+                    else if (g.isVoid(v.ret))
+                        try w.writeAll("return;")
+                    else
+                        try w.print("return ({s}){{0}};", .{try g.ctype(v.ret)});
+                    if (n == .@"suspend") try w.print(" resume{d}:;", .{resume_id});
+                    try w.writeByte('\n');
+                },
+                .pin => unreachable,
+                .ldp => |x| try w.print("r{d} = &r{d};\n", .{ slots.get(x.d), slots.get(x.l) }),
                 .@"if" => |r| {
-                    try w.print("if (r{d}) {{\n", .{r});
+                    try w.print("if (r{d}) {{\n", .{slots.get(r)});
                     depth += 1;
                 },
                 .@"else" => {
@@ -355,13 +420,17 @@ const Gen = struct {
                 .c => |x| {
                     const text = x.sring.ptr[0..x.sring.len];
                     if (g.isVoid(v.regs.items[x.d])) try w.print("{s};\n", .{text}) else {
-                        try g.setStart(w, v, x.d);
+                        try g.setStart(w, v, slots.get(x.d));
                         try w.print("({s})", .{text});
-                        try g.setEnd(w, v, x.d);
+                        try g.setEnd(w, v, slots.get(x.d));
                     }
                 },
             }
         }
+        if (external) for (v.regs.items, 0..) |t, k| {
+            if (slots.regs[k].persistent != 0 and slots.get(@intCast(k)) == k and !g.isVoid(t) and try s.size(t) != 0)
+                try w.print("#undef r{d}\n", .{k});
+        };
     }
 };
 
@@ -399,8 +468,8 @@ fn externName(s: *State, id: u32) ?[]const u8 {
 }
 
 /// c_name: the C file's name, for #line back to its own lines
-pub fn emit(s: *State, w: *Writer) Error!void {
-    var g: Gen = .{ .s = s, .decls = .init(s.a) };
+pub fn emit(s: *State, w: *Writer, reuse: bool) Error!void {
+    var g: Gen = .{ .reuse = reuse, .s = s, .decls = .init(s.a) };
     var funcs: Writer.Allocating = .init(s.a);
     const fw = &funcs.writer;
     var protos: Writer.Allocating = .init(s.a);

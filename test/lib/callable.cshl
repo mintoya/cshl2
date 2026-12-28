@@ -1,0 +1,143 @@
+@using @import @path "arrays.cshl";
+@using @import @path "bind.cshl";
+@using @import @path "fn.cshl";
+@using @import @path "types.cshl";
+@using @import @path "if.cshl";
+@using @import @path "convert.cshl";
+  def bitcast =~ fn (t as type) any ~ fn (a as any) t {
+    if @sizeof@typeof(a) != @sizeof(t) 
+      (@compileerror"bitcast to different sized value");
+    @at((@where(a) as @ptr@arr[@sizeof(t),uc]) as @ptr(t))
+  };
+
+def apply_n =~ fn [fun as any,a as @volatile(ast)] ast {
+  let n = 0;
+  let items = '[[]];
+  @loop if n<@len(a)-1 {
+    items = '[[..`items,`fun(n,@get[a,n+1])]];
+    n = n + 1;
+    @repeat();
+  };
+  items
+};
+def parameter_names =~ fn [sig as any] @volatile(ast) {
+  if @len(sig) < 1 @compileerror("at least one type in a signature");
+  let names = '[[]];
+  let n = 0;
+  @loop if n < @len(sig) - 1 {
+    names = '[[..`names, `@gensym(name)]];
+    n = n + 1;
+    @repeat()
+  };
+  names
+};
+
+def sig_fnptr =~ fn [sigarr as any] type {
+  def names = parameter_names(sigarr);
+  @unfold ` apply_n(fn (n as int,name as @volatile(ast)) any
+      '@bind(`name,@get[sigarr,`n])
+  ,names) ;
+  `'@fnptr[[..`names],@get[sigarr,@len(sigarr)-1]]
+};
+
+// A compile-time Fn captures its lexical scope. A struct adapter can therefore
+// borrow the original object without an erased pointer. Equal objects can have
+// distinct addresses, so neither binding nor invoking the adapter is cached.
+def comptime_callable =~ fn [sig as any] type {
+  def names = parameter_names(sig);
+  def params = apply_n(fn [i as int, a as @volatile(ast)] ast
+    '(`a as @get[sig, `i]), names);
+  def R = @get[sig, @len(sig) - 1];
+  def result = @volatile(@struct{
+    def signature = sig;
+    let call =~ fn [] void @compileerror("uninitialized comptime callable");
+    `'@bind[`@id("()"), @fn[[self as @this(), ..`params],
+      @volatile(@comptime(R)), self.call(..`names)]];
+  });
+  Convert[result] = @struct{
+    def from =~ conversions [
+      conversion(Fn, fn [f as Fn] result {
+        let r = result();
+        r.call = f;
+        r
+      }),
+      conversion(any, fn [value as @refT(any)] result {
+        let r = result();
+        r.call = `'@fn[[..`params], @volatile(@comptime(R)), value(..`names)];
+        r
+      }),
+    ];
+  };
+  result
+};
+def callable =~ fn (sig as any) type {
+  def names = parameter_names(sig);
+  let result = @struct{
+    def signature = sig;
+    let ud =~ @zero @ptr void;
+    let call =~ @zero sig_fnptr ~
+      concat(array(type,@ptr(void)),sig);
+    ` ' def `@id"()" =~ fn [
+      self as @this(), 
+      ..`apply_n(fn [i as int, a as @volatile(ast)] ast {
+        '(\`a as @get[sig,\`i])
+      }, names)
+    ] @get[sig,@len(sig)-1] 
+      self.call(self.ud, ..`@apply(fn [a as ast] ast '(\`a) , names));
+  };
+  Convert[result] = @struct{
+    def from =~ conversions [
+      conversion(Fn,fn [in as Fn] result {
+        let r = result();
+        r.call = (
+          ` ' fn [_ as @ptr(void),
+            ..`apply_n(fn [i as int,a as @volatile(ast)] ast {
+              '(\`a as @get[sig,\`i])
+            }, names)
+          ] @get[sig,@len(sig)-1] in(..`apply_n(fn [n as int,a as @volatile(ast)] ast 
+              '(\`a as @get[sig,\`n])
+            , names))
+        ) as @typeof(r.call);
+        r
+      }),
+      conversion(sig_fnptr(sig),fn [in as sig_fnptr(sig)] result {
+        let r = result();
+        r.ud =~ bitcast(@ptr(void)) in;
+        r.call = (
+          ` ' fn [_ as @ptr(void),
+            ..`apply_n(fn [i as int,a as @volatile(ast)] ast {
+              '(\`a as @get[sig,\`i])
+            }, names)
+          ] @get[sig,@len(sig)-1] (bitcast(sig_fnptr(sig))_)(
+            ..`apply_n(fn [n as int,a as @volatile(ast)] ast 
+              '(\`a as @get[sig,\`n])
+            , names))
+        ) as @typeof(r.call);
+        r
+      }),
+      conversion(any,fn [in as @refT(any)] result {
+        let r = result();
+        r.ud =~ bitcast(@ptr(void)) @where in;
+        r.call = (
+          ` ' fn [_ as @ptr(void),
+            ..`apply_n(fn [i as int,a as @volatile(ast)] ast {
+              '(\`a as @get[sig,\`i])
+            }, names)
+          ] @get[sig,@len(sig)-1] (@at _ as @ptr(@typeof(in)))(
+            ..`apply_n(fn [n as int,a as @volatile(ast)] ast 
+              '(\`a as @get[sig,\`n])
+            , names))
+        ) as @typeof(r.call);
+        r
+
+      }),
+    ];
+  };
+  result
+};
+@struct{
+  def sig_fnptr = sig_fnptr;
+  def callable = callable;
+  def comptime_callable = comptime_callable;
+  def apply_n = apply_n;
+}

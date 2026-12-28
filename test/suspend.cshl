@@ -1,0 +1,56 @@
+@using @import @path "lib/meta.cshl";
+
+def identity = @coroutine[[T as type, x as T], any, { @suspend(x); @suspend(x) }];
+
+def values = @coroutine[[n as ii], ii, {
+  let saved = n + 1;
+  @suspend(n);
+  @suspend(saved);
+  @suspend(saved + 1)
+}];
+
+def pause = @coroutine[[p as @ptr(ii)], void, {
+  @at(p) = 1;
+  @suspend();
+  @at(p) = 2;
+}];
+
+fn [] ii {
+  def bad = @coroutine[[], any, { @suspend(1 as ii); 2 as ii }];
+  @if[@compiles(bad()), @compileerror("incompatible final value")];
+  def bad_void = @coroutine[[], any, { @suspend({}) }];
+  @if[@compiles(bad_void()), @compileerror("unexpected void operand")];
+  def mixed = @coroutine[[], any, { @suspend(1 as ii); @suspend(false); }];
+  @if[@compiles(mixed()), @compileerror("incompatible yields")];
+  def numbers = @coroutine[[], any, { @suspend(1); @suspend(2 as ull) }];
+  let nums = numbers();
+  let a = values(4);
+  @if[@compiles(a.done), @compileerror("unexpected completion field")];
+  @if[@compiles(a.pc), @compileerror("exposed program counter")];
+  @if[@compiles(a.r0), @compileerror("exposed argument")];
+  @if[@compiles(@len(@typeof(a))), @compileerror("frame fields are enumerable")];
+  @if[@compiles(@running(1 as ii)), @compileerror("ordinary value has coroutine state")];
+  def bad_typed = @coroutine[[], ii, { 2 as ii }];
+  @if[@compiles(bad_typed()), @compileerror("non-void body")];
+  let b = values(10);
+  let ok = @running(a) and (@resume(a) == 4);
+  ok = ok and (@resume(nums) == 1) and (@resume(nums) == 2);
+  ok = ok and (@resume(b) == 10);
+  ok = ok and (@resume(a) == 5);
+  ok = ok and (@resume(a) == 6) and @running(a);
+  ok = ok and (@resume(b) == 11);
+  ok = ok and (@resume(a) == 0) and (@running(a) == false);
+  let generic = identity(ull, 17 as ull);
+  ok = ok and (@resume(generic) == 17);
+  ok = ok and (@resume(generic) == 17);
+  let n = 0 as ii;
+  let p = pause(@where n);
+  ok = ok and (n == 0);
+  @resume(p);
+  ok = ok and (n == 1) and @running(p);
+  @resume(p);
+  ok = ok and (n == 2) and (@running(p) == false);
+  @resume(p);
+  ok = ok and (n == 2) and (@running(p) == false);
+  if ok (0 as ii, 1 as ii)
+}
