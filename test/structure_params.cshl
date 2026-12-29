@@ -1,0 +1,31 @@
+@using @import @path "lib/meta.cshl";
+
+comptime_assert(@compiles(structure [a as any] {}) == false);
+comptime_assert(@compiles(structure [a as @refT(any)] {}) == false);
+comptime_assert(@compiles(structure [a as comptime(ii)] {}) == false);
+comptime_assert(@compiles(structure [a as type] {}) == false);
+comptime_assert(@compiles(structure [a as ast] {}) == false);
+comptime_assert(@compiles(structure [a as @var(ast)] {}) == false);
+comptime_assert(@compiles(structure [a as ii] {}) == true);
+
+def Next =~ structure [counter as @refT(ii)] {
+  counter = counter + 1;
+  let value = counter;
+  def alias = value;
+};
+let count = 0 as ii;
+def A = Next(count);
+def B = Next(count);
+comptime_assert(A.value == 1);
+comptime_assert(B.alias == 2);
+comptime_assert(count == 2);
+comptime_assert(@sizeof(Next) == @sizeof(ii));
+
+fn [] ii {
+  let n = 0 as ii;
+  let x = Next(n);
+  let y = Next(n);
+  x.alias = 3 as ii;
+  if (x.value == 3) and (y.value == 2) and (n == 2)
+    (0 as ii, 1 as ii)
+}

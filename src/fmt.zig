@@ -89,7 +89,7 @@ pub const TFmt = struct {
             },
             .coroutine => try w.writeAll("coroutine"),
             .@"opaque" => |n| try w.writeAll(n),
-            .@"struct" => |ms| try structText(x, t.raw, ms, w),
+            .@"struct" => |ms| try structText(x, t.raw, ms.members, w),
         } else try w.writeAll(shortName(t.raw));
     }
 };
@@ -121,7 +121,7 @@ fn structText(x: TFmt, t: TypeIdx, ms: []const types.TypeMap.StructMember, w: *s
         return w.print("the result of {s}", .{name});
     }
     var fields: usize = 0;
-    for (ms) |m| fields += @intFromBool(m.field);
+    for (ms) |m| fields += @intFromBool(m.offset != null);
     if (fields == 0) {
         if (s.struct_at.get(t)) |at| switch (at.src.*) {
             .disk => |d| {
@@ -136,7 +136,7 @@ fn structText(x: TFmt, t: TypeIdx, ms: []const types.TypeMap.StructMember, w: *s
     try w.writeAll("struct{");
     var first = true;
     for (ms) |m| {
-        if (!m.field) continue;
+        if (m.offset == null) continue;
         try w.print("{s}{s}: {f}", .{ if (first) "" else ", ", m.name, x.sub(m.type) });
         first = false;
     }
@@ -191,9 +191,10 @@ fn fnText(s: *State, id: u32, w: *std.Io.Writer) std.Io.Writer.Error!void {
     const func = for (s.functions.items) |f| {
         if (f.id == id) break f;
     } else return w.print("<function {d}>", .{id});
-    try w.writeAll("fn [");
+    try w.writeAll(if (func.constructor != null) "structure [" else "fn [");
     for (func.params, 0..) |p, k| try w.print("{s}{s}", .{ if (k == 0) "" else ", ", nodeText(p) orelse "?" });
-    return w.print("] {s}", .{nodeText(func.ret) orelse "?"});
+    const ret = func.ret orelse return w.writeByte(']');
+    return w.print("] {s}", .{nodeText(ret) orelse "?"});
 }
 
 /// whether bytes are text: printable, then maybe zeros. anything else in
@@ -256,10 +257,9 @@ pub const VFmt = struct {
             .@"struct" => |ms| {
                 try w.writeAll("{");
                 var first = true;
-                for (ms) |m| {
-                    if (!m.field) continue;
-                    const f = (s.member(t, m.name) catch return) orelse continue;
-                    const fv: Val = .{ .T = m.type, .loc = .{ .mem = v.loc.mem + f.off } };
+                for (ms.members) |m| {
+                    const off = m.offset orelse continue;
+                    const fv: Val = .{ .T = m.type, .loc = .{ .mem = v.loc.mem + off } };
                     try w.print("{s}{s} = {f}", .{ if (first) " " else ", ", m.name, fmtV(s, fv) });
                     first = false;
                 }

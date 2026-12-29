@@ -127,7 +127,8 @@ const Gen = struct {
                     try g.decls.writer.print("typedef struct {{{s} }} t{d};\n", .{ fields.items, id });
                     name = try std.fmt.allocPrint(a, "{s}t{d}", .{ quals, id });
                 },
-                .@"struct" => |ms| {
+                .@"struct" => |st| {
+                    const ms = st.members;
                     const id = g.n;
                     g.n += 1;
                     try g.decls.writer.print("typedef struct t{d} t{d};\n", .{ id, id });
@@ -141,13 +142,11 @@ const Gen = struct {
                     var sequential_alignment: u16 = 1;
                     var shared = false;
                     for (ms) |m| {
-                        if (!m.field or s.isCt(m.type)) continue;
+                        if (m.offset == null or s.isCt(m.type)) continue;
                         const l = try s.layout(m.type);
                         sequential_alignment = @max(sequential_alignment, l.alignment);
                         sequential = std.mem.alignForward(usize, sequential, l.alignment);
-                        if (m.offset) |off| if (off != sequential) {
-                            shared = true;
-                        };
+                        if (m.offset != sequential) shared = true;
                         sequential += l.size;
                     }
                     const storage_layout = try s.layout(t);
@@ -158,17 +157,19 @@ const Gen = struct {
                         // with every type that's viewed in it
                         var views: List(u8) = .empty;
                         for (ms, 0..) |m, k| {
-                            if (!m.field or s.isCt(m.type)) continue;
+                            if (m.offset == null or s.isCt(m.type)) continue;
                             if ((try s.size(m.type)) != 0) try views.print(a, " {s} f{d};", .{ try g.ctype(m.type), k });
-                            if (m.storage) |st| if (!s.isCt(st.type) and (try s.size(st.type)) != 0)
-                                try views.print(a, " {s} s{d};", .{ try g.ctype(st.type), k });
+                        }
+                        for (st.storage, 0..) |slot, k| {
+                            if (!s.isCt(slot.type) and (try s.size(slot.type)) != 0)
+                                try views.print(a, " {s} s{d};", .{ try g.ctype(slot.type), k });
                         }
                         try g.decls.writer.print("struct {s} {{ union {{ unsigned char storage[{d}];{s} }} u; }};\n", .{ bare, storage_layout.size, views.items });
                         return name;
                     }
                     var fields: List(u8) = .empty;
                     for (ms, 0..) |m, k| {
-                        if (!m.field or s.isCt(m.type)) continue;
+                        if (m.offset == null or s.isCt(m.type)) continue;
                         if ((try s.size(m.type)) == 0) continue;
                         try fields.print(a, " {s} f{d};", .{ try g.ctype(m.type), k });
                     }

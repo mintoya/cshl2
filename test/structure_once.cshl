@@ -1,0 +1,10 @@
+@using @import @path "lib/meta.cshl";
+
+def next =~ fn [] ii @c(ii, "({ static int counter = 0; ++counter; })");
+
+fn [] ii {
+  def S = struct{ let x = next(); };
+  let a = S();
+  let b = S();
+  if (a.x == 1) and (b.x == 2) (0 as ii, 1 as ii)
+}

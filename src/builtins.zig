@@ -232,7 +232,7 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
         .unfold => return self.finish(i, if (vs.len == 0) try self.voidVal() else vs[vs.len - 1]),
         .where => {
             try want(self, vs, 1, b, at);
-            return self.finish(i, try ops.where(self, cx, vs[0], f.scope.kind == .structure, at));
+            return self.finish(i, try ops.where(self, cx, vs[0], at));
         },
         .at => {
             try want(self, vs, 1, b, at);
@@ -260,7 +260,7 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
                 const tt = try self.typeOf(vs[0], at);
                 if (self.entry(tt)) |e| switch (e) {
                     .arr => |x| return self.finish(i, try self.intOf(x.len)),
-                    .@"struct" => |ms| return self.finish(i, try self.intOf(ms.len)),
+                    .@"struct" => |ms| return self.finish(i, try self.intOf(ms.members.len)),
                     .fnptr => |ts| return self.finish(i, try self.intOf(ts.len)),
                     .coroutine => {},
                     .@"opaque" => return self.finish(i, try self.intOf(try self.cinfo.memberCount(self, tt))),
@@ -335,7 +335,8 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             const t = try self.typeOf(vs[0], at);
             const x = try self.astOf(vs[1], at);
             const m = (try self.member(t, if (x == .id) x.id.gets() else "")) orelse return self.fail(at, "{f} has no member {f}", .{ fmt.fmtT(self, t), x });
-            return self.finish(i, try self.intOf(m.off));
+            const off = m.m.offset orelse return self.fail(at, "`{s}` is a namespace binding and has no offset", .{m.m.name});
+            return self.finish(i, try self.intOf(off));
         },
         .membertype => {
             try want(self, vs, 1, b, at);
@@ -425,12 +426,6 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
         },
         .using => {
             try want(self, vs, 1, b, at);
-            if (deref(vs[0].T).raw == .type and !self.isPtr(vs[0].T)) {
-                const t = try self.typeOf(vs[0], at);
-                if (!self.isStructT(t)) return self.fail(at, "@using takes a struct, not a {f}", .{fmt.fmtT(self, t)});
-                try ops.using(self, f.scope, cx, try ops.construct(self, t, at), at);
-                return self.finish(i, try self.voidVal());
-            }
             try ops.using(self, f.scope, cx, vs[0], at);
             return self.finish(i, try self.voidVal());
         },

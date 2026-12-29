@@ -65,7 +65,7 @@ pub fn underTypeof(self: *State, i: usize) bool {
         if (g.tag == .compiles and g.p.comp.typeof) return true;
         // a body that has to run, or a signature being worked out
         if (g.tag == .call and !(g.step == 4 and g.p.call.mode == .inl)) return false;
-        if (g.tag == .strct or g.tag == .file or g.tag == .apply or g.tag == .quote) return false;
+        if (g.tag == .file or g.tag == .apply or g.tag == .quote) return false;
     }
     return false;
 }
@@ -144,12 +144,33 @@ pub fn stCall(self: *State, i: usize) Error!void {
     const at = srcOf(f.node);
     switch (f.step) {
         0 => {
+            if (st.declaring) {
+                if (st.pi < func.params.len) {
+                    f.step = 1;
+                    return self.pushEval(func.params[st.pi].call[2], st.callee, null);
+                }
+                const ver = st.ver.?;
+                ver.args = try self.a.dupe(Type, ver.regs.items);
+                st.mode = .ver;
+                return self.startFunctionBody(i, st.callee, ver);
+            }
             if (st.pi == func.params.len) {
                 if (st.args.len != func.params.len and st.rest == null and st.sig != null) return sigFail(self, st, at);
                 if (st.args.len != func.params.len and st.rest == null)
                     return self.fail(at, "this function takes {d} argument{s}, not {d}", .{ func.params.len, if (func.params.len == 1) "" else "s", st.args.len });
+                if (func.constructor) |sig| {
+                    st.ver = sig.version;
+                    st.R = sig.version.ret;
+                    if (underTypeof(self, i)) return self.finish(i, try self.newMem(st.R));
+                    if (st.ccx == null or self.isCt(st.R)) {
+                        st.mode = .interp;
+                        st.callee.ret = st.R;
+                        return self.startFunctionBody(i, st.callee, null);
+                    }
+                    return emitCall(self, i);
+                }
                 f.step = 3;
-                return self.pushEval(func.ret, st.callee, null);
+                return self.pushEval(func.ret.?, st.callee, null);
             }
             // the last parameter can be a @var(), which takes none just as well
             const last = st.pi + 1 == func.params.len;
@@ -157,10 +178,23 @@ pub fn stCall(self: *State, i: usize) Error!void {
             if (st.pi >= st.args.len and !last)
                 return self.fail(at, "this function takes {d} argument{s}, not {d}", .{ func.params.len, if (func.params.len == 1) "" else "s", st.args.len });
             f.step = 1;
+            if (func.constructor != null) return;
             return self.pushEval(func.params[st.pi].call[2], st.callee, null);
         },
         1 => {
-            const T = try self.typeOf(self.pop(), srcOf(func.params[st.pi]));
+            if (st.declaring) {
+                const p = func.params[st.pi];
+                const t = try self.typeOf(self.pop(), srcOf(p));
+                if (t.decorators.rest or t.raw == .any or self.isCt(t) or (t.raw == .void and !self.isPtr(t)))
+                    return self.failN(p, "a structure parameter must have a concrete runtime type", .{});
+                func.constructor.?.params[st.pi] = t;
+                const arg = try runtimeParam(self, st.ver.?, t, @intCast(st.pi));
+                try self.bind(st.callee, p.call[1].id.gets(), arg, srcOf(p));
+                st.pi += 1;
+                f.step = 0;
+                return;
+            }
+            const T = if (func.constructor) |sig| sig.params[st.pi] else try self.typeOf(self.pop(), srcOf(func.params[st.pi]));
             const name = func.params[st.pi].call[1].id.gets();
             if (T.decorators.rest) {
                 if (st.pi + 1 != func.params.len) return self.fail(srcOf(func.params[st.pi]), "a @var() is a function's last parameter", .{});
@@ -239,7 +273,7 @@ pub fn stCall(self: *State, i: usize) Error!void {
             f.step = 0;
         },
         3 => {
-            const R = try self.typeOf(self.pop(), srcOf(func.ret));
+            const R = try self.typeOf(self.pop(), srcOf(func.ret.?));
             st.R = R;
             st.callee.ret = R;
             if (func.coroutine) {
@@ -266,8 +300,7 @@ pub fn stCall(self: *State, i: usize) Error!void {
             if (self.plainIs(R, .inlineast)) {
                 st.mode = .macro;
                 st.callee.ret = null;
-                f.step = 4;
-                return self.pushEval(func.body, st.callee, null);
+                return self.startFunctionBody(i, st.callee, null);
             }
             if (st.outline) return self.fail(at, "@outlineast takes a macro call", .{});
             // an @any() result is its body's: in compile-time code, where
@@ -279,8 +312,7 @@ pub fn stCall(self: *State, i: usize) Error!void {
             if (infer and !func.coroutine and st.ccx == null) {
                 st.mode = .inl;
                 st.callee.ret = null;
-                f.step = 4;
-                return self.pushEval(func.body, st.callee, null);
+                return self.startFunctionBody(i, st.callee, null);
             }
             // in @typeof, a runtime function's type is its result type: it
             // doesn't run. a compile-time one runs, effects and all, as it would
@@ -308,13 +340,11 @@ pub fn stCall(self: *State, i: usize) Error!void {
                     }
                 }
                 st.made = self.types.entries.items.len;
-                f.step = 4;
-                return self.pushEval(func.body, st.callee, null);
+                return self.startFunctionBody(i, st.callee, null);
             }
             if (!func.coroutine and st.ccx == null) {
                 st.mode = .interp;
-                f.step = 4;
-                return self.pushEval(func.body, st.callee, null);
+                return self.startFunctionBody(i, st.callee, null);
             }
             // a runtime function: this version of it, called
             if (!infer) try self.checkRuntime(R, at);
@@ -349,7 +379,7 @@ pub fn stCall(self: *State, i: usize) Error!void {
             var RV = R;
             var ph: ?TypeIdx = null;
             if (infer) {
-                const idx = try self.types.add(self.a, .{ .@"struct" = &.{} });
+                const idx = try self.types.add(self.a, .{ .@"struct" = .{} });
                 ph = idx;
                 RV = self.mk(idx);
                 RV.decorators.@"&" = R.decorators.@"&";
@@ -374,23 +404,19 @@ pub fn stCall(self: *State, i: usize) Error!void {
                     try self.bind(vs, name, v, at);
                     continue;
                 }
-                const t = deref(v.T);
-                const ref = pt.decorators.@"&";
-                const d = try self.newReg(ver, if (ref) try self.ptrTo(t) else t);
-                if (self.isPtr(ver.regs.items[d]) or self.isCInt(ver.regs.items[d]))
-                    ver.addresses.define(d, .{ .origin = .parameter, .id = argi });
-                try self.emit(ver, .{ .arg = .{ .idx = argi, .d = d } });
+                var bt = deref(v.T);
+                bt.decorators.@"&" = pt.decorators.@"&";
+                try self.bind(vs, name, try runtimeParam(self, ver, bt, argi), at);
                 argi += 1;
-                var bt = t;
-                bt.decorators.@"&" = ref;
-                try self.bind(vs, name, regVal(ver, d, bt, ref), at);
             }
-            st.vscope = vs;
-            f.step = 4;
-            return self.pushEval(func.body, vs, ver);
+            return self.startFunctionBody(i, vs, ver);
         },
         4 => {
-            const v = self.pop();
+            const last = self.pop();
+            const v = if (func.constructor != null)
+                try self.constructorResult(st) orelse return self.finish(i, try self.typeVal(st.R))
+            else
+                last;
             if (self.prof) |p| p.modes[@intFromEnum(st.mode)] += 1;
             switch (st.mode) {
                 .macro => {
@@ -445,16 +471,8 @@ pub fn stCall(self: *State, i: usize) Error!void {
                     }
                     if (func.coroutine and !self.plainIs(try self.unq(v.T), .void))
                         return self.fail(srcOf(func.body), "a coroutine body must end in void, use @suspend to yield a value", .{});
-                    if (func.coroutine or (deref(st.R).raw == .void and !self.isPtr(st.R))) {
-                        try self.emit(ver, .{ .ret = cir.Reg_term });
-                    } else {
-                        const r = try ops.convert(self, ver, v, st.R, at);
-                        const out = if (st.R.decorators.@"&") try self.addrOf(ver, r, at) else try self.materialize(ver, r, at);
-                        ver.addresses.result = ver.addresses.get(out);
-                        try self.emit(ver, .{ .ret = out });
-                    }
-                    if (func.coroutine) try regframe.make(self, ver);
-                    ver.done = true;
+                    try returnValue(self, ver, v, st.R, at);
+                    if (st.declaring) return self.finish(i, try self.typeVal(st.R));
                     if (st.sig != null) return emitFnptr(self, i);
                     return emitCall(self, i);
                 },
@@ -462,6 +480,29 @@ pub fn stCall(self: *State, i: usize) Error!void {
         },
         else => unreachable,
     }
+}
+
+/// Bind one fixed runtime parameter, passing references by address.
+pub fn runtimeParam(self: *State, ver: *Version, t: Type, index: u8) Error!Val {
+    const ref = t.decorators.@"&";
+    const d = try self.newReg(ver, if (ref) try self.ptrTo(deref(t)) else t);
+    if (self.isPtr(ver.regs.items[d]) or self.isCInt(ver.regs.items[d]))
+        ver.addresses.define(d, .{ .origin = .parameter, .id = index });
+    try self.emit(ver, .{ .arg = .{ .idx = index, .d = d } });
+    return regVal(ver, d, t, ref);
+}
+
+pub fn returnValue(self: *State, ver: *Version, v: Val, result: Type, at: ?SrcRef) Error!void {
+    if (ver.coroutine or (deref(result).raw == .void and !self.isPtr(result))) {
+        try self.emit(ver, .{ .ret = cir.Reg_term });
+    } else {
+        const r = try ops.convert(self, ver, v, result, at);
+        const out = if (result.decorators.@"&") try self.addrOf(ver, r, at) else try self.materialize(ver, r, at);
+        ver.addresses.result = ver.addresses.get(out);
+        try self.emit(ver, .{ .ret = out });
+    }
+    if (ver.coroutine) try regframe.make(self, ver);
+    ver.done = true;
 }
 
 /// the `as` bound where the function was written, when it isn't the builtin
@@ -666,7 +707,7 @@ fn instantiate(self: *State, i: usize, st: *CallSt, ver: *Version, at: ?SrcRef) 
         if (noArg(self, pt, v)) continue;
         const field = frame.fields[regframe.first_register + arg];
         const dest = try self.subVal(st.ccx, instance, field.off, field.T, at);
-        const value = if (pt.decorators.@"&") try ops.where(self, st.ccx, v, false, at) else v;
+        const value = if (pt.decorators.@"&") try ops.where(self, st.ccx, v, at) else v;
         _ = try ops.assign(self, st.ccx, dest, value, at);
         arg += 1;
     }

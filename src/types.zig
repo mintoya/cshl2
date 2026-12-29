@@ -96,7 +96,7 @@ pub const BuiltinTypes = enum(u8) {
     @"volatile", // (T) volatile verison of type T
     restrict, // (T) restrict verison of type T
     unqualified, // (T) T with no reference, comptime, const or volatile on it: what `as` to it strips
-    @"struct", // (B) creates namespace for  B, whatever is boudn to a referance becomes a runtime sized member of result type, otherwise, it's a compile time member, see @bind and bind.cshl
+    @"struct", // shorthand for @structure[[], block]
     this, // () within a struct, refers to the  type being created
     Fn, // () type of all functions, signature cannot be determined until it's called
     opaqueType, // (str) type of a c type with the name str; its size, alignment and members are what the @cincludes say, if they say
@@ -151,6 +151,7 @@ pub const BuiltinTypes = enum(u8) {
     unbind,
     path,
     cinclude,
+    structure, // [params, block] type with a fixed, eagerly lowered constructor
     coroutine, // [params, result, body] a function that constructs a suspended invocation
     @"suspend", // (value) return from a coroutine and resume after this instruction
     running, // (instance) true until the coroutine exits
@@ -240,11 +241,6 @@ const DecorMap = struct {
     ) = .empty,
     list: SGList(Decor, 5, 11) = .empty,
     pub const empty: @This() = .{};
-    pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
-        self.list.deinit(alloc);
-        self.map.deinit(alloc);
-    }
-
     pub fn getOrSet(
         self: *@This(),
         alloc: std.mem.Allocator,
@@ -270,9 +266,10 @@ const DecorMap = struct {
     }
 };
 test "decor map" {
-    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
     var m = DecorMap.empty;
-    defer m.deinit(a);
 
     const plain = try m.getOrSet(a, &.{.{}});
     try std.testing.expectEqual(plain, try m.getOrSet(a, &.{.{}}));
@@ -345,24 +342,25 @@ pub const Type = struct {
 };
 
 pub const FunctionHandle = u32;
+/// Allocate from the compilation arena. Replacing an entry must leave its
+/// previous slices valid for callers that retained member pointers.
 pub const TypeMap = struct {
     const Self = @This();
     pub const StructMember = struct {
         type: Type,
         name: []const u8,
-        /// A field views instance storage. Other names belong to the namespace.
-        field: bool = true,
-        /// Location in the instance, derived from construction storage.
-        /// Null is the ordinary sequential layout used by synthetic types.
+        /// Byte offset in the instance, or null for a namespace binding.
         offset: ?usize = null,
-        /// Present once per backing allocation, on its first exposed name.
-        storage: ?struct {
-            offset: usize,
-            type: Type,
-        } = null,
     };
+    pub const Storage = struct {
+        offset: usize,
+        type: Type,
+    };
+    pub const Struct = struct {
+        members: []const StructMember = &.{},
+        storage: []const Storage = &.{},    };
     pub const Entry = union(enum) {
-        @"struct": []const StructMember,
+        @"struct": Struct,
         fnptr: []const Type,
         coroutine: struct { version: u32, layout: Layout },
         arr: struct { len: u64, elem: Type },
@@ -374,17 +372,6 @@ pub const TypeMap = struct {
     decors: DecorMap = .empty,
     entries: List(struct { Entry, Type.LayoutError!Layout }) = .empty,
     pub const empty: Self = .{};
-    pub fn deinit(self: *Self, alloc: std.mem.Allocator) void {
-        for (self.entries.items) |e| switch (e[0]) {
-            .@"struct" => |members| alloc.free(members),
-            .fnptr => |members| alloc.free(members),
-            .@"opaque" => |name| alloc.free(name),
-            .arr, .coroutine => {},
-        };
-        self.entries.deinit(alloc);
-        self.decors.deinit(alloc);
-    }
-
     pub fn levels(self: *const Self, t: Type) []const Decor {
         return self.decors.asSlice(t.decorators.decor);
     }
@@ -403,12 +390,6 @@ pub const TypeMap = struct {
     pub fn set(self: *Self, alloc: std.mem.Allocator, idx: TypeIdx, entry: Entry) !void {
         const i = @backingInt(idx) - first;
         const new = try owned(alloc, entry);
-        switch (self.entries.items[i][0]) {
-            .@"struct" => |members| alloc.free(members),
-            .fnptr => |members| alloc.free(members),
-            .@"opaque" => |name| alloc.free(name),
-            .arr, .coroutine => {},
-        }
         self.entries.items[i] = .{ new, entryLayout(new, self) };
     }
     /// an opaque type's layout, as C has it
@@ -422,7 +403,10 @@ pub const TypeMap = struct {
     }
     fn owned(alloc: std.mem.Allocator, entry: Entry) !Entry {
         return switch (entry) {
-            .@"struct" => |members| .{ .@"struct" = try alloc.dupe(StructMember, members) },
+            .@"struct" => |st| blk: {
+                const members = try alloc.dupe(StructMember, st.members);
+                break :blk .{ .@"struct" = .{ .members = members, .storage = try alloc.dupe(Storage, st.storage) } };
+            },
             .fnptr => |members| .{ .fnptr = try alloc.dupe(Type, members) },
             .@"opaque" => |name| .{ .@"opaque" = try alloc.dupe(u8, name) },
             .arr, .coroutine => entry,
@@ -431,7 +415,7 @@ pub const TypeMap = struct {
     fn entryLayout(entry: Entry, types: *const TypeMap) Type.LayoutError!Layout {
         return switch (entry) {
             .fnptr => .of(*fn () callconv(.c) void),
-            .@"struct" => |members| structLayout(members, types),
+            .@"struct" => |st| structLayout(st, types),
             .coroutine => |c| c.layout,
             .@"opaque" => error.NoLayout,
             .arr => |a| blk: {
@@ -440,20 +424,19 @@ pub const TypeMap = struct {
             },
         };
     }
-    fn structLayout(members: []const StructMember, types: *const TypeMap) Type.LayoutError!Layout {
+    fn structLayout(st: Struct, types: *const TypeMap) Type.LayoutError!Layout {
         var size: usize = 0;
         var alignment: u16 = 1;
-        for (members) |m| {
-            if (!m.field) continue;
-            const l = (try m.type.layout(types));
-            const off = m.offset orelse std.mem.alignForward(usize, size, l.alignment);
+        for (st.members) |m| {
+            const off = m.offset orelse continue;
+            const l = try m.type.layout(types);
             size = @max(size, off + l.size);
             alignment = @max(alignment, l.alignment);
-            if (m.storage) |storage| {
-                const backing = try storage.type.layout(types);
-                size = @max(size, storage.offset + backing.size);
-                alignment = @max(alignment, backing.alignment);
-            }
+        }
+        for (st.storage) |storage| {
+            const backing = try storage.type.layout(types);
+            size = @max(size, storage.offset + backing.size);
+            alignment = @max(alignment, backing.alignment);
         }
         return .{ .size = std.mem.alignForward(usize, size, alignment), .alignment = alignment };
     }
@@ -470,32 +453,34 @@ pub const TypeMap = struct {
 };
 test "layout" {
     var t = TypeMap.empty;
-    defer t.deinit(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
 
     const int: Type = .{ .raw = .sint };
     try std.testing.expectEqual(@sizeOf(c_int), (try int.layout(&t)).size);
-    const ptr = try t.withLevels(std.testing.allocator, int, &.{ .{ .@"const" = true, .@"*" = .default }, .{} });
+    const ptr = try t.withLevels(a, int, &.{ .{ .@"const" = true, .@"*" = .default }, .{} });
     try std.testing.expectEqual(@sizeOf(*anyopaque), (try ptr.layout(&t)).size);
 
     const char: Type = .{ .raw = .schar };
-    const known_int = try t.withLevels(std.testing.allocator, int, &.{.{ .@"comptime" = true }});
+    const known_int = try t.withLevels(a, int, &.{.{ .@"comptime" = true }});
 
     // a function is the compiler's representation of one; a function pointer is an address
-    const p = try t.add(std.testing.allocator, .{ .fnptr = &.{ int, int } });
+    const p = try t.add(a, .{ .fnptr = &.{ int, int } });
     const fnptr: Type = .{ .raw = p };
     try std.testing.expectEqual(@sizeOf(*const fn () callconv(.c) void), (try fnptr.layout(&t)).size);
     try std.testing.expect(t.get(p) == .fnptr);
 
     // { char; int; comptime int; fn pointer }: the comptime member takes space
     // in each value too (a struct holding one is only known while compiling)
-    const s = try t.add(std.testing.allocator, .{ .@"struct" = &.{
-        .{ .type = char, .name = "c" },
-        .{ .type = int, .name = "i" },
-        .{ .type = known_int, .name = "n" },
-        .{ .type = fnptr, .name = "f" },
-    } });
-    const st: Type = .{ .raw = s };
     const Expected = extern struct { c: i8, i: c_int, n: c_int, f: *const fn () callconv(.c) void };
+    const s = try t.add(a, .{ .@"struct" = .{ .members = &.{
+        .{ .type = char, .name = "c", .offset = @offsetOf(Expected, "c") },
+        .{ .type = int, .name = "i", .offset = @offsetOf(Expected, "i") },
+        .{ .type = known_int, .name = "n", .offset = @offsetOf(Expected, "n") },
+        .{ .type = fnptr, .name = "f", .offset = @offsetOf(Expected, "f") },
+    } } });
+    const st: Type = .{ .raw = s };
     const l = (try st.layout(&t));
     try std.testing.expectEqual(@sizeOf(Expected), l.size);
     try std.testing.expectEqual(@alignOf(Expected), l.alignment);
@@ -503,8 +488,9 @@ test "layout" {
 
 test "a type map owns the levels used for cached layouts" {
     var map = TypeMap.empty;
-    const a = std.testing.allocator;
-    defer map.deinit(a);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
     const byte: Type = .{ .raw = .uchar };
     const ptr = try map.withLevels(a, byte, &.{ .{ .@"*" = .default }, .{ .@"comptime" = true } });
     const arr = try map.add(a, .{ .arr = .{ .len = 2, .elem = ptr } });
@@ -514,4 +500,30 @@ test "a type map owns the levels used for cached layouts" {
     try map.set(a, arr, .{ .arr = .{ .len = 2, .elem = byte } });
     map.relayout(arr);
     try std.testing.expectEqual(2, (try map.cachedLayout(arr)).size);
+}
+
+test "aliased byte views preserve the size and alignment of hidden storage" {
+    var map = TypeMap.empty;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const byte: Type = .{ .raw = .uchar };
+    const word: Type = .{ .raw = .sint };
+    const idx = try map.add(a, .{ .@"struct" = .{} });
+    try map.set(a, idx, .{ .@"struct" = .{
+        .members = &.{
+            .{ .name = "byte", .type = byte, .offset = 1 },
+            .{ .name = "alias", .type = byte, .offset = 1 },
+        },
+        .storage = &.{.{ .offset = 0, .type = word }},
+    } });
+    const layout = try map.cachedLayout(idx);
+    try std.testing.expectEqual(@sizeOf(c_int), layout.size);
+    try std.testing.expectEqual(@alignOf(c_int), layout.alignment);
+
+    const old = map.get(idx).@"struct";
+    try map.set(a, idx, .{ .@"struct" = .{} });
+    try std.testing.expectEqual(0, map.get(idx).@"struct".members.len);
+    try std.testing.expectEqualStrings("alias", old.members[1].name);
+    try std.testing.expectEqual(word, old.storage[0].type);
 }

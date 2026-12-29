@@ -7,6 +7,10 @@ def Ast =~ @import @path "ast.cshl";
   def defer   = @defer;
   def repeat  = @repeat;
   def struct  = @struct;
+  def structure =~ fn [decl as @ast()] @inlineast()
+    @if[@len(decl) == 2,
+      '@structure[`@get[decl,0], `@get[decl,1]],
+      '@compileerror("expected structure [parameters] { body }")];
   def true    = (1 == 1) as @bool();
   def false   = (1 != 1) as @bool();
   def typeof  = @typeof;

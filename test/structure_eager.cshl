@@ -1,0 +1,6 @@
+// error: missing_initializer
+@using @import @path "lib/meta.cshl";
+// No call is needed to check the constructor body.
+def Unused =~ structure [n as ii] {
+  let value = missing_initializer(n);
+};

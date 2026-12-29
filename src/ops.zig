@@ -69,14 +69,14 @@ pub fn placeOf(self: *State, cx: ?*Version, v: Val, at: ?SrcRef) Error!Val {
 }
 
 /// v's address: a reference's is where it refers to, any other value's is
-/// a copy's. in a struct's block a known value stays known: a field's default
-pub fn where(self: *State, cx: ?*Version, val: Val, in_struct: bool, at: ?SrcRef) Error!Val {
+/// a copy's.
+pub fn where(self: *State, cx: ?*Version, val: Val, at: ?SrcRef) Error!Val {
     const v = try placeOf(self, cx, val, at);
     const t = deref(v.T);
     const pt = try self.ptrTo(t);
     switch (v.loc) {
         .mem => |m| {
-            if (cx == null or in_struct or self.isCt(t)) return self.of(pt, usize, @intFromPtr(m));
+            if (cx == null or self.isCt(t)) return self.of(pt, usize, @intFromPtr(m));
             return regVal(cx.?, try self.addrOf(cx, v, at), pt, false);
         },
         .reg => {
@@ -149,11 +149,9 @@ pub fn get(self: *State, cx: ?*Version, x: Val, idx: Val, at: ?SrcRef) Error!Val
 }
 
 pub fn memberOf(self: *State, cx: ?*Version, v: ?Val, m: Field, at: ?SrcRef) Error!Val {
-    if (m.m.field) {
-        if (v) |x| return self.subVal(cx, x, m.off, m.T, at);
-        if (self.constructors.get(m.owner)) |ctor| if (ctor.defaults) |defaults|
-            return self.subVal(null, defaults, m.off, m.T, at);
-        return self.newMem(m.T);
+    if (m.m.offset) |off| {
+        if (v) |x| return self.subVal(cx, x, off, m.T, at);
+        return self.fail(at, "field `{s}` requires a structure instance", .{m.m.name});
     }
     const namespace = self.constructors.get(m.owner).?.namespace;
     return namespace.names.get(m.m.name).?.?;
@@ -170,35 +168,29 @@ pub fn dot(self: *State, cx: ?*Version, x: Val, name: []const u8, at: ?SrcRef) E
     return memberOf(self, cx, x, m, at);
 }
 
-/// @using x binds x's members here: a value's fields and its type's
-/// namespace. For a type, its fields are x()'s
+/// Import definitions directly. Only an instance can supply fields.
 pub fn using(self: *State, s: *Scope, cx: ?*Version, v: Val, at: ?SrcRef) Error!void {
-    const t = deref(v.T);
+    const by_type = deref(v.T).raw == .type and !self.isPtr(v.T);
+    const t = if (by_type) try self.typeOf(v, at) else deref(v.T);
+    if (self.constructors.get(t.raw)) |ctor| {
+        if (!ctor.ready) return self.fail(at, "that struct is still being defined", .{});
+    }
     const e = self.entry(t) orelse return self.fail(at, "@using takes a struct, not a {f}", .{fmt.fmtT(self, t)});
     if (e != .@"struct") return self.fail(at, "@using takes a struct, not a {f}", .{fmt.fmtT(self, t)});
-    for (e.@"struct") |m| {
+    for (e.@"struct".members) |m| {
         // what a struct defines comes in, not runtime state: a file gives a
         // function that makes that, as an allocator is made
-        if (m.field and !self.isCt(m.type))
+        if (m.offset != null and !self.isCt(m.type))
             return self.fail(at, "@using brings in what a struct defines, and `{s}` is a runtime field: give a function that makes it instead", .{m.name});
         const f = (try self.member(t, m.name)).?;
-        try self.bind(s, m.name, try memberOf(self, cx, v, f, at), at);
+        try self.bind(s, m.name, try memberOf(self, cx, if (by_type) null else v, f, at), at);
     }
 }
 
 pub fn construct(self: *State, t: Type, at: ?SrcRef) Error!Val {
     if (t.decorators.@"&") return self.fail(at, "a reference can't be constructed", .{});
     if (t.raw == .any) return self.fail(at, "@any() can't be constructed", .{});
-    // a struct whose block is running: with the fields it has so far
-    if (!self.isPtr(t)) if (self.building.get(t.raw)) |sc| {
-        _ = try self.setMembers(t.raw, sc, at);
-    };
-    const v = try self.newMem(deref(t));
-    if (!self.isPtr(t)) if (self.constructors.get(t.raw)) |ctor| if (ctor.defaults) |defaults| {
-        const n = try self.size(t);
-        @memcpy(v.loc.mem[0..n], defaults.loc.mem[0..n]);
-    };
-    return v;
+    return self.newMem(deref(t));
 }
 
 /// a value of its own, with the same contents
@@ -619,11 +611,10 @@ pub fn eqlVal(self: *State, x: Val, y: Val, t: Type) Error!bool {
         .void => true,
         else => blk: {
             if (self.entry(t)) |e| if (e == .@"struct") {
-                for (e.@"struct") |m| {
-                    if (!m.field) continue;
-                    const f = (try self.member(t, m.name)).?;
-                    const fx = Val{ .T = m.type, .loc = .{ .mem = x.loc.mem + f.off } };
-                    const fy = Val{ .T = m.type, .loc = .{ .mem = y.loc.mem + f.off } };
+                for (e.@"struct".members) |m| {
+                    const off = m.offset orelse continue;
+                    const fx = Val{ .T = m.type, .loc = .{ .mem = x.loc.mem + off } };
+                    const fy = Val{ .T = m.type, .loc = .{ .mem = y.loc.mem + off } };
                     if (!try eqlVal(self, fx, fy, try self.unq(m.type))) break :blk false;
                 }
                 break :blk true;
