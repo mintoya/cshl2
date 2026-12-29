@@ -57,7 +57,10 @@ end
 vim.api.nvim_create_autocmd("FileType", {
   group = vim.api.nvim_create_augroup("CshlProjectHighlight", { clear = true }),
   pattern = "cshl",
-  callback = function(args) start(args.buf) end,
+  callback = function(args)
+    start(args.buf)
+    vim.cmd.set("commentstring=//%s")
+  end,
 })
 
 for _, buf in ipairs(vim.api.nvim_list_bufs()) do
