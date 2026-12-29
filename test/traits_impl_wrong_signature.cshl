@@ -8,4 +8,4 @@ trait Equality =~ fn [T as any] type @struct{
   def provides =~ @struct{};
 };
 Equality[bool] = @struct{ def eq =~ fn [a as bool] bool a; };
-1 == 1
+Equality[bool].eq(1 == 1, 1 == 1)

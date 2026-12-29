@@ -1,10 +1,11 @@
 @using @import @path "lib/meta.cshl";
+def Ast =~ @import @path "lib/ast.cshl";
 // x:m(args) and x(args) by x's (): x is evaluated once and bound to a fresh
 // name where the call is; a macro taking `this as ast` gets that name, so its
 // expansion can use x there, and any number of arguments forward as asts
 def callable_n =~ fn [g as any] type @struct{
   def call = g;
-  `'@bind[`@id("()"), fn [this as ast, xs as @var(ast)] inline '((\`this).call(..\`xs))];
+  `'@bind[`@id("()"), fn [this as ast, xs as @var(ast)] inline '((\`this).call(..\`Ast.rest(xs)))];
 };
 def add3 =~ fn [a as ull, b as ull, c as ull] ull a + b + c;
 def Box = @struct{

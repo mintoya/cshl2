@@ -1,4 +1,5 @@
 @using @import @path "lib/meta.cshl";
+def Ast =~ @import @path "lib/ast.cshl";
 @using @import @path "lib/iter.cshl";
 // comptime(any) as a result type runs the function while compiling, as
 // comptime(T) does, even when it's called from runtime code: its loops
@@ -11,7 +12,7 @@ def count =~ fn [n as comptime(ull)] comptime(any) {
 };
 def list =~ fn [n as comptime(ull)] comptime(any) {
   let t = '([]);
-  range(0 as ull, n) |> each{ t = '([..`t, 1]) };
+  range(0 as ull, n) |> each{ t = '([..`Ast.rest(t), 1]) };
   t
 };
 def f =~ fn [] bool {

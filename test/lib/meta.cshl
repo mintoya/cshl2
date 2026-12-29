@@ -1,5 +1,6 @@
 @using @import @path "bind.cshl";
 @using @import @path "fn.cshl";
+def Ast =~ @import @path "ast.cshl";
 @struct{
   def loop    = @loop;
   def thisloop= @thisloop;
@@ -51,9 +52,9 @@
   };
   def closure =~fn [in as ast] inline {
     let rest = in;
-    def caps = @get[rest,0];
+    def caps = Ast.rest(Ast.first(rest));
     rest = @get[rest,1];
-    def args = @get[rest,0];
+    def args = Ast.rest(@get[rest,0]);
     rest = @get[rest,1];
     def ret = @get[rest,0];
     def body = @get[rest,1];
@@ -108,7 +109,7 @@
             }
           },
           '@compileerror("expected assignment statement"))
-      }, list));
+      }, Ast.rest(list)));
       // a value, not the let's reference: as r's own type, since Ty again
       // would be another struct when it's written in place, @struct{...}
       `r as @unqualified(@typeof(`r))

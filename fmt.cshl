@@ -1,4 +1,5 @@
 @using @import @path "test/lib/meta.cshl";
+def Ast =~ @import @path "test/lib/ast.cshl";
 @using @import @path "test/lib/traits.cshl";
 @using @import @path "test/lib/errors.cshl";
 @using @import @path "test/lib/slice.cshl";
@@ -22,7 +23,7 @@ def TextWriter = struct{
 
 trait Format = ~fn [T as type] type ~struct{
   def requires = struct{
-    def fmt =~signature~(T,io.writer)~!void;
+    def fmt =~signature~(T,io.writer)~!void; // 
   };
   def provides = struct{};
 };
@@ -48,10 +49,9 @@ Format[int] = struct{
     tries(void){try io:write(int_text(i));};
   undef int_text;
 };
-
 Format[bool] = struct{
   def fmt =~ fn [self as bool, io as any] !void
-      io:write if (self) ("true ", "false");
+    io:write if (self) ("true ", "false");
 };
 Format[ull] = struct{
   def fmt =~ fn [i as ull,io as any] !void tries(void){
@@ -84,10 +84,11 @@ Format[ui] = struct{
   def fmt =~ fn [i as ui,io as any] !void
     tries(void) try Format[ull].fmt(i as ull, io);
 };
+
 def do_ct =~ fn [body as ast] inline '((fn [] comptime(any) `body)());
 def format_code =~ fn [format as any, text as astval] ast {
     def literal =~ fn [code as astval, bytes as any] ast
-      '([..`code, (try io:write(`bytes))]);
+      '([..`Ast.rest(code), (try io:write(`bytes))]);
     @if[@iscomptime(@typeof(format)) and (@unqualified(@membertype[@typeof(format)]) == uc), {},
       @compileerror("the format is a compile-time string: an array of comptime(uc)")];
     def seg =~ fn [str as any, a as int, b as int] comptime(any) {
@@ -111,7 +112,7 @@ def format_code =~ fn [format as any, text as astval] ast {
       @if[@get[format, i] == ch"%", {
         @if[f + 1 >= @len(text), @compileerror("the format has more %s than there are values"), {}];
         @if[i > start, { code = literal(code, seg(format, start, i)); }, {}];
-        code = '([..`code, `@get[text, f + 1]]);
+        code = '([..`Ast.rest(code), `@get[text, f + 1]]);
         f = f + 1;
         start = i + 1;
       }, {}]];
@@ -127,19 +128,20 @@ def format_code =~ fn [format as any, text as astval] ast {
 
 def fmt_rt =~ fn [io as any,format as any,rest as any] !void tries(void){
   let code =~
-  do_ct{
-    let text = '([]);
-    range(0,@len(@typeof rest))
-    |> each {
-      def nameast = @id@fieldname(@typeof(rest),_);
-      def getValue =~ un(a) '((`@id".")(rest,`a));
-      def try_format =~ un(a) '
-        try Format[@unqualified @typeof `a].fmt(`a,io);
-      text = '([..`text, `(try_format getValue nameast)]);
-    };
-    text
-  }
-  |> format_code(format, _);
+    do_ct{
+      lfold(
+        range(0,@len(@typeof rest)),
+        '([]),
+        un(o) un(n) {
+          def nameast = @id@fieldname(@typeof(rest),n);
+          def getValue =~ un(a) '((`@id".")(rest,`a));
+          def try_format =~ un(a) '
+            try Format[@unqualified @typeof `a].fmt(`a,io);
+          '([..`Ast.rest(o), `(try_format getValue nameast)])
+        }
+      )
+    }
+    |> format_code(format, _);
   {`code}
 };
 def fmt_vars =~ fn [rest as ast] inline {
@@ -152,9 +154,9 @@ def fmt_vars =~ fn [rest as ast] inline {
     def n = @gensym(arg);
     // the argument, worked out once, here: the struct only sees its name
     def v = @gensym(val);
-    binds = '([..`binds, pick_bind(`v, `(@get[rest, k]))]);
-    fields = '([..`fields, pick_field(`n, `v)]);
-    sets = '([..`sets, pick_set(`r, `n, `v)]);
+    binds = '([..`Ast.rest(binds), pick_bind(`v, `(@get[rest, k]))]);
+    fields = '([..`Ast.rest(fields), pick_field(`n, `v)]);
+    sets = '([..`Ast.rest(sets), pick_set(`r, `n, `v)]);
     k = k + 1;
     @repeat()
   }];
@@ -173,9 +175,9 @@ def fmt_vars =~ fn [rest as ast] inline {
         def \`v = \`a,
         let \`v = \`a));
     def pick =~ fn [c as comptime(bool), t as ast, f as ast] inline @if[c, t, f];
-    ..`binds;
-    let `r = (@struct{ ..`fields })();
-    ..`sets;
+    ..`Ast.rest(binds);
+    let `r = (@struct{ ..`Ast.rest(fields) })();
+    ..`Ast.rest(sets);
     `r as @unqualified(@typeof(`r))
   }
 };

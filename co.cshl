@@ -2,28 +2,8 @@
 @using @import @path "test/lib/arrays.cshl";
 @using @import @path "fmt.cshl";
 @using @import @path "test/lib/meta.cshl";
+@using @import @path "test/lib/dot.cshl";
 @using @import @path "test/lib/iter.cshl";
-
-
-def blocktype =~ fn [a as ast] inline '{
-  let t =~ do_ct (comptime ?type).of(null);
-  def return =~ fn [v as ast] inline '{
-    if t:is(typeof(null)) ({
-      t = typeof(\`v) as typeof(t);
-    },{
-      def T = do_ct{ t:get(type) };
-      if @compiles(\`v as T) ({}, {
-        t =~ ifas(@unqualified typeof t) 
-          @compiles(@zero(T) as typeof(\`v)) 
-          ( typeof(\`v)
-          ,@compileerror("incompatible return type"));
-      });
-    });
-    \`v
-  };
-  @log typeof(`a);
-  t
-};
 
 
 def flatmap2 =~ co [first as @refT(any), succ as @refT(any)] any {
@@ -36,17 +16,19 @@ def range2 =~ co [first as ull, last as ull] ull {
   loop if i < last {
     yield i;
     i = i + 1;
-    @repeat();
+    repeat();
   };
 };
 
-fn [nargs as ii, args as @ptr(@ptr(uc))] ii {
 
+def quote =~ fn [a as @var(ast)] ast a;
+@log ~ quote(1,2,3);
+fn [nargs as ii, args as @ptr(@ptr(uc))] ii {
   let out = file.Writer.init(file.stdout()):writer();
+
   let f2 = flatmap2(
-    range(ull(),5),
-    un(_)
-      range(ull(),_)
+    range2(ull(),5),
+    un(_) range2(ull(),_)
   );
   f2 |> each fmt(out,"%\n",_);
 

@@ -1,4 +1,5 @@
 @using @import @path "bind.cshl";
+def Ast =~ @import @path "ast.cshl";
 @using @import @path "fn.cshl";
 @using @import @path "types.cshl";
 
@@ -8,13 +9,13 @@ def array =~ fn [T as ast, items as @var(ast)] inline {
   let sets = '([]);
   let k = 1;
   @loop @if[k < @len(items), {
-    sets = '([..`sets, @get[`out, `(k - 1)] = `@get[items,k]]);
+    sets = '([..`Ast.rest(sets), @get[`out, `(k - 1)] = `@get[items,k]]);
     k = k + 1;
     @repeat()
   }];
   '{
     @bind[`out, @at@where(@zero(@arr[`(@len(items) - 1), `T]))];
-    ..`sets;
+    ..`Ast.rest(sets);
     @as[`out, @any()]
   }
 };
@@ -31,8 +32,8 @@ def concat =~ fn [first as ast, rest as @var(ast)] inline {
   let k = 1;
   @loop @if[k < @len(rest), {
     def part = @gensym(part);
-    bindings = '([..`bindings, @bind[`part, `@get[rest, k]]]);
-    sources = '([..`sources, `part]);
+    bindings = '([..`Ast.rest(bindings), @bind[`part, `@get[rest, k]]]);
+    sources = '([..`Ast.rest(sources), `part]);
     size = '(`size + @len(`part));
     k = k + 1;
     @repeat()
@@ -51,10 +52,10 @@ def concat =~ fn [first as ast, rest as @var(ast)] inline {
   };
   '(@fn[[], @comptime(@any()), {
     @bind[`head, `first];
-    ..`bindings;
+    ..`Ast.rest(bindings);
     @bind[`out, @at@where(@zero(@arr[`size, @membertype(@typeof(`head))]))];
     @bind[`offset, @at@where(0)];
-    ..`@apply(copy, sources);
+    ..`@apply(copy, Ast.rest(sources));
     `out
   }]())
 };

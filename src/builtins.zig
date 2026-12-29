@@ -296,7 +296,6 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             const x = try self.astOf(vs[1], at);
             if (x != .call) return self.fail(at, "@apply's list is a call", .{});
             const st = try self.new(ApplySt, .{ .f = vs[0], .items = x.call });
-            try st.out.append(self.a, x.call[0]);
             self.vals.items.len = f.base;
             self.become(i, .apply, .{ .apply = st });
         },

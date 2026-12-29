@@ -1,4 +1,5 @@
 @using @import @path "lib/meta.cshl";
+@using @import @path "lib/dot.cshl";
 @using @import @path "lib/arrays.cshl";
 
 def text = concat("ab", "", "cd", "!");
@@ -19,7 +20,7 @@ comptime_assert(@get[types,2] == ii);
 def squares = generate(ii, 4, square);
 comptime_assert(@get[squares,3] == 9);
 def signature =~ fn [params as @var(ast)] inline
-  '(array(type, ..`params));
+  '(array(type, ..`params:rest()));
 def with_result =~ fn [params as any, result as type] any
   concat(params, array(type, result));
 def extended = with_result(signature(uc, ull), ii);

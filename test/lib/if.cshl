@@ -5,7 +5,12 @@
   def if =~ fn [a as @ast()] @inlineast() 
     @if[@len[a] != 2,
       '@compileerror(""),
-      '@if[`@get[a,0],..`@get[a,1]]];
+      {
+        def branches = @get[a,1];
+        @if[@ast_stringeq(@get[branches,0],"[]"),
+          '@if[`@get[a,0],..`@get(branches,1,@len(branches))],
+          '@if[`@get[a,0],`branches]]
+      }];
 
   def ifas =~ fn [t as @ast()] @inlineast() {
     def ty = @gensym(ty);

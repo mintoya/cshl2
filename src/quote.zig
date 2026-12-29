@@ -1,5 +1,5 @@
 //! ' builds syntax. Every ` in it, at any depth, belongs to it; \` keeps one
-//! for later and .. spreads a list.
+//! for later and .. spreads every node of a call.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const List = std.ArrayList;
@@ -53,7 +53,7 @@ const FileSt = lower.FileSt;
 const MethodSt = lower.MethodSt;
 
 pub fn collect(a: Allocator, node: *const Ast, jobs: *List(*const Ast)) !void {
-    if (node.* != .call) return;
+    if (node.* != .call or node.call.len == 0) return;
     const items = node.call;
     if (isId(items[0], "\\")) return;
     if (isId(items[0], "`") and items.len == 2) {
@@ -65,7 +65,7 @@ pub fn collect(a: Allocator, node: *const Ast, jobs: *List(*const Ast)) !void {
 }
 
 pub fn rebuild(self: *State, st: *QuoteSt, node: *const Ast) Error!Ast {
-    if (node.* != .call) return node.*;
+    if (node.* != .call or node.call.len == 0) return node.*;
     const items = node.call;
     if (isId(items[0], "\\") and items.len == 2) return items[1];
     if (isId(items[0], "`") and items.len == 2) return st.results.get(node).?;
@@ -75,8 +75,7 @@ pub fn rebuild(self: *State, st: *QuoteSt, node: *const Ast) Error!Ast {
             it.call[1].call.len == 2 and isId(it.call[1].call[0], "`"))
         {
             const r = st.results.get(&it.call[1]).?;
-            // a list spreads into its items; anything else is one item
-            if (r == .call and r.call.len > 0 and isId(r.call[0], "[]")) try out.appendSlice(self.a, r.call[1..]) else try out.append(self.a, r);
+            if (r == .call) try out.appendSlice(self.a, r.call) else try out.append(self.a, r);
             continue;
         }
         try out.append(self.a, try rebuild(self, st, it));

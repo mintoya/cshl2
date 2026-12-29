@@ -1,0 +1,50 @@
+// @using @import @path "meta.cshl";
+@using @import @path "fn.cshl";
+@using @import @path "bind.cshl";
+@using @import @path "types.cshl";
+def l_head = @get('([]),0);
+def b_head = @get('({}),0);
+def empty = @get('([]),0,0);
+def first=~ fn [list as astval] ast 
+  @get[list,0];
+def rest =~ fn [list as astval] ast 
+  @get[list,1,@len[list]];
+def append =~ fn [list as astval,item as astval] ast 
+  rest('[[..`list,`item]]);
+def push =~ fn [list as astval,item as astval] ast 
+  rest('[[`item,..`list]]);
+def apply_n =~ fn [fun as any,a as astval] ast {
+  let n = 0;
+  let items = empty;
+  @loop if n<@len(a) {
+    def this_should_be_a_volatile_ast = @get[a,n];
+    items = append(items,fun(n,this_should_be_a_volatile_ast));
+    n = n + 1;
+    @repeat();
+  };
+  items
+};
+def splat =~ fn [a as int, v as astval] ast {
+  let n = 0;
+  let items = empty;
+  @loop if n<(a) {
+    items = append(items,v);
+    n = n + 1;
+    @repeat();
+  };
+  items
+};
+def id_op =~ fn [a as any,b as ast,c as ast] ast 
+  append(append(append(empty ,@id a),b),c);
+@struct{
+  def l_head = l_head;
+  def b_head = b_head;
+  def empty = empty;
+  def first = first;
+  def rest = rest;
+  def append = append;
+  def push = push;
+  def apply_n = apply_n;
+  def splat = splat;
+  def id_op = id_op;
+}

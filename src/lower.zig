@@ -245,7 +245,7 @@ pub const StructSrc = struct { items: []const Ast, scope: *Scope, runtime: bool 
 pub const FileSt = struct { path: []const u8, items: []const Ast, i: usize = 0 };
 /// @compiles, and @typeof: what's evaluated leaves no runtime code
 pub const CompSt = struct { mark: storage_map.Mark, ir_len: usize, regs_len: usize, loops: u32, arg: Ast, typeof: bool = false };
-pub const ApplySt = struct { f: Val, items: []const Ast, out: List(Ast) = .empty, k: usize = 1 };
+pub const ApplySt = struct { f: Val, items: []const Ast, out: List(Ast) = .empty, k: usize = 0 };
 pub const BargsSt = struct { b: B, args: []const Ast, syntax: u32 = 0, k: usize = 0 };
 pub const MethodSt = struct { name: []const u8, args: []const Ast };
 /// a call through a @fnptr: args are what's evaluated first
@@ -426,7 +426,6 @@ pub const State = struct {
     rt_structs: std.AutoHashMapUnmanaged(TypeIdx, StructSrc) = .empty,
     /// @any() results still being worked out, and whose
     pending: std.AutoHashMapUnmanaged(TypeIdx, *Version) = .empty,
-    whendone: List(struct { node: Ast, scope: *Scope }) = .empty,
     /// for errors: the first name each struct and function was bound to,
     /// and where each struct was written
     fn_names: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
@@ -1509,7 +1508,7 @@ pub const State = struct {
         const tag = f.tag;
         var b: ?B = null;
         if (tag == .bargs) b = f.p.bargs.b;
-        if (tag == .eval and f.step == 0 and f.node == .call and f.node.call[0] == .id) {
+        if (tag == .eval and f.step == 0 and f.node == .call and f.node.call.len > 0 and f.node.call[0] == .id) {
             const name = f.node.call[0].id.gets();
             if (name.len > 1 and name[0] == '@') b = builtinNamed(name[1..]);
         }
@@ -1584,6 +1583,7 @@ pub const State = struct {
                     return self.finish(i, v);
                 },
                 .call => |items| {
+                    if (items.len == 0) return self.failN(f.node, "cannot evaluate an empty call", .{});
                     const head = items[0];
                     if (head == .id) {
                         const name = head.id.gets();
@@ -1850,12 +1850,6 @@ pub const State = struct {
                     if (g.tag == .block and g.p.blk.in_defers) return self.finish(i, g.p.blk.yielded.?);
                 }
                 return self.fail(at, "@yield() is only in deferred code", .{});
-            },
-            .whendone => {
-                if (args.len != 1) return self.fail(at, "@whendone takes a block", .{});
-                if (f.cx != null and f.cx.?.body() != self.init) return self.fail(at, "@whendone is for the top level and compile-time code", .{});
-                try self.whendone.append(self.a, .{ .node = args[0], .scope = f.scope });
-                return self.finish(i, try self.voidVal());
             },
             .compiles, .typeof => {
                 if (args.len != 1) return self.fail(at, "@{s} takes one expression", .{@tagName(b)});
@@ -2479,11 +2473,6 @@ pub const State = struct {
         try self.files.put(self.a, path, .busy);
         try self.run(0);
         var v = self.pop();
-        for (self.whendone.items) |w| {
-            try self.pushEval(w.node, w.scope, null);
-            try self.run(0);
-            _ = self.pop();
-        }
         const t = deref(v.T);
         if (t.raw == .Fn and !self.isPtr(t)) {
             v = try call.programFn(self, v);

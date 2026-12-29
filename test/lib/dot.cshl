@@ -14,9 +14,9 @@
 // what . was before this file
 `'(def prev_dot = `@id".");
 
-trait Dot =~ fn [T as type] type @struct{
-  def requires = @struct{};
-  def provides = @struct{};
+trait Dot =~ fn [T as type] type struct{
+  def requires = struct{};
+  def provides = struct{};
 };
 
 def dot_op =~ fn [v as ast, name as ast] inline '(
@@ -24,6 +24,11 @@ def dot_op =~ fn [v as ast, name as ast] inline '(
   @if[Dot[@unqualified(@typeof(`v))] == @zero(@type()), prev_dot(`v, `name),
     Dot[@unqualified(@typeof(`v))].dot(`v, `name)]]
 );
+
+Dot[ast] = struct{
+  def dot =~ fn [a as astval,b as ast] any 
+    `'((@import @path "ast.cshl").(`b));
+};
 
 @struct{
   def Dot = Dot;

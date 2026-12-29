@@ -46,103 +46,6 @@ fn prefix(s: *State) Error!std.ArrayList(u8) {
     return src;
 }
 
-/// the bytes of the data at label in assembly: the directives after it,
-/// up to what isn't one
-fn dataOf(a: std.mem.Allocator, text: []const u8, label: []const u8, out: *std.ArrayList(u8)) error{ OutOfMemory, Address, NotData }!void {
-    const little = @import("builtin").cpu.arch.endian() == .little;
-    var it = std.mem.splitScalar(u8, text, '\n');
-    // the label: C's name, or with the _ some targets put before it
-    while (it.next()) |raw| {
-        const l = std.mem.trim(u8, raw, " \t\r");
-        if (!std.mem.endsWith(u8, l, ":")) continue;
-        const n = l[0 .. l.len - 1];
-        if (std.mem.eql(u8, n, label) or (n.len == label.len + 1 and n[0] == '_' and std.mem.eql(u8, n[1..], label))) break;
-    } else return error.NotData;
-    while (it.next()) |raw| {
-        var l = std.mem.trim(u8, raw, " \t\r");
-        if (std.mem.indexOfAny(u8, l, "#;")) |k| if (std.mem.indexOfScalar(u8, l, '"') == null) {
-            l = std.mem.trimEnd(u8, l[0..k], " \t");
-        };
-        if (l.len == 0) continue;
-        const sp = std.mem.indexOfAny(u8, l, " \t") orelse l.len;
-        const d = l[0..sp];
-        const arg = std.mem.trim(u8, l[sp..], " \t");
-        const width: usize = if (std.mem.eql(u8, d, ".byte")) 1 else if (std.mem.eql(u8, d, ".short") or std.mem.eql(u8, d, ".value") or std.mem.eql(u8, d, ".2byte") or std.mem.eql(u8, d, ".hword"))
-            2
-        else if (std.mem.eql(u8, d, ".long") or std.mem.eql(u8, d, ".int") or std.mem.eql(u8, d, ".4byte") or std.mem.eql(u8, d, ".word"))
-            4
-        else if (std.mem.eql(u8, d, ".quad") or std.mem.eql(u8, d, ".8byte") or std.mem.eql(u8, d, ".xword"))
-            8
-        else
-            0;
-        if (width != 0) {
-            var vs = std.mem.splitScalar(u8, arg, ',');
-            while (vs.next()) |v0| {
-                const v = std.mem.trim(u8, v0, " \t");
-                // a number, or what isn't one: a symbol, an address
-                const x: i128 = std.fmt.parseInt(i128, v, 0) catch return error.Address;
-                const u: u128 = @bitCast(x);
-                for (0..width) |k| {
-                    const sh: u7 = @intCast(8 * (if (little) k else width - 1 - k));
-                    try out.append(a, @truncate(u >> sh));
-                }
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, d, ".zero") or std.mem.eql(u8, d, ".space") or std.mem.eql(u8, d, ".skip")) {
-            var vs = std.mem.splitScalar(u8, arg, ',');
-            const n = std.fmt.parseInt(usize, std.mem.trim(u8, vs.next() orelse return error.NotData, " \t"), 0) catch return error.NotData;
-            const fill: u8 = if (vs.next()) |f| std.fmt.parseInt(u8, std.mem.trim(u8, f, " \t"), 0) catch return error.NotData else 0;
-            try out.appendNTimes(a, fill, n);
-            continue;
-        }
-        const zero_end = std.mem.eql(u8, d, ".asciz") or std.mem.eql(u8, d, ".string");
-        if (zero_end or std.mem.eql(u8, d, ".ascii")) {
-            if (arg.len < 2 or arg[0] != '"' or arg[arg.len - 1] != '"') return error.NotData;
-            const q = arg[1 .. arg.len - 1];
-            var k: usize = 0;
-            while (k < q.len) : (k += 1) {
-                if (q[k] != '\\') {
-                    try out.append(a, q[k]);
-                    continue;
-                }
-                k += 1;
-                if (k >= q.len) return error.NotData;
-                switch (q[k]) {
-                    '0'...'7' => {
-                        var v: u16 = 0;
-                        var m: usize = 0;
-                        while (m < 3 and k < q.len and q[k] >= '0' and q[k] <= '7') : (m += 1) {
-                            v = v * 8 + (q[k] - '0');
-                            k += 1;
-                        }
-                        k -= 1;
-                        try out.append(a, @truncate(v));
-                    },
-                    'x' => {
-                        var v: u16 = 0;
-                        while (k + 1 < q.len and std.ascii.isHex(q[k + 1])) {
-                            k += 1;
-                            v = v * 16 + (std.fmt.charToDigit(q[k], 16) catch unreachable);
-                        }
-                        try out.append(a, @truncate(v));
-                    },
-                    'n' => try out.append(a, '\n'),
-                    't' => try out.append(a, '\t'),
-                    'r' => try out.append(a, '\r'),
-                    'b' => try out.append(a, 8),
-                    'f' => try out.append(a, 12),
-                    else => |ch| try out.append(a, ch),
-                }
-            }
-            if (zero_end) try out.append(a, 0);
-            continue;
-        }
-        // anything else ends it: the next section, symbol or what's about it
-        return;
-    }
-}
-
 /// t as C type text, through __typeof__ so it reads as a type name anywhere;
 /// false when t isn't a C type
 fn spell(s: *State, t: Type, w: *std.ArrayList(u8)) Error!bool {
@@ -236,11 +139,11 @@ const AroInfo = struct {
     pub fn lookup(c: *CInfo, s: *State, name: []const u8, at: ?SrcRef) Error!?Type {
         // C's own words for its types
         const words = [_]struct { []const u8, QualType }{
-            .{ "void", .void },                     .{ "_Bool", .bool },               .{ "char", .char },
-            .{ "signed char", .schar },             .{ "unsigned char", .uchar },      .{ "short", .short },
-            .{ "unsigned short", .ushort },         .{ "int", .int },                  .{ "unsigned", .uint },
-            .{ "unsigned int", .uint },             .{ "long", .long },                .{ "unsigned long", .ulong },
-            .{ "long long", .long_long },           .{ "unsigned long long", .ulong_long },
+            .{ "void", .void },             .{ "_Bool", .bool },                    .{ "char", .char },
+            .{ "signed char", .schar },     .{ "unsigned char", .uchar },           .{ "short", .short },
+            .{ "unsigned short", .ushort }, .{ "int", .int },                       .{ "unsigned", .uint },
+            .{ "unsigned int", .uint },     .{ "long", .long },                     .{ "unsigned long", .ulong },
+            .{ "long long", .long_long },   .{ "unsigned long long", .ulong_long },
         };
         try c.parse(s, at);
         for (words) |w| if (std.mem.eql(u8, w[0], name)) return try c.toType(s, w[1], null, null, at);
@@ -526,11 +429,8 @@ const AroInfo = struct {
         return s.fail(at, "C's {s} {s}", .{ w.buffered(), why });
     }
 
-    /// C's value of text as a T: its bytes, as C lays a T out. C works it
-    /// out itself: `const T cshl_v = (text);` compiled to assembly, where
-    /// cshl_v's initializer is its bytes, for the target. nothing is linked
-    /// or run, so the @cincludes can be anything; kept until a header it read
-    /// changes
+    /// A native C program writes the initializer's bytes, including padding.
+    /// Cache those bytes until one of the included headers changes.
     pub fn valueBytes(_: *CInfo, s: *State, T: Type, text: []const u8, at: ?SrcRef) Error![]const u8 {
         const a = s.a;
         const io = s.io;
@@ -539,36 +439,58 @@ const AroInfo = struct {
         if (!try spell(s, T, &spelled)) return s.fail(at, "a {f} isn't a C type: @c's compile-time values are C's", .{fmt.fmtT(s, T)});
         var src = try prefix(s);
         try src.print(a, "const __typeof__({s}) cshl_v = ({s});\n", .{ spelled.items, text });
+        try src.appendSlice(a,
+            \\#ifdef _WIN32
+            \\#include <io.h>
+            \\#include <fcntl.h>
+            \\#endif
+            \\int main(void) {
+            \\#ifdef _WIN32
+            \\    if (_setmode(_fileno(stdout), _O_BINARY) == -1) return 1;
+            \\#endif
+            \\    return fwrite(&cshl_v, 1, sizeof cshl_v, stdout) != sizeof cshl_v || fflush(stdout);
+            \\}
+            \\
+        );
+        const size = try s.size(T);
         const dir = ".zig-cache/cshl-c";
         const key = std.hash.Wyhash.hash(0, src.items);
-        const out_path = try std.fmt.allocPrint(a, dir ++ "/cval-{x:0>16}.s", .{key});
+        const out_path = try std.fmt.allocPrint(a, dir ++ "/cval-{x:0>16}.bin", .{key});
         const dep_path = try std.fmt.allocPrint(a, "{s}.d", .{out_path});
         const cwd = std.Io.Dir.cwd();
         if (!deps.fresh(io, a, out_path, dep_path)) {
-            const tmp = try std.fmt.allocPrint(a, dir ++ "/cval-{x:0>16}-{x}", .{ key, @intFromPtr(s) });
+            var nonce: u64 = undefined;
+            io.random(std.mem.asBytes(&nonce));
+            const tmp = try std.fmt.allocPrint(a, dir ++ "/cval-{x:0>16}-{x}", .{ key, nonce });
             const in_path = try std.fmt.allocPrint(a, "{s}.c", .{tmp});
-            const tmp_out = try std.fmt.allocPrint(a, "{s}.s", .{tmp});
+            const tmp_out = try std.fmt.allocPrint(a, "{s}.bin", .{tmp});
+            const exe = try std.fmt.allocPrint(a, "{s}.exe", .{tmp});
             const tmp_dep = try std.fmt.allocPrint(a, "{s}.d", .{tmp});
             cwd.createDirPath(io, dir) catch return s.fail(at, "can't make " ++ dir, .{});
             cwd.writeFile(io, .{ .sub_path = in_path, .data = src.items }) catch return s.fail(at, "can't write {s}", .{in_path});
-            const cc = std.process.run(a, io, .{ .argv = &.{ s.zig, "cc", "-std=gnu11", "-w", "-S", "-MD", "-MF", tmp_dep, "-o", tmp_out, in_path } }) catch
+            defer cwd.deleteFile(io, in_path) catch {};
+            defer cwd.deleteFile(io, exe) catch {};
+            defer cwd.deleteFile(io, tmp_dep) catch {};
+            defer cwd.deleteFile(io, tmp_out) catch {};
+            const cc = std.process.run(a, io, .{ .argv = &.{ s.zig, "cc", "-std=gnu11", "-w", "-MD", "-MF", tmp_dep, "-o", exe, in_path } }) catch
                 return s.fail(at, "can't run {s} cc", .{s.zig});
-            cwd.deleteFile(io, in_path) catch {};
             if (!cc.term.success()) return s.fail(at, "C can't make a {f} of `{s}`:\n{s}", .{ fmt.fmtT(s, T), text, cc.stderr });
-            // the rule first: a value that's there always has its rule beside it
+            const run = std.process.run(a, io, .{ .argv = &.{exe}, .stdout_limit = .limited(1 << 30) }) catch
+                return s.fail(at, "can't run {s}", .{exe});
+            if (!run.term.success()) return s.fail(at, "can't read C's `{s}`: {s}", .{ text, run.stderr });
+            try checkSize(s, T, text, at, size, run.stdout.len);
+            cwd.writeFile(io, .{ .sub_path = tmp_out, .data = run.stdout }) catch return s.fail(at, "can't write {s}", .{tmp_out});
             cwd.rename(tmp_dep, cwd, dep_path, io) catch return s.fail(at, "can't write {s}", .{dep_path});
             cwd.rename(tmp_out, cwd, out_path, io) catch return s.fail(at, "can't write {s}", .{out_path});
+            return run.stdout;
         }
-        const asm_text = cwd.readFileAlloc(io, out_path, a, .limited(1 << 30)) catch return s.fail(at, "can't read {s}", .{out_path});
-        var bytes: std.ArrayList(u8) = .empty;
-        dataOf(a, asm_text, "cshl_v", &bytes) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Address => return s.fail(at, "C's `{s}` holds an address, which only exists when the program runs", .{text}),
-            error.NotData => return s.fail(at, "C's `{s}` isn't data the compiler can read: see {s}", .{ text, out_path }),
-        };
-        const size = try s.size(T);
-        if (bytes.items.len != size) return s.fail(at, "C's `{s}` is {d} bytes, and a {f} is {d}", .{ text, bytes.items.len, fmt.fmtT(s, T), size });
-        return bytes.items;
+        const bytes = cwd.readFileAlloc(io, out_path, a, .limited(1 << 30)) catch return s.fail(at, "can't read {s}", .{out_path});
+        try checkSize(s, T, text, at, size, bytes.len);
+        return bytes;
+    }
+
+    fn checkSize(s: *State, T: Type, text: []const u8, at: ?SrcRef, size: usize, actual: usize) Error!void {
+        if (actual != size) return s.fail(at, "C's `{s}` is {d} bytes, and a {f} is {d}", .{ text, actual, fmt.fmtT(s, T), size });
     }
 
     fn parse(c: *CInfo, s: *State, at: ?SrcRef) Error!void {

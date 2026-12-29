@@ -107,7 +107,6 @@ pub const BuiltinTypes = enum(u8) {
     thisloop, // () the enclosing loop's nestedness, for @repeat
     repeat, // (?) repeat loop, if calleed  with id, then use nestedness to determine which loop to repeat
     @"defer",
-    whendone, // (B) runs B once the top level is done, before main is lowered: compile-time code, in the scope it's written in
     unfold, // (...) takes a list of expressions and executes them
     yield,
     where, // (V) take address of V

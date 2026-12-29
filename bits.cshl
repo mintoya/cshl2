@@ -147,7 +147,7 @@ def bits =~ fn [i as ast] inline {
     let `ws = @arr[`n, int]();
     let `ts = @arr[`n, type]();
     let `k = 0;
-    ..`@apply(one, i);
+    ..`@apply(one, i:rest());
     bitsCt(`ns, `ws, `ts)
   }
 };

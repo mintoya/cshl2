@@ -1,11 +1,12 @@
 @using @import @path "bind.cshl";
+def Ast =~ @import @path "ast.cshl";
 @using @import @path "fn.cshl";
 @using @import @path "types.cshl";
 
 def signature =~ fn [a as ast] inline {
   def inner = @get[a, 1];
   def zero =~ fn [t as ast] ast '(@zero(`t));
-  def tried = '(f(..`@apply(zero, @get[inner, 0])));
+  def tried = '(f(..`@apply(zero, Ast.rest(@get[inner, 0]))));
   '@fn[[f as @any()], @comptime(@bool()),
     @if[@compiles(@typeof(`tried)), @typeof(`tried) == `@get[inner, 1], 1 != 1]]
 };
@@ -31,11 +32,11 @@ def trait =~ fn [a as ast] inline '@bind[`@get[a, 1], {
       @loop @if[@compiles(@fieldname(P, k)), {
         @bind[n, @fieldname(P, k)];
         @if[@compiles(\`('(I.(`@id(n))))), {},
-          defs = \'([..`defs, @bind[`@id(n), @fieldval(P, `k)]])];
+          defs = \'([..`@get[defs,1,@len(defs)], @bind[`@id(n), @fieldval(P, `k)]])];
         k = k + 1;
         @repeat()
       }];
-      @bind[M, \`('@struct{ @using I; ..`defs })];
+      @bind[M, \`('@struct{ @using I; ..`@get[defs,1,@len(defs)] })];
       @bind[j, @at@where(0)];
       @loop @if[@compiles(@fieldname(R, j)), {
         @bind[m, @fieldname(R, j)];
@@ -48,12 +49,9 @@ def trait =~ fn [a as ast] inline '@bind[`@get[a, 1], {
       }];
       M
     }]];
-    // T's place: made once, and checked once everything is done
+    // T's slot is allocated once. Reading a populated slot checks the implementation.
     @bind[slot, @fn[[T as @type()], @refT(@type()), {
       @bind[p, @alloc[@type()]];
-      @whendone{
-        @if[@at(p) == @zero(@type()), {}, full(@at(p), desc(T).provides, desc(T).requires)]
-      };
       @at(p)
     }]];
     @fn[[T as @type()], @refT(@volatile(@any())), {

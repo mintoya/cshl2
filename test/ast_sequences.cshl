@@ -1,0 +1,19 @@
+@using @import @path "lib/meta.cshl";
+def Ast =~ @import @path "lib/ast.cshl";
+
+def empty = @get('{},0,0);
+def wrap =~ fn [x as ast] ast '([`x]);
+def nodes = @get('([x,y]),1,3);
+comptime_assert(@len(@apply(wrap,empty)) == 0);
+comptime_assert(@ast_stringeq(@apply(wrap,nodes),"(([] x) ([] y))"));
+comptime_assert(@ast_stringeq('([..`empty, ..`nodes]),"([] x y)"));
+def list = '([x,y]);
+comptime_assert(@ast_stringeq('([..`list]),"([] [] x y)"));
+comptime_assert(@ast_stringeq('([..`Ast.rest(list)]),"([] x y)"));
+
+fn [] ii {
+  let n = 0 as ii;
+  if true { n = n + 1; n = n + 1; };
+  if false { n = 0; };
+  if n == 2 (0 as ii, 1 as ii)
+}

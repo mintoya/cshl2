@@ -1,4 +1,5 @@
 @using @import @path "meta.cshl";
+def Ast =~ @import @path "ast.cshl";
 
 // co [name as T, ...] Output { ... } creates a constructor.
 // Output is the yield type. Check running() after resume() to see whether it yielded.
@@ -22,8 +23,8 @@ def coroutine_raw =~ fn [params as ast, O as ast, body as ast] inline {
       def yield = @suspend;
       `body
     }];
-    fn [..`params] any {
-      let `initial = (`step)(..`@apply(name, params));
+    fn [..`Ast.rest(params)] any {
+      let `initial = (`step)(..`@apply(name, Ast.rest(params)));
       def Frame = @unqualified(@typeof(`initial));
       def Output = @unqualified(@typeof(@resume(`initial)));
       def Instance = struct{

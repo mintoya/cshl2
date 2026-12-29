@@ -4,39 +4,43 @@
 @using @import @path "types.cshl";
 @using @import @path "if.cshl";
 @using @import @path "convert.cshl";
-  def bitcast =~ fn (t as type) any ~ fn (a as any) t {
-    if @sizeof@typeof(a) != @sizeof(t) 
-      (@compileerror"bitcast to different sized value");
-    @at((@where(a) as @ptr@arr[@sizeof(t),uc]) as @ptr(t))
-  };
+def Ast =~ @import @path "ast.cshl";
+def bitcast =~ fn (t as type) any ~ fn (a as any) t {
+  if @sizeof@typeof(a) != @sizeof(t)
+    (@compileerror"bitcast to different sized value");
+  @at((@where(a) as @ptr@arr[@sizeof(t),uc]) as @ptr(t))
+};
 
 def apply_n =~ fn [fun as any,a as @volatile(ast)] ast {
   let n = 0;
   let items = '[[]];
-  @loop if n<@len(a)-1 {
-    items = '[[..`items,`fun(n,@get[a,n+1])]];
+  @loop if n<@len(a) {
+    def this_should_be_a_volatile_ast = @get[a,n];
+    items = '[[..`Ast.rest(items),`fun(n,this_should_be_a_volatile_ast)]];
     n = n + 1;
     @repeat();
   };
-  items
+  Ast.rest(items)
 };
+//@log apply_n(fn [n as int,c as @volatile(ast)] ast '(`c + `n),'([1,2,3,4,5]));
 def parameter_names =~ fn [sig as any] @volatile(ast) {
   if @len(sig) < 1 @compileerror("at least one type in a signature");
   let names = '[[]];
   let n = 0;
   @loop if n < @len(sig) - 1 {
-    names = '[[..`names, `@gensym(name)]];
+    names = '[[..`Ast.rest(names), `@gensym(name)]];
     n = n + 1;
     @repeat()
   };
-  names
+  Ast.rest(names)
 };
 
 def sig_fnptr =~ fn [sigarr as any] type {
   def names = parameter_names(sigarr);
-  @unfold ` apply_n(fn (n as int,name as @volatile(ast)) any
+  def bindings = apply_n(fn (n as int,name as @volatile(ast)) any
       '@bind(`name,@get[sigarr,`n])
-  ,names) ;
+  ,names);
+  @unfold ` '[[..`bindings]];
   `'@fnptr[[..`names],@get[sigarr,@len(sigarr)-1]]
 };
 
@@ -139,5 +143,4 @@ def callable =~ fn (sig as any) type {
   def sig_fnptr = sig_fnptr;
   def callable = callable;
   def comptime_callable = comptime_callable;
-  def apply_n = apply_n;
 }
