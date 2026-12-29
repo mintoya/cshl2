@@ -69,7 +69,7 @@ pub fn rebuild(self: *State, st: *QuoteSt, node: *const Ast) Error!Ast {
     const items = node.call;
     if (isId(items[0], "\\") and items.len == 2) return items[1];
     if (isId(items[0], "`") and items.len == 2) return st.results.get(node).?;
-    var out: List(Ast) = .empty;
+    var out = try List(Ast).initCapacity(self.a, items.len);
     for (items) |*it| {
         if (it.* == .call and it.call.len == 2 and isId(it.call[0], "..") and it.call[1] == .call and
             it.call[1].call.len == 2 and isId(it.call[1].call[0], "`"))

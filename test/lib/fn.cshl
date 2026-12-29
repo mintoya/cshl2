@@ -8,9 +8,9 @@ def fn = @fn[[a as @ast()], @inlineast(), {
     '(@compileerror("fn expects: fn args resulttype body")),
     '{
       @fn[
-      `(@get[a, 0]),
-      `(@get[rest, 0]),
-      `(@get[rest, 1])
+        `(@get[a, 0]),
+        `(@get[rest, 0]),
+        `(@get[rest, 1])
     ]}]
 }];
 

@@ -269,7 +269,7 @@ pub const P = union(enum) {
     file: *FileSt,
     comp: *CompSt,
     apply: *ApplySt,
-    bargs: *BargsSt,
+    bargs: BargsSt,
     method: *MethodSt,
     ccall: *CcallSt,
 };
@@ -929,6 +929,7 @@ pub const State = struct {
         try self.readNow(cx, v, at);
         return rd(u8, v).* != 0;
     }
+    const digit_limbs = [_]std.math.big.Limb{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
     const zero_limbs = [_]std.math.big.Limb{0};
     /// a known int's value: zeroed storage, as an int that was never set
     /// has, is 0
@@ -1341,8 +1342,7 @@ pub const State = struct {
             if (!self.fn_names.contains(rd(u32, v).*)) try self.fn_names.put(self.a, rd(u32, v).*, name);
     }
     pub fn builtinNamed(name: []const u8) ?B {
-        inline for (@typeInfo(B).@"enum".field_names) |n| if (std.mem.eql(u8, n, name)) return @field(B, n);
-        return null;
+        return std.meta.stringToEnum(B, name);
     }
 
     // ------------------------------------------------------------ frames
@@ -1642,6 +1642,8 @@ pub const State = struct {
                     f.step = 3;
                     return self.pushEval(items[1], f.scope, f.cx);
                 }
+                if (deref(callee.T).raw == .builtin and !self.isPtr(callee.T))
+                    return self.startBuiltin(i, rd(B, callee).*, items[1..]);
                 const args = try self.a.alloc(Arg, items.len - 1);
                 for (items[1..], 0..) |x, k| args[k] = .{ .ast = x };
                 return self.callValue(i, callee, args);
@@ -1665,6 +1667,12 @@ pub const State = struct {
     }
 
     pub fn intFromText(self: *State, text: []const u8, at: ?SrcRef) Error!Val {
+        // Small indices dominate syntax manipulation. Each value still has
+        // its own storage, but the immutable magnitude can be shared.
+        if (text.len == 1 and std.ascii.isDigit(text[0])) {
+            const i = text[0] - '0';
+            return self.intVal(.{ .limbs = digit_limbs[i..][0..1], .positive = true });
+        }
         var neg = false;
         var t = text;
         if (t.len > 0 and t[0] == '-') {
@@ -1864,7 +1872,7 @@ pub const State = struct {
                 const flat = try self.a.alloc(Ast, args[0].call.len);
                 @memcpy(flat[0 .. flat.len - 1], args[0].call[1..]);
                 flat[flat.len - 1] = args[1];
-                self.become(i, .bargs, .{ .bargs = try self.new(BargsSt, .{ .b = b, .args = flat }) });
+                self.become(i, .bargs, .{ .bargs = .{ .b = b, .args = flat } });
             },
             .@"extern" => {
                 if (args.len != 4 or args[2] != .call or !isId(args[2].call[0], "[]"))
@@ -1875,7 +1883,7 @@ pub const State = struct {
                 flat[1] = args[1];
                 @memcpy(flat[2 .. flat.len - 1], items);
                 flat[flat.len - 1] = args[3];
-                self.become(i, .bargs, .{ .bargs = try self.new(BargsSt, .{ .b = b, .args = flat }) });
+                self.become(i, .bargs, .{ .bargs = .{ .b = b, .args = flat } });
             },
             else => {
                 const syntax: u32 = switch (b) {
@@ -1883,7 +1891,7 @@ pub const State = struct {
                     .@".", .@":", .offsetof => 2,
                     else => 0,
                 };
-                self.become(i, .bargs, .{ .bargs = try self.new(BargsSt, .{ .b = b, .args = args, .syntax = syntax }) });
+                self.become(i, .bargs, .{ .bargs = .{ .b = b, .args = args, .syntax = syntax } });
             },
         }
     }
@@ -1900,18 +1908,19 @@ pub const State = struct {
 
     pub fn stBargs(self: *State, i: usize) Error!void {
         const f = self.fr(i);
-        const st = f.p.bargs;
-        if (st.k < st.args.len) {
+        const st = &f.p.bargs;
+        while (st.k < st.args.len) {
             const k = st.k;
             st.k += 1;
-            if (st.syntax & (@as(u32, 1) << @intCast(k)) != 0) {
+            if (k < 32 and st.syntax & (@as(u32, 1) << @intCast(k)) != 0) {
                 try self.vals.append(self.a, try self.astVal(st.args[k]));
-                return;
+                continue;
             }
             return self.pushEval(st.args[k], f.scope, f.cx);
         }
-        const vs = try self.a.dupe(Val, self.vals.items[f.base..]);
-        return builtins.apply(self, i, st.b, vs);
+        // Builtins consume the arguments before replacing the frame or
+        // pushing more values. The stack already holds a contiguous slice.
+        return builtins.apply(self, i, st.b, self.vals.items[f.base..]);
     }
 
 

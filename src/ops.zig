@@ -357,6 +357,23 @@ pub fn assign(self: *State, cx: ?*Version, dest: Val, src: Val, at: ?SrcRef) Err
 }
 
 pub fn bigBin(self: *State, b: B, x: BigConst, y: BigConst, at: ?SrcRef) Error!Val {
+    if (b == .@"<=>") return self.intOf(@as(i8, switch (x.order(y)) {
+        .lt => -1,
+        .eq => 0,
+        .gt => 1,
+    }));
+    if (isCmp(b)) {
+        const o = x.order(y);
+        return self.boolVal(switch (b) {
+            .@"==" => o == .eq,
+            .@"!=" => o != .eq,
+            .@"<" => o == .lt,
+            .@">" => o == .gt,
+            .@"<=" => o != .gt,
+            .@">=" => o != .lt,
+            else => unreachable,
+        });
+    }
     var mx = try BigM.init(self.a);
     try mx.copy(x);
     var my = try BigM.init(self.a);
@@ -379,23 +396,7 @@ pub fn bigBin(self: *State, b: B, x: BigConst, y: BigConst, at: ?SrcRef) Error!V
             const n = y.toInt(usize) catch return self.fail(at, "shift by {f}", .{y});
             if (b == .shl) try r.shiftLeft(&mx, n) else try r.shiftRight(&mx, n);
         },
-        .@"<=>" => return self.intOf(@as(i8, switch (x.order(y)) {
-            .lt => -1,
-            .eq => 0,
-            .gt => 1,
-        })),
-        else => {
-            const o = x.order(y);
-            return self.boolVal(switch (b) {
-                .@"==" => o == .eq,
-                .@"!=" => o != .eq,
-                .@"<" => o == .lt,
-                .@">" => o == .gt,
-                .@"<=" => o != .gt,
-                .@">=" => o != .lt,
-                else => return self.fail(at, "{s} doesn't apply to integers", .{@tagName(b)}),
-            });
-        },
+        else => return self.fail(at, "{s} doesn't apply to integers", .{@tagName(b)}),
     }
     return self.intVal(r.toConst());
 }
