@@ -1,4 +1,5 @@
 // @using @import @path "meta.cshl";
+@using @import @path "if.cshl";
 @using @import @path "fn.cshl";
 @using @import @path "bind.cshl";
 @using @import @path "types.cshl";
@@ -13,7 +14,7 @@ def append =~ fn [list as astval,item as astval] ast
   rest('[[..`list,`item]]);
 def push =~ fn [list as astval,item as astval] ast 
   rest('[[`item,..`list]]);
-def apply_n =~ fn [fun as any,a as astval] ast {
+def apply_n =~ fn [a as astval,fun as any] ast {
   let n = 0;
   let items = empty;
   @loop if n<@len(a) {
@@ -24,6 +25,8 @@ def apply_n =~ fn [fun as any,a as astval] ast {
   };
   items
 };
+def apply =~ fn [a as astval,fun as any] ast 
+  @apply(fun,a);
 def splat =~ fn [a as int, v as astval] ast {
   let n = 0;
   let items = empty;
@@ -45,6 +48,7 @@ def id_op =~ fn [a as any,b as ast,c as ast] ast
   def append = append;
   def push = push;
   def apply_n = apply_n;
+  def apply = apply;
   def splat = splat;
   def id_op = id_op;
 }

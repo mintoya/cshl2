@@ -119,7 +119,7 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             // what's only known while compiling already is as it was; @any()
             // is marked all the same, as a result type it says the function
             // runs while compiling rather than being worked out from its body
-            if (!self.isCt(t) or (t.raw == .any and !self.isPtr(t))) t.decorators.@"comptime" = true;
+            if (!self.isCt(t) or (t.raw == .any and !self.isPtr(t))) t = try self.withComptime(t, true);
             return self.finish(i, try self.typeVal(t));
         },
         .@"const", .@"volatile", .restrict => {
@@ -387,11 +387,9 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             const hit = while (it.next()) |c| {
                 if (deref(c.val.T).raw == .type and !self.isPtr(c.val.T) and teq(rd(Type, c.val).*, t)) break c;
             } else return self.fail(at, "{f} isn't what its function gave", .{fmt.fmtT(self, t)});
-            // per argument a pointer to its type and one to its value: C shapes only
-            const voidp = try self.ptrTo(self.mk(.void));
-            // it points into compile-time memory: it's compile time
-            var rt = try self.arrOf(hit.args.len, try self.arrOf(2, voidp));
-            rt.decorators.@"comptime" = true;
+            // Both addresses are compile-time values, even after indexing the array.
+            const voidp = try self.withComptime(try self.ptrTo(self.mk(.void)), true);
+            const rt = try self.arrOf(hit.args.len, try self.arrOf(2, voidp));
             const r = try self.newMem(rt);
             const slots: [*]align(1) usize = @ptrCast(r.loc.mem);
             for (hit.args, 0..) |a, k| {

@@ -38,6 +38,28 @@ def Hidden = @struct{
 };
 comptime_assert(@sizeof(Hidden) == 3 * @sizeof(ii));
 
+// Only the middle element is visible. Its offset differs from the backing
+// allocation's offset, and both hidden ends must survive construction.
+def Interior = @struct{
+  let data = @arr[3, ii]();
+  @get[data, 0] = 11 as ii;
+  @get[data, 1] = 22 as ii;
+  @get[data, 2] = 33 as ii;
+  def middle = @get[data, 1];
+  undef data;
+};
+comptime_assert(Interior.middle == 22);
+comptime_assert(@sizeof(Interior) == 3 * @sizeof(ii));
+let interior = Interior();
+let other = Interior();
+interior.middle = 44 as ii;
+comptime_assert(other.middle == 22);
+comptime_assert(Interior.middle == 22);
+def whole = @at((@where interior) as @ptr(@arr[3, ii]));
+comptime_assert(@get[whole,0] == 11);
+comptime_assert(@get[whole,1] == 44);
+comptime_assert(@get[whole,2] == 33);
+
 def Separate = @struct{
   let a = 5 as ii;
   let b = a;

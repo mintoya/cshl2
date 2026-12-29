@@ -240,8 +240,15 @@ pub const QuoteSt = struct {
     k: usize = 0,
 };
 pub const StructSt = struct { idx: TypeIdx, items: []const Ast, i: usize = 0, construct: bool = false };
-/// a struct's block, kept when a field is made at runtime: x() runs it again
-pub const StructSrc = struct { items: []const Ast, scope: *Scope, runtime: bool };
+/// Bindings and initialization belong to the constructor, separate from layout.
+const StructConstructor = struct {
+    namespace: *Scope,
+    defaults: ?Val = null,
+    // Only runtime constructors need to replay the body after definition.
+    body: ?Body = null,
+
+    const Body = struct { items: []const Ast, scope: *Scope };
+};
 pub const FileSt = struct { path: []const u8, items: []const Ast, i: usize = 0 };
 /// @compiles, and @typeof: what's evaluated leaves no runtime code
 pub const CompSt = struct { mark: storage_map.Mark, ir_len: usize, regs_len: usize, loops: u32, arg: Ast, typeof: bool = false };
@@ -368,7 +375,7 @@ pub const RomReloc = struct { at: u64, target: u64 };
 /// a constant in rom holding addresses: placed once compiling is done
 pub const Pending = struct { off: u64, t: Type, at: ?SrcRef };
 /// a block of compile-time memory; seq orders when blocks were made
-pub const Alloc = struct { base: usize, len: usize, seq: u64, alignment: u16 = 1, type: ?Type = null };
+pub const Alloc = struct { base: usize, len: usize, seq: u64, type: Type };
 
 /// Compile-time memory is handed out in pages, and a page table says what's
 /// in each, as an MMU's does: what block an address is in is a lookup and some
@@ -387,7 +394,6 @@ pub const State = struct {
     a: Allocator,
     io: std.Io,
     types: TypeMap = .empty,
-    decors: types.DecorMap = .empty,
     interned: std.StringHashMapUnmanaged(TypeIdx) = .empty,
     functions: List(*Function) = .empty,
     versions: List(*Version) = .empty,
@@ -422,8 +428,7 @@ pub const State = struct {
     wherefrom: std.AutoHashMapUnmanaged(TypeIdx, u32) = .empty,
     /// structs whose blocks are running, and their scopes
     building: std.AutoHashMapUnmanaged(TypeIdx, *Scope) = .empty,
-    /// structs with fields made at runtime
-    rt_structs: std.AutoHashMapUnmanaged(TypeIdx, StructSrc) = .empty,
+    constructors: std.AutoHashMapUnmanaged(TypeIdx, StructConstructor) = .empty,
     /// @any() results still being worked out, and whose
     pending: std.AutoHashMapUnmanaged(TypeIdx, *Version) = .empty,
     /// for errors: the first name each struct and function was bound to,
@@ -448,7 +453,6 @@ pub const State = struct {
     /// orders functions being made and names being unbound
     seq: u64 = 0,
     init: *Version = undefined,
-    plain_decor: types.DecorIdx = 0,
     unwind: ?u32 = null,
     /// what the root file gives
     program: ?Val = null,
@@ -463,7 +467,6 @@ pub const State = struct {
     pub fn create(a: Allocator, io: std.Io) Error!*State {
         const s = try a.create(State);
         s.* = .{ .a = a, .io = io };
-        s.plain_decor = try s.decors.getOrSet(a, &.{.{}});
         s.root = try s.newScope(null, .root, ".");
         const opnames = [_]struct { []const u8, B }{
             .{ "+", .@"+" },     .{ "-", .@"-" },       .{ "*", .@"*" },   .{ "/", .@"/" },
@@ -533,16 +536,26 @@ pub const State = struct {
 
     // ------------------------------------------------------------ types
 
-    pub fn mk(self: *State, raw: TypeIdx) Type {
-        return .{ .raw = raw, .decorators = .{ .@"comptime" = false, .@"&" = false, .decor = self.plain_decor } };
+    pub fn mk(_: *State, raw: TypeIdx) Type {
+        return .{ .raw = raw };
     }
     pub fn levels(self: *State, t: Type) []const Decor {
-        return self.decors.asSlice(t.decorators.decor);
+        return self.types.levels(t);
     }
     pub fn withLevels(self: *State, t: Type, lv: []const Decor) Error!Type {
-        var r = t;
-        r.decorators.decor = try self.decors.getOrSet(self.a, lv);
-        return r;
+        return self.types.withLevels(self.a, t, lv);
+    }
+    pub fn withComptime(self: *State, t: Type, enabled: bool) Error!Type {
+        const lv = self.levels(t);
+        if (lv[0].@"comptime" == enabled) return t;
+        if (lv.len == 1) {
+            var base = lv[0];
+            base.@"comptime" = enabled;
+            return self.withLevels(t, &.{base});
+        }
+        const n = try self.a.dupe(Decor, lv);
+        n[0].@"comptime" = enabled;
+        return self.withLevels(t, n);
     }
     /// t as a part of what has c's own-level qualifiers: a member or item
     /// of something const or volatile is too, as in C
@@ -571,9 +584,9 @@ pub const State = struct {
             },
             .arr => |a| return self.reachesCt(a.elem, depth + 1),
             .@"struct" => |ms| for (ms) |m| {
-                if (m.storage) |storage| if (storage.type) |backing| {
-                    if (try self.reachesCt(backing, depth + 1)) return true;
-                };
+                if (m.storage) |storage| {
+                    if (try self.reachesCt(storage.type, depth + 1)) return true;
+                }
                 if (m.field and try self.reachesCt(m.type, depth + 1)) return true;
             },
             else => {},
@@ -584,7 +597,6 @@ pub const State = struct {
         const lv = self.levels(t);
         var r = try self.withLevels(t, lv[1..]);
         r.decorators.@"&" = false;
-        r.decorators.@"comptime" = false;
         return r;
     }
     pub fn ptrTo(self: *State, t: Type) Error!Type {
@@ -594,7 +606,6 @@ pub const State = struct {
         @memcpy(n[1..], lv);
         var r = try self.withLevels(t, n);
         r.decorators.@"&" = false;
-        r.decorators.@"comptime" = false;
         return r;
     }
     pub fn deref(t: Type) Type {
@@ -606,10 +617,10 @@ pub const State = struct {
     /// const/volatile of its own level
     pub fn unq(self: *State, t: Type) Error!Type {
         var r = deref(t);
-        r.decorators.@"comptime" = false;
         const lv = self.levels(t);
-        if (lv[0].@"const" or lv[0].@"volatile") {
+        if (lv[0].@"comptime" or lv[0].@"const" or lv[0].@"volatile") {
             const n = try self.a.dupe(Decor, lv);
+            n[0].@"comptime" = false;
             n[0].@"const" = false;
             n[0].@"volatile" = false;
             r = try self.withLevels(r, n);
@@ -617,7 +628,7 @@ pub const State = struct {
         return r;
     }
     pub fn teq(a: Type, b: Type) bool {
-        return a.raw == b.raw and a.decorators.@"comptime" == b.decorators.@"comptime" and
+        return a.raw == b.raw and
             a.decorators.@"&" == b.decorators.@"&" and a.decorators.rest == b.decorators.rest and a.decorators.decor == b.decorators.decor;
     }
     pub fn plainIs(self: *State, t: Type, raw: TypeIdx) bool {
@@ -625,16 +636,16 @@ pub const State = struct {
     }
     /// only ever known while compiling
     pub fn isCt(self: *State, t: Type) bool {
-        if (t.decorators.@"comptime") return true;
+        if (self.levels(t)[0].@"comptime") return true;
         if (t.raw.get_comptime() != null) return true;
         if (self.isPtr(t)) return false;
         // an array or struct holding what's only known while compiling is too
         if (self.entry(t)) |e| switch (e) {
             .arr => |a| return self.isCt(a.elem),
             .@"struct" => |ms| for (ms) |m| {
-                if (m.storage) |storage| if (storage.type) |backing| {
-                    if (self.isCt(backing)) return true;
-                };
+                if (m.storage) |storage| {
+                    if (self.isCt(storage.type)) return true;
+                }
                 if (m.field and self.isCt(m.type)) return true;
             },
             else => {},
@@ -646,7 +657,7 @@ pub const State = struct {
     pub fn rtType(self: *State, t: Type) Error!Type {
         var r = t;
         if (r.raw.get_comptime() != null) return r;
-        r.decorators.@"comptime" = false;
+        r = try self.withComptime(r, false);
         if (!self.isPtr(r)) if (self.entry(r)) |e| if (e == .arr) {
             const elem = try self.rtType(e.arr.elem);
             if (!teq(elem, e.arr.elem)) {
@@ -703,9 +714,9 @@ pub const State = struct {
         if (self.isPtr(t)) return .of(*anyopaque);
         if (self.pending.contains(t.raw)) return self.fail(null, "{f} isn't known yet: the function is still being lowered, so this can't use it", .{fmt.fmtT(self, t)});
         if (t.raw == .bool) return .{ .size = 1, .alignment = 1 };
-        return t.layout(&self.decors, &self.types) catch {
+        return t.layout(&self.types) catch {
             // what C has the layout of: asked for now, then again
-            if (try self.cLayout(t, 0)) if (t.layout(&self.decors, &self.types)) |l| return l else |_| {};
+            if (try self.cLayout(t, 0)) if (t.layout(&self.types)) |l| return l else |_| {};
             return self.fail(null, "{f} has no layout", .{fmt.fmtT(self, t)});
         };
     }
@@ -726,15 +737,10 @@ pub const State = struct {
             },
             .fnptr, .coroutine => {},
         }
-        if (changed) self.types.relayout(&self.decors, t.raw);
+        if (changed) self.types.relayout(t.raw);
         return changed;
     }
     pub fn size(self: *State, t: Type) Error!usize {
-        if (self.isCt(t) and t.raw.get_comptime() == null) {
-            var u = t;
-            u.decorators.@"comptime" = false;
-            return (try self.layout(u)).size;
-        }
         return (try self.layout(t)).size;
     }
     pub fn intern(self: *State, e: TypeMap.Entry) Error!TypeIdx {
@@ -756,7 +762,7 @@ pub const State = struct {
             .@"struct", .coroutine => unreachable,
         }
         if (self.interned.get(key.items)) |t| return t;
-        const t = try self.types.add(self.a, &self.decors, e);
+        const t = try self.types.add(self.a, e);
         try self.interned.put(self.a, key.items, t);
         return t;
     }
@@ -770,7 +776,7 @@ pub const State = struct {
         return self.mk(try self.intern(.{ .fnptr = ts }));
     }
 
-    pub const Field = struct { off: usize, T: Type, m: *const TypeMap.StructMember, index: usize };
+    pub const Field = struct { owner: TypeIdx, off: usize, T: Type, m: *const TypeMap.StructMember, index: usize };
     pub fn member(self: *State, t: Type, name: []const u8) Error!?Field {
         const e = self.entry(t) orelse return null;
         // C's: what it's made of is C's to say
@@ -784,7 +790,7 @@ pub const State = struct {
                 l = try self.layout(m.type);
                 off = m.offset orelse std.mem.alignForward(usize, off, l.alignment);
             }
-            if (std.mem.eql(u8, m.name, name)) return .{ .off = off, .T = m.type, .m = m, .index = k };
+            if (std.mem.eql(u8, m.name, name)) return .{ .owner = t.raw, .off = off, .T = m.type, .m = m, .index = k };
             if (counts) off += l.size;
         }
         return null;
@@ -798,12 +804,9 @@ pub const State = struct {
 
     // ------------------------------------------------------------ values
 
-    pub fn mem(self: *State, n: usize) Error![*]u8 {
-        return self.memTyped(n, 1, null);
-    }
-    /// n zeroed bytes of compile-time memory, in the page table
-    fn memTyped(self: *State, n: usize, alignment: u16, t: ?Type) Error![*]u8 {
-        var rec: Alloc = .{ .base = 0, .len = n, .seq = self.alloc_seq, .alignment = alignment, .type = t };
+    /// Zeroed compile-time storage, tracked by its original allocation type.
+    fn memTyped(self: *State, n: usize, t: Type) Error![*]u8 {
+        var rec: Alloc = .{ .base = 0, .len = n, .seq = self.alloc_seq, .type = t };
         self.alloc_seq += 1;
         const want = @max(n, 1);
         for (slot_sizes, 0..) |slot, c| {
@@ -849,8 +852,7 @@ pub const State = struct {
         return @ptrCast(@alignCast(v.loc.mem));
     }
     pub fn newMem(self: *State, t: Type) Error!Val {
-        const alignment = (try self.layout(t)).alignment;
-        const bytes = try self.memTyped(try self.size(t), alignment, deref(t));
+        const bytes = try self.memTyped(try self.size(t), deref(t));
         return .{ .T = t, .loc = .{ .mem = bytes } };
     }
     pub fn of(self: *State, t: Type, comptime X: type, x: X) Error!Val {
@@ -869,8 +871,7 @@ pub const State = struct {
     }
     /// a bool about what only exists while compiling: compile time itself
     pub fn ctBoolVal(self: *State, b: bool) Error!Val {
-        var t = self.mk(.bool);
-        t.decorators.@"comptime" = true;
+        const t = try self.withComptime(self.mk(.bool), true);
         return self.of(t, u8, @intFromBool(b));
     }
     pub fn builtinVal(self: *State, b: B) Error!Val {
@@ -891,9 +892,7 @@ pub const State = struct {
         return self.of(self.mk(.Fn), u32, id);
     }
     pub fn strType(self: *State, n: usize) Error!Type {
-        var t = try self.arrOf(n, self.mk(.uchar));
-        t.decorators.@"comptime" = true;
-        return t;
+        return self.withComptime(try self.arrOf(n, self.mk(.uchar)), true);
     }
     pub fn strVal(self: *State, s: []const u8) Error!Val {
         const v = try self.newMem(try self.strType(s.len));
@@ -1114,9 +1113,9 @@ pub const State = struct {
             },
             .arr => |a| return self.holdsPtr(a.elem),
             .@"struct" => |ms| for (ms) |m| {
-                if (m.storage) |storage| if (storage.type) |backing| {
-                    if (self.holdsPtr(backing)) return true;
-                };
+                if (m.storage) |storage| {
+                    if (self.holdsPtr(storage.type)) return true;
+                }
                 if (m.field and self.holdsPtr(m.type)) return true;
             },
             else => {},
@@ -1181,9 +1180,9 @@ pub const State = struct {
                     for (0..a.len) |k| try work.append(self.a, .{ .off = w.off + k * n, .t = a.elem });
                 },
                 .@"struct" => |ms| for (ms) |m| {
-                    if (m.storage) |storage| if (storage.type) |backing| {
-                        if (self.holdsPtr(backing)) try work.append(self.a, .{ .off = w.off + storage.offset, .t = backing });
-                    };
+                    if (m.storage) |storage| {
+                        if (self.holdsPtr(storage.type)) try work.append(self.a, .{ .off = w.off + storage.offset, .t = storage.type });
+                    }
                     if (!m.field or !self.holdsPtr(m.type)) continue;
                     const fl = (try self.member(w.t, m.name)).?;
                     try work.append(self.a, .{ .off = w.off + fl.off, .t = m.type });
@@ -1278,8 +1277,7 @@ pub const State = struct {
         const pt = try self.ptrTo(deref(ft));
         if (off == 0) return regVal(ver, try self.castReg(ver, p, pt), ft, true);
         const bp = try self.castReg(ver, p, try self.ptrTo(self.mk(.uchar)));
-        var ot = self.mk(.ulonglong);
-        ot.decorators.@"comptime" = true;
+        const ot = try self.withComptime(self.mk(.ulonglong), true);
         const o = try self.constReg(ver, ot, @intCast(off));
         const s = try self.newReg(ver, try self.ptrTo(self.mk(.uchar)));
         ver.body().addresses.define(s, ver.body().addresses.get(p).add(off));
@@ -1727,7 +1725,7 @@ pub const State = struct {
                 const T = try self.typeOf(callee, at);
                 if (T.decorators.@"&") return self.fail(at, "a reference can't be constructed", .{});
                 if (args.len != 0) return self.fail(at, "constructing a {f} takes no arguments", .{fmt.fmtT(self, T)});
-                if (!self.isPtr(T)) if (self.rt_structs.get(T.raw)) |src| if (!self.building.contains(T.raw)) {
+                if (self.constructorBody(T)) |src| {
                     // its runtime fields are made here: its block runs again
                     const sc = try self.child(src.scope, .structure);
                     sc.this = T.raw;
@@ -1735,7 +1733,7 @@ pub const State = struct {
                     f.scope = sc;
                     self.become(i, .strct, .{ .strct = try self.new(StructSt, .{ .idx = T.raw, .items = src.items, .construct = true }) });
                     return;
-                };
+                }
                 return self.finish(i, try ops.construct(self, T, at));
             },
             else => if (self.entry(t) != null and self.entry(t).? == .fnptr) {
@@ -1744,7 +1742,7 @@ pub const State = struct {
                 return;
             } else if (self.isStructT(t)) {
                 if (try self.member(t, "()")) |m| {
-                    const fv = Val{ .T = m.m.type, .loc = .{ .mem = @constCast(m.m.value) } };
+                    const fv = try ops.memberOf(self, f.cx, null, m, at);
                     if (deref(fv.T).raw != .Fn) return self.fail(at, "`()` isn't a function", .{});
                     const all = try self.a.alloc(Arg, args.len + 1);
                     all[0] = try self.recvArg(i, callee);
@@ -1796,7 +1794,7 @@ pub const State = struct {
                 if (args.len != 1) return self.fail(at, "@struct takes a block", .{});
                 const blk = args[0];
                 const items: []const Ast = if (blk == .call and isId(blk.call[0], "{}")) blk.call[1..] else &.{blk};
-                const idx = try self.types.add(self.a, &self.decors, .{ .@"struct" = &.{} });
+                const idx = try self.types.add(self.a, .{ .@"struct" = &.{} });
                 const sc = try self.child(f.scope, .structure);
                 sc.this = idx;
                 sc.own = self.ownFrom(f.cx);
@@ -1805,7 +1803,10 @@ pub const State = struct {
                 const parent = f.scope;
                 f.scope = sc;
                 self.become(i, .strct, .{ .strct = try self.new(StructSt, .{ .idx = idx, .items = items }) });
-                try self.rt_structs.put(self.a, idx, .{ .items = items, .scope = parent, .runtime = f.cx != null });
+                try self.constructors.put(self.a, idx, .{
+                    .namespace = sc,
+                    .body = if (f.cx != null) .{ .items = items, .scope = parent } else null,
+                });
             },
             .@"if" => {
                 if (args.len < 2 or args.len > 3) return self.fail(at, "@if takes a condition and one or two branches", .{});
@@ -2129,6 +2130,12 @@ pub const State = struct {
 
     // ------------------------------------------------------------ struct, file
 
+    fn constructorBody(self: *State, t: Type) ?StructConstructor.Body {
+        if (self.isPtr(t) or self.building.contains(t.raw)) return null;
+        const ctor = self.constructors.get(t.raw) orelse return null;
+        return ctor.body;
+    }
+
     pub fn stStruct(self: *State, i: usize) Error!void {
         const f = self.fr(i);
         const st = f.p.strct;
@@ -2145,7 +2152,7 @@ pub const State = struct {
         }
         const rt = try self.setMembers(st.idx, f.scope, at);
         _ = self.building.remove(st.idx);
-        if (!rt) _ = self.rt_structs.remove(st.idx);
+        if (!rt) self.constructors.getPtr(st.idx).?.body = null;
         return self.finish(i, try self.typeVal(self.mk(st.idx)));
     }
     /// A location in construction storage. Names and view types do not
@@ -2158,6 +2165,11 @@ pub const State = struct {
 
         fn same(a: StoragePlace, b: StoragePlace) bool {
             return a.memory == b.memory and a.version == b.version and a.allocation == b.allocation;
+        }
+
+        fn backingType(p: StoragePlace, self: *State) Type {
+            if (p.memory) |addr| return self.allocOf(addr).?.type;
+            return p.version.?.regs.items[p.backing()];
         }
 
         fn backing(p: StoragePlace) Reg {
@@ -2201,23 +2213,22 @@ pub const State = struct {
                 }
             };
             if (seen) continue;
-            const span: usize = if (p.memory) |addr| self.allocOf(addr).?.len else try self.size(p.version.?.regs.items[p.backing()]);
-            var alignment: usize = if (p.version) |ver| (try self.layout(ver.regs.items[p.backing()])).alignment else self.allocOf(p.memory.?).?.alignment;
+            const backing = p.backingType(self);
+            const region = try self.layout(backing);
+            var alignment: usize = region.alignment;
             for (members, places) |m, loc| if (loc) |q| {
                 if (!p.same(q)) continue;
                 const l = try self.layout(m.type);
-                if (q.offset > span or l.size > span - q.offset)
+                if (q.offset > region.size or l.size > region.size - q.offset)
                     return self.fail(null, "struct member `{s}` extends beyond its backing storage", .{m.name});
                 alignment = @max(alignment, l.alignment);
             };
             const base = std.mem.alignForward(usize, end, alignment);
-            const initial = try self.mem(span);
-            if (p.memory) |addr| @memcpy(initial[0..span], @as([*]const u8, @ptrFromInt(addr))[0..span]);
-            members[i].storage = .{ .offset = base, .size = span, .alignment = @intCast(alignment), .type = if (p.memory) |addr| self.allocOf(addr).?.type else p.version.?.regs.items[p.backing()], .value = initial };
+            members[i].storage = .{ .offset = base, .type = backing };
             for (members, places) |*m, loc| if (loc) |q| {
                 if (p.same(q)) m.offset = base + q.offset;
             };
-            end = base + span;
+            end = base + region.size;
         }
     }
 
@@ -2242,7 +2253,7 @@ pub const State = struct {
         var rt = false;
         // a block run by runtime code makes its runtime-typed members at
         // runtime, whatever they happen to be
-        const in_rt = if (self.rt_structs.get(idx)) |src| src.runtime else false;
+        const in_rt = self.constructors.get(idx).?.body != null;
         var it = scope.names.iterator();
         while (it.next()) |e| {
             const v = e.value_ptr.* orelse continue;
@@ -2251,7 +2262,7 @@ pub const State = struct {
             if (place) |p| if (!self.ownStorage(scope, p)) {
                 if (p.memory == null) return self.fail(at, "`{s}` refers to runtime storage from outside the struct's block: let makes a field of its own", .{e.key_ptr.*});
                 try places.append(self.a, null);
-                try ms.append(self.a, .{ .type = v.T, .value = v.loc.mem, .name = e.key_ptr.*, .field = false });
+                try ms.append(self.a, .{ .type = v.T, .name = e.key_ptr.*, .field = false });
                 continue;
             };
             const field = place != null;
@@ -2260,32 +2271,46 @@ pub const State = struct {
                 if (!field) return self.fail(at, "`{s}` is a runtime value: only a field can be made at runtime", .{e.key_ptr.*});
                 try self.checkRuntime(t, at);
                 rt = true;
-                try ms.append(self.a, .{ .type = t, .value = try self.mem(try self.size(t)), .name = e.key_ptr.*, .field = true });
-                continue;
             }
             if (field and t.raw == .any and !self.isPtr(t)) return self.fail(at, "a field can't be @any()", .{});
             if (field and !self.isPtr(t) and self.building.contains(t.raw)) return self.fail(at, "that struct is still being defined", .{});
-            // nothing in it: nowhere it has to be read from
-            const n = try self.size(t);
-            const bytes = try self.mem(n);
-            if (n != 0) @memcpy(bytes[0..n], v.loc.mem[0..n]);
-            try ms.append(self.a, .{ .type = t, .value = bytes, .name = e.key_ptr.*, .field = field });
+            try ms.append(self.a, .{ .type = t, .name = e.key_ptr.*, .field = field });
         }
         try self.layoutStorage(ms.items, places.items);
-        try self.types.set(self.a, &self.decors, idx, .{ .@"struct" = ms.items });
+        try self.types.set(self.a, idx, .{ .@"struct" = ms.items });
+        const defaults = try self.newMem(self.mk(idx));
+        _ = try self.initStorage(defaults, ms.items, places.items);
+        self.constructors.getPtr(idx).?.defaults = defaults;
         return rt;
     }
+
+    /// Copy whole allocations once, including bytes hidden by an interior view.
+    /// Register-backed allocations are filled by the runtime constructor.
+    fn initStorage(self: *State, dest: Val, members: []const TypeMap.StructMember, places: []const ?StoragePlace) Error!bool {
+        var runtime = false;
+        for (members, places) |m, place| {
+            const storage = m.storage orelse continue;
+            if (place.?.memory) |addr| {
+                const n = try self.size(storage.type);
+                const src: [*]const u8 = @ptrFromInt(addr);
+                @memcpy(dest.loc.mem[storage.offset..][0..n], src[0..n]);
+            } else runtime = true;
+        }
+        return runtime;
+    }
+
     /// a value of the struct from its block, run again: its fields are what
     /// the block bound them to this time
     pub fn constructed(self: *State, cx: ?*Version, idx: TypeIdx, scope: *Scope, at: ?SrcRef) Error!Val {
         const t = self.mk(idx);
-        const k = try ops.construct(self, t, at);
+        const k = try self.newMem(t);
         const ms = self.entry(t).?.@"struct";
         // The type's layout cannot depend on which construction is running.
         const current = try self.a.dupe(TypeMap.StructMember, ms);
         const places = try self.a.alloc(?StoragePlace, ms.len);
         for (ms, 0..) |m, j| {
             current[j].storage = null;
+            current[j].offset = null;
             const b = (scope.names.get(m.name) orelse null);
             places[j] = if (m.field and b != null) try self.storagePlace(b.?, m.name, at) else null;
         }
@@ -2295,31 +2320,20 @@ pub const State = struct {
                 return self.fail(at, "construction changed the struct's storage layout", .{});
             if (expected.storage) |storage| {
                 const now = actual.storage.?;
-                if (storage.offset != now.offset or storage.size != now.size or storage.alignment != now.alignment)
+                if (storage.offset != now.offset or !teq(storage.type, now.type))
                     return self.fail(at, "construction changed the struct's storage layout", .{});
             }
         }
-        var rt = false;
-        for (ms) |m| {
-            const storage = m.storage orelse continue;
-            const b = (scope.names.get(m.name) orelse continue) orelse continue;
-            const p = try self.storagePlace(b, m.name, at);
-            if (p.memory) |addr| {
-                @memcpy(k.loc.mem[storage.offset..][0..storage.size], @as([*]const u8, @ptrFromInt(addr))[0..storage.size]);
-            } else rt = true;
-        }
-        if (!rt) return k;
+        if (!try self.initStorage(k, ms, places)) return k;
         const ver = cx orelse return self.fail(at, "a runtime value can't be used while compiling", .{});
         const r = try ops.copy(self, cx, regVal(ver, try self.materialize(cx, k, at), t, false), at);
-        for (ms) |m| {
+        for (ms, places) |m, place| {
             const storage = m.storage orelse continue;
-            const b = (scope.names.get(m.name) orelse continue) orelse continue;
-            const p = try self.storagePlace(b, m.name, at);
+            const p = place.?;
             if (p.memory != null) continue;
-            const root_type = p.version.?.regs.items[p.backing()];
-            const dst = try self.subVal(cx, r, storage.offset, root_type, at);
+            const dst = try self.subVal(cx, r, storage.offset, storage.type, at);
             const address = try self.addrOf(cx, dst, at);
-            try self.emit(ver, .{ .mov = .{ .kind = cir.MOV_VP, .l = p.backing(), .r = address, .size = storage.size } });
+            try self.emit(ver, .{ .mov = .{ .kind = cir.MOV_VP, .l = p.backing(), .r = address, .size = try self.size(storage.type) } });
         }
         return r;
     }

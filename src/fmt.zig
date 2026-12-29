@@ -70,13 +70,14 @@ pub const TFmt = struct {
         const lv = s.levels(t);
         if (t.decorators.rest) try w.writeAll("..");
         if (t.decorators.@"&") try w.writeAll("&");
-        if (t.decorators.@"comptime") try w.writeAll("comptime ");
         for (lv[0 .. lv.len - 1]) |l| {
+            if (l.@"comptime") try w.writeAll("comptime ");
             if (l.@"const") try w.writeAll("const ");
             if (l.@"volatile") try w.writeAll("volatile ");
             try w.writeAll(if (l.@"*" == .restrict) "*restrict " else "*");
         }
         const base = lv[lv.len - 1];
+        if (base.@"comptime") try w.writeAll("comptime ");
         if (base.@"const") try w.writeAll("const ");
         if (base.@"volatile") try w.writeAll("volatile ");
         if (isUser(t.raw)) switch (s.types.get(t.raw)) {

@@ -272,8 +272,8 @@ const AroInfo = struct {
         const ctx = try std.fmt.allocPrint(s.a, "__typeof__((({s} *)0)->{s})", .{ opaque_name, r.name });
         const ft = try c.toType(s, r.qt, null, ctx, null);
         const m = try s.a.create(types.TypeMap.StructMember);
-        m.* = .{ .type = ft, .value = "".ptr, .name = r.name };
-        const f: State.Field = .{ .off = r.off, .T = ft, .m = m, .index = at };
+        m.* = .{ .type = ft, .name = r.name };
+        const f: State.Field = .{ .owner = t.raw, .off = r.off, .T = ft, .m = m, .index = at };
         try c.fields.put(s.a, .{ t.raw, at }, f);
         return f;
     }

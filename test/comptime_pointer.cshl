@@ -1,0 +1,23 @@
+@using @import @path "lib/meta.cshl";
+
+def KnownPointer = comptime(@ptr(ull));
+def KnownTarget = @ptr(comptime(ull));
+comptime_assert(KnownPointer != KnownTarget);
+comptime_assert(@iscomptime(KnownPointer));
+comptime_assert(@iscomptime(KnownTarget) == false);
+comptime_assert(@membertype(KnownPointer) == ull);
+comptime_assert(@membertype(KnownTarget) == comptime(ull));
+comptime_assert(@unqualified(comptime(KnownTarget)) == KnownTarget);
+comptime_assert(@membertype(@ptr(KnownPointer)) == KnownPointer);
+
+fn [argc as ii, argv as @ptr(@ptr(uc))] ii {
+  def runtime = argv as KnownTarget;
+  comptime_assert(@typeof(@at runtime) == @refT(ull));
+  let n = 5 as comptime(ull);
+  def p = @where(n);
+  comptime_assert(@typeof(p) == KnownTarget);
+  comptime_assert(@typeof(@at p) == @refT(comptime(ull)));
+  @at(p) = 6 as comptime(ull);
+  comptime_assert(n == 6);
+  0
+}

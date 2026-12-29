@@ -91,24 +91,18 @@ pub fn atPtr(self: *State, cx: ?*Version, p: Val, src: ?SrcRef) Error!Val {
     if (!self.isPtr(t)) return self.fail(src, "@at takes a pointer, not a {f}", .{fmt.fmtT(self, t)});
     var pt = try self.pointee(t);
     pt.decorators.@"&" = true;
-    switch (p.loc) {
-        .mem => {
-            const addr = readPtr(p);
-            if (addr == 0) return self.fail(src, "@at of a null pointer", .{});
-            // only compile-time memory can be read while compiling: any
-            // other address is the running program's
-            if (self.allocOf(addr) == null) {
-                if (cx == null) return self.fail(src, "@at of an address that isn't compile-time memory: what's there only exists when the program runs", .{});
-                const r = try self.materialize(cx, p, src);
-                return regVal(cx.?, r, pt, true);
-            }
+    if (p.loc == .mem) {
+        const addr = readPtr(p);
+        if (addr == 0) return self.fail(src, "@at of a null pointer", .{});
+        if (self.allocOf(addr) != null)
             return .{ .T = pt, .loc = .{ .mem = @ptrFromInt(addr) } };
-        },
-        .reg => {
-            const r = try self.materialize(cx, p, src);
-            return regVal(cx.?, r, pt, true);
-        },
+        if (cx == null) return self.fail(src, "@at of an address that isn't compile-time memory: what's there only exists when the program runs", .{});
     }
+    // Once the address is materialized, it refers to the runtime copy.
+    const rt = try self.rtType(pt);
+    try self.checkRuntime(rt, src);
+    const r = try self.materialize(cx, p, src);
+    return regVal(cx.?, r, rt, true);
 }
 
 pub fn get(self: *State, cx: ?*Version, x: Val, idx: Val, at: ?SrcRef) Error!Val {
@@ -142,7 +136,7 @@ pub fn get(self: *State, cx: ?*Version, x: Val, idx: Val, at: ?SrcRef) Error!Val
     const pe = try self.castReg(ver, p, try self.ptrTo(et));
     // a compile-time index stays one: a view at it has a fixed offset
     var it = self.mk(.ulonglong);
-    it.decorators.@"comptime" = self.isCt(idx.T);
+    it = try self.withComptime(it, self.isCt(idx.T));
     const iv = try convert(self, cx, idx, it, at);
     const ir = try self.materialize(cx, iv, at);
     const d = try self.newReg(ver, try self.ptrTo(et));
@@ -155,10 +149,14 @@ pub fn get(self: *State, cx: ?*Version, x: Val, idx: Val, at: ?SrcRef) Error!Val
 }
 
 pub fn memberOf(self: *State, cx: ?*Version, v: ?Val, m: Field, at: ?SrcRef) Error!Val {
-    const value_ = Val{ .T = m.T, .loc = .{ .mem = @constCast(m.m.value) } };
-    if (!m.m.field) return value_;
-    const x = v orelse return value_;
-    return self.subVal(cx, x, m.off, m.T, at);
+    if (m.m.field) {
+        if (v) |x| return self.subVal(cx, x, m.off, m.T, at);
+        if (self.constructors.get(m.owner)) |ctor| if (ctor.defaults) |defaults|
+            return self.subVal(null, defaults, m.off, m.T, at);
+        return self.newMem(m.T);
+    }
+    const namespace = self.constructors.get(m.owner).?.namespace;
+    return namespace.names.get(m.m.name).?.?;
 }
 
 pub fn dot(self: *State, cx: ?*Version, x: Val, name: []const u8, at: ?SrcRef) Error!Val {
@@ -196,15 +194,9 @@ pub fn construct(self: *State, t: Type, at: ?SrcRef) Error!Val {
         _ = try self.setMembers(t.raw, sc, at);
     };
     const v = try self.newMem(deref(t));
-    if (self.entry(t)) |e| if (e == .@"struct") for (e.@"struct") |m| {
-        if (!m.field) continue;
-        if (m.storage) |storage| {
-            @memcpy(v.loc.mem[storage.offset..][0..storage.size], storage.value[0..storage.size]);
-            continue;
-        }
-        if (m.offset != null) continue;
-        const f = (try self.member(t, m.name)).?;
-        @memcpy(v.loc.mem[f.off..][0..try self.size(m.type)], m.value[0..try self.size(m.type)]);
+    if (!self.isPtr(t)) if (self.constructors.get(t.raw)) |ctor| if (ctor.defaults) |defaults| {
+        const n = try self.size(t);
+        @memcpy(v.loc.mem[0..n], defaults.loc.mem[0..n]);
     };
     return v;
 }
@@ -250,7 +242,7 @@ pub fn convert(self: *State, cx: ?*Version, v: Val, T: Type, at: ?SrcRef) Error!
         if (vl.len < tl.len) return self.fail(at, "a {f} doesn't match {f}", .{ fmt.fmtT(self, vt), fmt.fmtT(self, T) });
         for (tl, 0..) |l, k| if ((l.@"const" and !vl[k].@"const") or (l.@"volatile" and !vl[k].@"volatile"))
             return self.fail(at, "a {f} doesn't match {f}", .{ fmt.fmtT(self, vt), fmt.fmtT(self, T) });
-        if (T.decorators.@"comptime" and !self.isCt(v.T))
+        if (self.levels(T)[0].@"comptime" and !self.isCt(v.T))
             return self.fail(at, "a {f} isn't compile time", .{fmt.fmtT(self, vt)});
         if (T.decorators.@"&") return placeOf(self, cx, v, at);
         return value(self, cx, v, at);
@@ -275,8 +267,8 @@ pub fn convert(self: *State, cx: ?*Version, v: Val, T: Type, at: ?SrcRef) Error!
     if (self.entry(uv)) |ea| if (self.entry(ut)) |eb| if (ea == .arr and eb == .arr and ea.arr.len == eb.arr.len) {
         var x = ea.arr.elem;
         var y = eb.arr.elem;
-        x.decorators.@"comptime" = false;
-        y.decorators.@"comptime" = false;
+        x = try self.withComptime(x, false);
+        y = try self.withComptime(y, false);
         if (teq(x, y)) return retype(self, cx, v, T, at);
     };
     const vint = uv.raw == .int and !self.isPtr(uv);
@@ -489,7 +481,7 @@ pub fn binop(self: *State, cx: ?*Version, b: B, a0: Val, b0: Val, at: ?SrcRef) E
     const yint = ty.raw == .int and !self.isPtr(ty);
     if (xint and yint) {
         const r = try bigBin(self, b, try self.bigOf(cx, x, at), try self.bigOf(cx, y, at), at);
-        return ctIf(r, r.T.raw == .bool);
+        return ctIf(self, r, r.T.raw == .bool);
     }
     // an int meets a C value: it becomes one
     if (xint and (self.isCInt(ty) or self.isFloat(ty) or self.isPtr(ty) or ty.raw == .bool)) {
@@ -512,10 +504,10 @@ pub fn binop(self: *State, cx: ?*Version, b: B, a0: Val, b0: Val, at: ?SrcRef) E
     if (now_both and (b == .@"==" or b == .@"!=") and !floats and (self.isCt(tx) or !(self.isCInt(tx) or self.isPtr(tx) or tx.raw == .bool) or !teq(tx, ty))) {
         if (!teq(tx, ty) and !(tx.raw == ty.raw and tx.raw.get_comptime() != null)) {
             if ((self.isCInt(tx) or self.isFloat(tx)) and (self.isCInt(ty) or self.isFloat(ty))) return self.fail(at, "a {f} and a {f} don't compare: convert one", .{ fmt.fmtT(self, tx), fmt.fmtT(self, ty) });
-            return ctIf(try self.boolVal(b == .@"!="), ct);
+            return ctIf(self, try self.boolVal(b == .@"!="), ct);
         }
         const eq = try eqlVal(self, x, y, tx);
-        return ctIf(try self.boolVal(if (b == .@"==") eq else !eq), ct);
+        return ctIf(self, try self.boolVal(if (b == .@"==") eq else !eq), ct);
     }
     const isBool = tx.raw == .bool and !self.isPtr(tx) and ty.raw == .bool and !self.isPtr(ty);
     const logic = b == .@"and" or b == .@"or" or b == .xor;
@@ -533,7 +525,7 @@ pub fn binop(self: *State, cx: ?*Version, b: B, a0: Val, b0: Val, at: ?SrcRef) E
     } else return self.fail(at, "{s} doesn't apply to a {f}{s}", .{ @tagName(b), fmt.fmtT(self, tx), if (now_both) "" else ": only scalars compare there" });
     if (isCmp(b) or logic) rt = self.mk(.bool);
     if (b == .@"<=>") rt = self.mk(.sint);
-    if (ct) rt.decorators.@"comptime" = true;
+    if (ct) rt = try self.withComptime(rt, true);
     if (now_both) {
         const r = try self.newMem(rt);
         if (self.isPtr(tx)) {
@@ -611,9 +603,9 @@ fn fMath(b: B, t: Type, xp: [*]const u8, yp: [*]const u8, rt: Type, out: [*]u8) 
     }
 }
 
-fn ctIf(v: Val, ct: bool) Val {
+fn ctIf(self: *State, v: Val, ct: bool) Error!Val {
     var r = v;
-    if (ct) r.T.decorators.@"comptime" = true;
+    if (ct) r.T = try self.withComptime(r.T, true);
     return r;
 }
 

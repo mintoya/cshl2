@@ -187,6 +187,7 @@ pub const BuiltinTypes = enum(u8) {
 const List = std.ArrayList;
 const SGList = @import("sglist.zig").SgList;
 pub const Decor = packed struct {
+    @"comptime": bool = false,
     @"const": bool = false,
     @"volatile": bool = false,
     // @"atomic": bool, // c11
@@ -197,9 +198,8 @@ pub const Decor = packed struct {
     } = .value,
     pub fn len(self: *const @This()) usize {
         var result: usize = 0;
-        while (@as([*]const Decor, @ptrCast(self))[result].@"*" != .value) {
+        while (@as([*]const Decor, @ptrCast(self))[result].@"*" != .value)
             result = result + 1;
-        }
         return result + 1;
     }
     pub fn toSlice(self: *const @This()) []const Decor {
@@ -218,7 +218,7 @@ test "Decor len and toSlice" {
     try std.testing.expectEqual(@as(usize, 3), d[0].toSlice().len);
     try std.testing.expect(d[1].toSlice()[0].@"volatile");
 }
-pub const DecorMap = struct {
+const DecorMap = struct {
     map: std.ArrayHashMapUnmanaged(
         []const Decor,
         DecorIdx,
@@ -251,9 +251,11 @@ pub const DecorMap = struct {
         key: []const Decor,
     ) !DecorIdx {
         std.debug.assert(key.len != 0 and key[0].len() == key.len);
+        // Zero always denotes the plain level, including in an empty TypeMap.
+        if (key.len == 1 and key[0] == Decor{}) return 0;
         if (self.map.get(key)) |v| return v;
         const new = try self.list.getContiguous(alloc, key.len);
-        const res: DecorIdx = @intCast(self.list.len - new.len);
+        const res: DecorIdx = @intCast(self.list.len - new.len + 1);
         @memcpy(new, key);
         try self.map.put(alloc, new, res);
         return res;
@@ -262,7 +264,8 @@ pub const DecorMap = struct {
         self: *const @This(),
         val: DecorIdx,
     ) []const Decor {
-        const first: *const Decor = @ptrCast(self.list.getConst(val));
+        if (val == 0) return &.{.{}};
+        const first: *const Decor = @ptrCast(self.list.getConst(val - 1));
         return first.toSlice();
     }
 };
@@ -298,22 +301,21 @@ pub const Layout = struct {
         return .{ .size = @sizeOf(t), .alignment = @alignOf(t) };
     }
 };
-pub const DecorIdx = u29;
+const DecorIdx = u30;
 pub const Type = struct {
     raw: TypeIdx,
     decorators: packed struct {
-        @"comptime": bool,
-        @"&": bool,
+        @"&": bool = false,
         /// a function's last parameter, taking the rest of the arguments
         rest: bool = false,
-        decor: DecorIdx,
-    },
+        decor: DecorIdx = 0,
+    } = .{},
 
     pub const LayoutError = error{ NoLayout, Unimplemented };
 
-    pub fn layout(self: Type, decors: *const DecorMap, types: *const TypeMap) LayoutError!Layout {
+    pub fn layout(self: Type, types: *const TypeMap) LayoutError!Layout {
         // a level after the pointee's: a pointer
-        if (decors.asSlice(self.decorators.decor).len > 1) return .of(*anyopaque);
+        if (types.levels(self).len > 1) return .of(*anyopaque);
         return switch (self.raw) {
             .void => .{ .size = 0, .alignment = 1 },
             .bool => .of(bool),
@@ -347,10 +349,8 @@ pub const TypeMap = struct {
     const Self = @This();
     pub const StructMember = struct {
         type: Type,
-        value: [*]const u8,
         name: []const u8,
-        /// a field takes space in every value, with `value` as its default;
-        /// anything else belongs to the type, and `value` is the value
+        /// A field views instance storage. Other names belong to the namespace.
         field: bool = true,
         /// Location in the instance, derived from construction storage.
         /// Null is the ordinary sequential layout used by synthetic types.
@@ -358,10 +358,7 @@ pub const TypeMap = struct {
         /// Present once per backing allocation, on its first exposed name.
         storage: ?struct {
             offset: usize,
-            size: usize,
-            alignment: u16,
-            type: ?Type,
-            value: [*]const u8,
+            type: Type,
         } = null,
     };
     pub const Entry = union(enum) {
@@ -374,6 +371,7 @@ pub const TypeMap = struct {
     };
 
     const first: u32 = @backingInt(TypeIdx.Fn) + 1;
+    decors: DecorMap = .empty,
     entries: List(struct { Entry, Type.LayoutError!Layout }) = .empty,
     pub const empty: Self = .{};
     pub fn deinit(self: *Self, alloc: std.mem.Allocator) void {
@@ -384,15 +382,25 @@ pub const TypeMap = struct {
             .arr, .coroutine => {},
         };
         self.entries.deinit(alloc);
+        self.decors.deinit(alloc);
     }
 
-    pub fn add(self: *Self, alloc: std.mem.Allocator, decors: *const DecorMap, entry: Entry) !TypeIdx {
+    pub fn levels(self: *const Self, t: Type) []const Decor {
+        return self.decors.asSlice(t.decorators.decor);
+    }
+    pub fn withLevels(self: *Self, alloc: std.mem.Allocator, t: Type, lv: []const Decor) !Type {
+        var result = t;
+        result.decorators.decor = try self.decors.getOrSet(alloc, lv);
+        return result;
+    }
+
+    pub fn add(self: *Self, alloc: std.mem.Allocator, entry: Entry) !TypeIdx {
         const idx: TypeIdx = @fromBackingInt(@intCast(first + @as(u32, @intCast(self.entries.items.len))));
         try self.entries.ensureUnusedCapacity(alloc, 1);
-        self.entries.appendAssumeCapacity(.{ try owned(alloc, entry), entryLayout(entry, decors, self) });
+        self.entries.appendAssumeCapacity(.{ try owned(alloc, entry), entryLayout(entry, self) });
         return idx;
     }
-    pub fn set(self: *Self, alloc: std.mem.Allocator, decors: *const DecorMap, idx: TypeIdx, entry: Entry) !void {
+    pub fn set(self: *Self, alloc: std.mem.Allocator, idx: TypeIdx, entry: Entry) !void {
         const i = @backingInt(idx) - first;
         const new = try owned(alloc, entry);
         switch (self.entries.items[i][0]) {
@@ -401,16 +409,16 @@ pub const TypeMap = struct {
             .@"opaque" => |name| alloc.free(name),
             .arr, .coroutine => {},
         }
-        self.entries.items[i] = .{ new, entryLayout(new, decors, self) };
+        self.entries.items[i] = .{ new, entryLayout(new, self) };
     }
     /// an opaque type's layout, as C has it
     pub fn setLayout(self: *Self, idx: TypeIdx, l: Layout) void {
         self.entries.items[@backingInt(idx) - first][1] = l;
     }
     /// the layout worked out again, now what it's made of may have one
-    pub fn relayout(self: *Self, decors: *const DecorMap, idx: TypeIdx) void {
+    pub fn relayout(self: *Self, idx: TypeIdx) void {
         const e = &self.entries.items[@backingInt(idx) - first];
-        e[1] = entryLayout(e[0], decors, self);
+        e[1] = entryLayout(e[0], self);
     }
     fn owned(alloc: std.mem.Allocator, entry: Entry) !Entry {
         return switch (entry) {
@@ -420,30 +428,31 @@ pub const TypeMap = struct {
             .arr, .coroutine => entry,
         };
     }
-    fn entryLayout(entry: Entry, decors: *const DecorMap, types: *const TypeMap) Type.LayoutError!Layout {
+    fn entryLayout(entry: Entry, types: *const TypeMap) Type.LayoutError!Layout {
         return switch (entry) {
             .fnptr => .of(*fn () callconv(.c) void),
-            .@"struct" => |members| structLayout(members, decors, types),
+            .@"struct" => |members| structLayout(members, types),
             .coroutine => |c| c.layout,
             .@"opaque" => error.NoLayout,
             .arr => |a| blk: {
-                const l = (try a.elem.layout(decors, types));
+                const l = (try a.elem.layout(types));
                 break :blk .{ .size = l.size * a.len, .alignment = l.alignment };
             },
         };
     }
-    fn structLayout(members: []const StructMember, decors: *const DecorMap, types: *const TypeMap) Type.LayoutError!Layout {
+    fn structLayout(members: []const StructMember, types: *const TypeMap) Type.LayoutError!Layout {
         var size: usize = 0;
         var alignment: u16 = 1;
         for (members) |m| {
             if (!m.field) continue;
-            const l = (try m.type.layout(decors, types));
+            const l = (try m.type.layout(types));
             const off = m.offset orelse std.mem.alignForward(usize, size, l.alignment);
             size = @max(size, off + l.size);
             alignment = @max(alignment, l.alignment);
             if (m.storage) |storage| {
-                size = @max(size, storage.offset + storage.size);
-                alignment = @max(alignment, storage.alignment);
+                const backing = try storage.type.layout(types);
+                size = @max(size, storage.offset + backing.size);
+                alignment = @max(alignment, backing.alignment);
             }
         }
         return .{ .size = std.mem.alignForward(usize, size, alignment), .alignment = alignment };
@@ -460,43 +469,49 @@ pub const TypeMap = struct {
     }
 };
 test "layout" {
-    var m = DecorMap.empty;
-    defer m.deinit(std.testing.allocator);
-    const plain = try m.getOrSet(std.testing.allocator, &.{.{}});
-    const const_ptr = try m.getOrSet(std.testing.allocator, &.{ .{ .@"const" = true, .@"*" = .default }, .{} });
-
     var t = TypeMap.empty;
     defer t.deinit(std.testing.allocator);
 
-    const int: Type = .{ .raw = .sint, .decorators = .{ .@"comptime" = false, .@"&" = false, .decor = @intCast(plain) } };
-    try std.testing.expectEqual(@sizeOf(c_int), (try int.layout(&m, &t)).size);
-    const ptr: Type = .{ .raw = .sint, .decorators = .{ .@"comptime" = false, .@"&" = false, .decor = @intCast(const_ptr) } };
-    try std.testing.expectEqual(@sizeOf(*anyopaque), (try ptr.layout(&m, &t)).size);
+    const int: Type = .{ .raw = .sint };
+    try std.testing.expectEqual(@sizeOf(c_int), (try int.layout(&t)).size);
+    const ptr = try t.withLevels(std.testing.allocator, int, &.{ .{ .@"const" = true, .@"*" = .default }, .{} });
+    try std.testing.expectEqual(@sizeOf(*anyopaque), (try ptr.layout(&t)).size);
 
-    const char: Type = .{ .raw = .schar, .decorators = .{ .@"comptime" = false, .@"&" = false, .decor = @intCast(plain) } };
-    var known_int = int;
-    known_int.decorators.@"comptime" = true;
+    const char: Type = .{ .raw = .schar };
+    const known_int = try t.withLevels(std.testing.allocator, int, &.{.{ .@"comptime" = true }});
 
     // a function is the compiler's representation of one; a function pointer is an address
-    const p = try t.add(std.testing.allocator, &m, .{ .fnptr = &.{ int, int } });
-    const fnptr: Type = .{ .raw = p, .decorators = .{ .@"comptime" = false, .@"&" = false, .decor = @intCast(plain) } };
-    try std.testing.expectEqual(@sizeOf(*const fn () callconv(.c) void), (try fnptr.layout(&m, &t)).size);
+    const p = try t.add(std.testing.allocator, .{ .fnptr = &.{ int, int } });
+    const fnptr: Type = .{ .raw = p };
+    try std.testing.expectEqual(@sizeOf(*const fn () callconv(.c) void), (try fnptr.layout(&t)).size);
     try std.testing.expect(t.get(p) == .fnptr);
 
     // { char; int; comptime int; fn pointer }: the comptime member takes space
     // in each value too (a struct holding one is only known while compiling)
-    const bytes: [8]u8 = @splat(0);
-    const s = try t.add(std.testing.allocator, &m, .{ .@"struct" = &.{
-        .{ .type = char, .value = &bytes, .name = "c" },
-        .{ .type = int, .value = &bytes, .name = "i" },
-        .{ .type = known_int, .value = &bytes, .name = "n" },
-        .{ .type = fnptr, .value = &bytes, .name = "f" },
+    const s = try t.add(std.testing.allocator, .{ .@"struct" = &.{
+        .{ .type = char, .name = "c" },
+        .{ .type = int, .name = "i" },
+        .{ .type = known_int, .name = "n" },
+        .{ .type = fnptr, .name = "f" },
     } });
-    const st: Type = .{ .raw = s, .decorators = .{ .@"comptime" = false, .@"&" = false, .decor = @intCast(plain) } };
+    const st: Type = .{ .raw = s };
     const Expected = extern struct { c: i8, i: c_int, n: c_int, f: *const fn () callconv(.c) void };
-    const l = (try st.layout(&m, &t));
+    const l = (try st.layout(&t));
     try std.testing.expectEqual(@sizeOf(Expected), l.size);
     try std.testing.expectEqual(@alignOf(Expected), l.alignment);
 }
 
-pub const Value = struct { T: Type, mem: [*]u8 };
+test "a type map owns the levels used for cached layouts" {
+    var map = TypeMap.empty;
+    const a = std.testing.allocator;
+    defer map.deinit(a);
+    const byte: Type = .{ .raw = .uchar };
+    const ptr = try map.withLevels(a, byte, &.{ .{ .@"*" = .default }, .{ .@"comptime" = true } });
+    const arr = try map.add(a, .{ .arr = .{ .len = 2, .elem = ptr } });
+    try std.testing.expectEqual(2 * @sizeOf(*anyopaque), (try map.cachedLayout(arr)).size);
+    try std.testing.expect(map.levels(ptr)[1].@"comptime");
+    try std.testing.expectEqual(byte, try map.withLevels(a, ptr, &.{.{}}));
+    try map.set(a, arr, .{ .arr = .{ .len = 2, .elem = byte } });
+    map.relayout(arr);
+    try std.testing.expectEqual(2, (try map.cachedLayout(arr)).size);
+}

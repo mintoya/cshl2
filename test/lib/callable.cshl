@@ -11,18 +11,6 @@ def bitcast =~ fn (t as type) any ~ fn (a as any) t {
   @at((@where(a) as @ptr@arr[@sizeof(t),uc]) as @ptr(t))
 };
 
-def apply_n =~ fn [fun as any,a as @volatile(ast)] ast {
-  let n = 0;
-  let items = '[[]];
-  @loop if n<@len(a) {
-    def this_should_be_a_volatile_ast = @get[a,n];
-    items = '[[..`Ast.rest(items),`fun(n,this_should_be_a_volatile_ast)]];
-    n = n + 1;
-    @repeat();
-  };
-  Ast.rest(items)
-};
-//@log apply_n(fn [n as int,c as @volatile(ast)] ast '(`c + `n),'([1,2,3,4,5]));
 def parameter_names =~ fn [sig as any] @volatile(ast) {
   if @len(sig) < 1 @compileerror("at least one type in a signature");
   let names = '[[]];
@@ -37,9 +25,8 @@ def parameter_names =~ fn [sig as any] @volatile(ast) {
 
 def sig_fnptr =~ fn [sigarr as any] type {
   def names = parameter_names(sigarr);
-  def bindings = apply_n(fn (n as int,name as @volatile(ast)) any
-      '@bind(`name,@get[sigarr,`n])
-  ,names);
+  def bindings = Ast.apply_n(names, fn (n as int,name as @volatile(ast)) any
+      '@bind(`name,@get[sigarr,`n]));
   @unfold ` '[[..`bindings]];
   `'@fnptr[[..`names],@get[sigarr,@len(sigarr)-1]]
 };
@@ -49,8 +36,8 @@ def sig_fnptr =~ fn [sigarr as any] type {
 // distinct addresses, so neither binding nor invoking the adapter is cached.
 def comptime_callable =~ fn [sig as any] type {
   def names = parameter_names(sig);
-  def params = apply_n(fn [i as int, a as @volatile(ast)] ast
-    '(`a as @get[sig, `i]), names);
+  def params = Ast.apply_n(names, fn [i as int, a as @volatile(ast)] ast
+    '(`a as @get[sig, `i]));
   def R = @get[sig, @len(sig) - 1];
   def result = @volatile(@struct{
     def signature = sig;
@@ -83,9 +70,9 @@ def callable =~ fn (sig as any) type {
       concat(array(type,@ptr(void)),sig);
     ` ' def `@id"()" =~ fn [
       self as @this(), 
-      ..`apply_n(fn [i as int, a as @volatile(ast)] ast {
+      ..`Ast.apply_n(names, fn [i as int, a as @volatile(ast)] ast {
         '(\`a as @get[sig,\`i])
-      }, names)
+      })
     ] @get[sig,@len(sig)-1] 
       self.call(self.ud, ..`@apply(fn [a as ast] ast '(\`a) , names));
   };
@@ -95,12 +82,11 @@ def callable =~ fn (sig as any) type {
         let r = result();
         r.call = (
           ` ' fn [_ as @ptr(void),
-            ..`apply_n(fn [i as int,a as @volatile(ast)] ast {
+            ..`Ast.apply_n(names, fn [i as int,a as @volatile(ast)] ast {
               '(\`a as @get[sig,\`i])
-            }, names)
-          ] @get[sig,@len(sig)-1] in(..`apply_n(fn [n as int,a as @volatile(ast)] ast 
-              '(\`a as @get[sig,\`n])
-            , names))
+            })
+          ] @get[sig,@len(sig)-1] in(..`Ast.apply_n(names, fn [n as int,a as @volatile(ast)] ast
+              '(\`a as @get[sig,\`n])))
         ) as @typeof(r.call);
         r
       }),
@@ -109,13 +95,12 @@ def callable =~ fn (sig as any) type {
         r.ud =~ bitcast(@ptr(void)) in;
         r.call = (
           ` ' fn [_ as @ptr(void),
-            ..`apply_n(fn [i as int,a as @volatile(ast)] ast {
+            ..`Ast.apply_n(names, fn [i as int,a as @volatile(ast)] ast {
               '(\`a as @get[sig,\`i])
-            }, names)
+            })
           ] @get[sig,@len(sig)-1] (bitcast(sig_fnptr(sig))_)(
-            ..`apply_n(fn [n as int,a as @volatile(ast)] ast 
-              '(\`a as @get[sig,\`n])
-            , names))
+            ..`Ast.apply_n(names, fn [n as int,a as @volatile(ast)] ast
+              '(\`a as @get[sig,\`n])))
         ) as @typeof(r.call);
         r
       }),
@@ -124,13 +109,12 @@ def callable =~ fn (sig as any) type {
         r.ud =~ bitcast(@ptr(void)) @where in;
         r.call = (
           ` ' fn [_ as @ptr(void),
-            ..`apply_n(fn [i as int,a as @volatile(ast)] ast {
+            ..`Ast.apply_n(names, fn [i as int,a as @volatile(ast)] ast {
               '(\`a as @get[sig,\`i])
-            }, names)
+            })
           ] @get[sig,@len(sig)-1] (@at _ as @ptr(@typeof(in)))(
-            ..`apply_n(fn [n as int,a as @volatile(ast)] ast 
-              '(\`a as @get[sig,\`n])
-            , names))
+            ..`Ast.apply_n(names, fn [n as int,a as @volatile(ast)] ast
+              '(\`a as @get[sig,\`n])))
         ) as @typeof(r.call);
         r
 

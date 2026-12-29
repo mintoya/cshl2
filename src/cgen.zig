@@ -53,7 +53,6 @@ const Gen = struct {
     fn key(t: Type) u64 {
         var x = t;
         x.decorators.@"&" = false;
-        x.decorators.@"comptime" = false;
         return @as(u64, @backingInt(x.raw)) << 32 | @as(u32, @bitCast(x.decorators));
     }
 
@@ -67,7 +66,7 @@ const Gen = struct {
         const s = g.s;
         var t = t0;
         t.decorators.@"&" = false;
-        t.decorators.@"comptime" = false;
+        t = try s.withComptime(t, false);
         if (g.names.get(key(t))) |n| return n;
         const a = s.a;
         const lv = s.levels(t);
@@ -94,9 +93,7 @@ const Gen = struct {
             switch (s.types.get(t.raw)) {
                 .@"opaque" => |n| name = try std.fmt.allocPrint(a, "{s}{s}", .{ quals, n }),
                 .arr => |x| {
-                    var e = x.elem;
-                    e.decorators.@"comptime" = false;
-                    const en = try g.ctype(e);
+                    const en = try g.ctype(x.elem);
                     const id = g.n;
                     g.n += 1;
                     try g.decls.writer.print("typedef struct {{ {s} v[{d}]; }} t{d};\n", .{ en, x.len, id });
@@ -163,8 +160,8 @@ const Gen = struct {
                         for (ms, 0..) |m, k| {
                             if (!m.field or s.isCt(m.type)) continue;
                             if ((try s.size(m.type)) != 0) try views.print(a, " {s} f{d};", .{ try g.ctype(m.type), k });
-                            if (m.storage) |st| if (st.type) |bt| if (!s.isCt(bt) and (try s.size(bt)) != 0)
-                                try views.print(a, " {s} s{d};", .{ try g.ctype(bt), k });
+                            if (m.storage) |st| if (!s.isCt(st.type) and (try s.size(st.type)) != 0)
+                                try views.print(a, " {s} s{d};", .{ try g.ctype(st.type), k });
                         }
                         try g.decls.writer.print("struct {s} {{ union {{ unsigned char storage[{d}];{s} }} u; }};\n", .{ bare, storage_layout.size, views.items });
                         return name;

@@ -245,7 +245,7 @@ pub fn stCall(self: *State, i: usize) Error!void {
             if (func.coroutine) {
                 if (st.program or st.sig != null)
                     return self.fail(at, "a coroutine constructor cannot serve as an ordinary function pointer or entry point", .{});
-                if (R.decorators.@"&" or (self.isCt(R) and (R.raw != .any or R.decorators.@"comptime")))
+                if (R.decorators.@"&" or (self.isCt(R) and (R.raw != .any or self.levels(R)[0].@"comptime")))
                     return self.fail(at, "a coroutine needs a runtime result type or any", .{});
             }
             if (st.program) {
@@ -275,7 +275,7 @@ pub fn stCall(self: *State, i: usize) Error!void {
             // like any other, whose result type is worked out by lowering it.
             // comptime(any) isn't inferred: it runs while compiling, as any
             // other compile-time result does
-            const infer = ret_raw == .any and !self.isPtr(R) and !R.decorators.@"comptime";
+            const infer = ret_raw == .any and !self.isPtr(R) and !self.levels(R)[0].@"comptime";
             if (infer and !func.coroutine and st.ccx == null) {
                 st.mode = .inl;
                 st.callee.ret = null;
@@ -294,7 +294,7 @@ pub fn stCall(self: *State, i: usize) Error!void {
                 // doesn't matter
                 if (st.ccx != null) if (st.runtime_arg) |ra|
                     return self.fail(ra, "this is a runtime value, and the function it's given to runs while compiling", .{});
-                const vol = self.levels(R)[0].@"volatile" or (ret_raw == .void and !R.decorators.@"comptime");
+                const vol = self.levels(R)[0].@"volatile" or (ret_raw == .void and !self.levels(R)[0].@"comptime");
                 if (!vol) {
                     // the result type made it run while compiling, so every
                     // argument is known and the body reads it: each one is in
@@ -349,7 +349,7 @@ pub fn stCall(self: *State, i: usize) Error!void {
             var RV = R;
             var ph: ?TypeIdx = null;
             if (infer) {
-                const idx = try self.types.add(self.a, &self.decors, .{ .@"struct" = &.{} });
+                const idx = try self.types.add(self.a, .{ .@"struct" = &.{} });
                 ph = idx;
                 RV = self.mk(idx);
                 RV.decorators.@"&" = R.decorators.@"&";
@@ -418,7 +418,7 @@ pub fn stCall(self: *State, i: usize) Error!void {
                     var R = st.R;
                     if (deref(R).raw == .any and !self.isPtr(R)) {
                         R = deref(v.T);
-                        if (!self.isCt(R)) R.decorators.@"comptime" = true;
+                        if (!self.isCt(R)) R = try self.withComptime(R, true);
                     }
                     const r = try ops.convert(self, null, v, R, at);
                     if (st.key.len != 0 or !self.levels(st.R)[0].@"volatile") {
@@ -694,7 +694,7 @@ pub fn programFn(self: *State, v: Val) Error!Val {
     const callable = t.raw != .Fn;
     const fv: Val = if (callable) blk: {
         const m = (try self.member(t, "()")).?;
-        break :blk .{ .T = m.m.type, .loc = .{ .mem = @constCast(m.m.value) } };
+        break :blk try ops.memberOf(self, null, null, m, null);
     } else v;
     const func = self.functions.items[rd(u32, fv).*];
     const at = func.loc;

@@ -75,7 +75,7 @@ pub fn make(s: *State, v: *Version) lower.Error!void {
         layout.alignment = @max(layout.alignment, l.alignment);
     }
     layout.size = std.mem.alignForward(usize, layout.size, layout.alignment);
-    const T = s.mk(try s.types.add(s.a, &s.decors, .{ .coroutine = .{ .version = v.id, .layout = layout } }));
+    const T = s.mk(try s.types.add(s.a, .{ .coroutine = .{ .version = v.id, .layout = layout } }));
     const args = try s.a.alloc(Type, 1);
     args[0] = try s.ptrTo(T);
     var ref = T;
