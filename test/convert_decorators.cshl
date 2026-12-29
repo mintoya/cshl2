@@ -1,17 +1,17 @@
 @using @import @path "lib/meta.cshl";
-def A = struct{ let n = ii(); };
-def B = struct{ let n = ii(); };
-Convert[A] = struct{
+def A =~ structure [] { let n = ii(); };
+def B =~ structure [] { let n = ii(); };
+Convert[A] = (structure [] {
   def to =~ conversions [
     conversion(B, fn [a as A] B { let b = B(); b.n = a.n + 1; b }),
   ];
-};
-Convert[B] = struct{
+});
+Convert[B] = (structure [] {
   def from =~ conversions [
     conversion(@const(A), fn [a as @const(A)] B { let b = B(); b.n = a.n + 2; b }),
     conversion(ii, fn [n as ii] B { let b = B(); b.n = n; b }),
   ];
-};
+});
 comptime_assert(converts(@const(A), @volatile(B)));
 comptime_assert(converts(@refT(A), B));
 comptime_assert(converts(@comptime(ii), B));

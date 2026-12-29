@@ -9,7 +9,7 @@
 def bitT =~ fn 
   [T as type,width as comptime(uc)]
   type {
-  def P = struct{
+  def P =~ structure [] {
     def width  = width;
     let offset = uc();
     let ptr    = @ptr(T)();
@@ -41,19 +41,19 @@ def bitT =~ fn
       value
     };
   };
-  def R = struct{
+  def R =~ structure [] {
     let ptr = P();
     def Self = @this();
     def read =~ fn [self as Self] T self.ptr:read();
   };
-  Assign[R] = struct{
+  Assign[R] = (structure [] {
     def assign =~ fn [self as ast, value as ast] inline 
       '((`self).ptr:write(`value));
-  };
-  P |> struct{
+  });
+  P |> (structure [] {
     def ptr = _;
     def ref = R;
-  }
+  })
 };
 
 // the ref to where a bitT pointer points
@@ -64,14 +64,14 @@ def bitRef =~ fn [p as any] any {
 };
 
 def ars =~ fn [N as int] any ~ fn [T as type] type {
-  def rT =  struct{
+  def rT =  (structure [] {
     let data = @arr[N,T]();
     def item = T;
     def len = N;
     def get =~ fn [self as @this(),idx as ull] @refT(T) 
       @get[self.data,idx];
-  };
-  // Iterable[rT] = struct{
+  });
+  // Iterable[rT] = structure [] {
   //   def next =~ fn [self as rT] ?T {
   //   };
   // };
@@ -87,7 +87,7 @@ def bitsCt =~ fn [n as any, l as any, t as any] type {
     range(0 as ull, @len[n])
     |> lfold(_,0,in[widths](curr) in[curr,widths](new) curr + @get[widths, new])
   ;
-  def S = struct{
+  def S =~ structure [] {
     let _data =~ ars(( total +7)/8)uc|();
     def types = types;
     def widths = widths;
@@ -125,9 +125,9 @@ def bitsCt =~ fn [n as any, l as any, t as any] type {
     };
   };
   // x.name for a name in names: the ref to its bits, so x.name = v writes
-  Dot[S] = struct{
+  Dot[S] = (structure [] {
     def dot =~ fn [self as ast, name as ast] inline '(bitRef((`self):get(`name)));
-  };
+  });
   S
 };
 def bits =~ fn [i as ast] inline {

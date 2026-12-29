@@ -3,11 +3,11 @@
 @using @import @path "test/lib/errors.cshl";
 @using @import @path "test/lib/iter.cshl";
 
-def ioErrors = @struct{
+def ioErrors = @structure[[], {
   def io = Error"IOerror";
   def open = Error"IOopen";
   def close = Error"IOclose";
-};
+}];
 
 @cinclude "stdio.h";
 @cinclude "stdlib.h";
@@ -32,11 +32,11 @@ def fwrite =~ fn [file as FILEPTR,buffer as slice(uc)] !ull {
     (!ull).of n,
     (!ull).of ioErrors.io as err_t)
 };
-def filemodes =~ @struct {
-  def append  = (@struct{})();
-  def read    = (@struct{})();
-  def write   = (@struct{})();
-};
+def filemodes =~ @structure[[], {
+  def append  = (@structure[[], {}])();
+  def read    = (@structure[[], {}])();
+  def write   = (@structure[[], {}])();
+}];
 def filemode = 
   typeof(filemodes.append) or
   typeof(filemodes.read) or
@@ -96,20 +96,20 @@ def carry =~ fn [a as ast] inline {
   }
 };
 
-def io = @struct{
-  def WriterV = @struct{
+def io = @structure[[], {
+  def WriterV = @structure[[], {
     let f = @fnptr[
       [@ptr(@this()),slice(const uc),/*flush*/bool],
       !void
     ]();
-  };
-  def ReaderV = @struct{
+  }];
+  def ReaderV = @structure[[], {
     let f = @fnptr[
       [@ptr(@this()),slice(uc),/*flush*/bool],
       !ull
     ]();
-  };
-  def writer = @struct{
+  }];
+  def writer = @structure[[], {
     let v = @ptr(WriterV)();
     def Self = @this();
     // The returned slice can point into msg, so borrow the caller’s storage.
@@ -125,8 +125,8 @@ def io = @struct{
     def flush =~ fn [self as Self] !void {
       (@at self.v).f(self.v,slice(const uc)(),true)
     };
-  };
-  def reader = @struct{
+  }];
+  def reader = @structure[[], {
     let v = @ptr(ReaderV)();
     def Self = @this();
     def read =~ fn [self as Self, buff as @refT(slice uc)] !void tries(void){
@@ -138,13 +138,13 @@ def io = @struct{
     // def flush =~ fn [self as Self] !void {
     // };
     // reads into buf over and over: each item is what one read gave
-    def iterator = @struct{
+    def iterator = @structure[[], {
       def item = slice(uc);
       let err = (err_t or void).of{};
       let buf = slice(uc)();
       let v = @ptr(ReaderV)();
-    };
-    Iterable[iterator] = @struct{
+    }];
+    Iterable[iterator] = @structure[[], {
       def next =~ fn [self as @refT(iterator)] ?slice(uc) {
         def r = (@at self.v).f(self.v,self.buf,false);
         if r:is(err_t) ({
@@ -154,22 +154,22 @@ def io = @struct{
             null, self.buf:sub(0,r:get(ull)))
         )
       };
-    };
+    }];
     def iterate =~ fn [self as Self, buf as slice(uc)] iterator {
       let res = iterator();
       res.buf = buf;
       res.v = self.v;
       res
     };
-  };
-};
+  }];
+}];
 
-def file = @struct{
+def file = @structure[[], {
   def stdout =~ fn [] FILEPTR ~ @c(FILEPTR, "stdout");
   def stdin  =~ fn [] FILEPTR ~ @c(FILEPTR, "stdin");
   def stderr =~ fn [] FILEPTR ~ @c(FILEPTR, "stderr");
   // a WriterV over a FILE: base first, so f's pointer is the whole thing
-  def Writer = @struct{
+  def Writer = @structure[[], {
     let base = io.WriterV();
     let file = FILEPTR();
     def Self = @this();
@@ -193,9 +193,9 @@ def file = @struct{
     };
     def writer =~ fn [self as @refT(Self)] W 
       cons(W) [v = @where(self.base),];
-  };
+  }];
   // a ReaderV over a FILE: f gives how many bytes it read, 0 at the end
-  def Reader = @struct{
+  def Reader = @structure[[], {
     let base = io.ReaderV();
     let file = FILEPTR();
     def Self = @this();
@@ -211,10 +211,10 @@ def file = @struct{
     def reader =~ fn [self as @refT(Self)] R cons(R) [
       v = @where(self.base)
     ];
-  };
-};
+  }];
+}];
 
-@struct {
+@structure[[], {
   def carry = carry;
   def io = io;
   def file = file;
@@ -226,4 +226,4 @@ def file = @struct{
   def fclose = fclose;
   def FILEPTR = FILEPTR;
   def cchar = cchar;
-}
+}]

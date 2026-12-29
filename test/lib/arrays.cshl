@@ -83,9 +83,9 @@ def fill =~ fn [T as type, n as int, value as T] @arr[n,T] {
   out
 };
 
-@struct{
+@structure[[], {
   def array = array;
   def concat = concat;
   def generate = generate;
   def fill = fill;
-}
+}]

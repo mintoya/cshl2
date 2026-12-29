@@ -1,8 +1,8 @@
 @using @import @path "lib/meta.cshl";
 
-def Source = struct{ let n = ii(); };
-def Borrow = struct{ let p = @ptr(Source)(); };
-Convert[Borrow] = struct{
+def Source =~ structure [] { let n = ii(); };
+def Borrow =~ structure [] { let p = @ptr(Source)(); };
+Convert[Borrow] = (structure [] {
   def from =~ conversions [
     conversion(any, fn [value as @refT(any)] Borrow {
       let b = Borrow();
@@ -10,7 +10,7 @@ Convert[Borrow] = struct{
       b
     }),
   ];
-};
+});
 def take =~ fn [b as Borrow] Borrow b;
 fn [] ii {
   let s = Source();

@@ -3,10 +3,10 @@
 @using @import @path "lib/fn.cshl";
 @using @import @path "lib/types.cshl";
 @using @import @path "lib/traits.cshl";
-trait Equality =~ fn [T as any] type @struct{
-  def requires =~ @struct{ def eq =~ signature~(T,T)bool; };
-  def provides =~ @struct{};
-};
-Equality[bool] = @struct{ def eq =~ fn [a as bool, b as bool] bool a == b; };
-Equality[bool] = @struct{ def eq =~ fn [a as bool, b as bool] bool a != b; };
+trait Equality =~ fn [T as any] type @structure[[], {
+  def requires =~ @structure[[], { def eq =~ signature~(T,T)bool; }];
+  def provides =~ @structure[[], {}];
+}];
+Equality[bool] = @structure[[], { def eq =~ fn [a as bool, b as bool] bool a == b; }];
+Equality[bool] = @structure[[], { def eq =~ fn [a as bool, b as bool] bool a != b; }];
 1 == 1

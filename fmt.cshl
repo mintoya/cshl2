@@ -10,7 +10,7 @@ def Ast =~ @import @path "test/lib/ast.cshl";
 @using @import @path "test/lib/alloc.cshl";
 
 // Both writers accept the same messages. Copies share the destination.
-def TextWriter = struct{
+def TextWriter =~ structure [] {
   let dest = @ptr(list(uc))();
   def write =~ fn [self as @this(), msg as any] !void {
     def bytes = io.writer.toslice(msg);
@@ -21,14 +21,14 @@ def TextWriter = struct{
   };
 };
 
-trait Format = ~fn [T as type] type ~struct{
-  def requires = struct{
+trait Format = ~fn [T as type] type ~(structure [] {
+  def requires =~ structure [] {
     def fmt =~signature~(T,io.writer)~!void; // 
   };
-  def provides = struct{};
-};
+  def provides =~ structure [] {};
+});
 
-Format[int] = struct{
+Format[int] = (structure [] {
   def int_text =~ fn [n as int] comptime(any) {
     let m =~ if n < 0 (0 - n, n);
     let len =~ if n<0 (2,1);
@@ -48,12 +48,12 @@ Format[int] = struct{
   def fmt =~ fn [i as int,io as any] !void
     tries(void){try io:write(int_text(i));};
   undef int_text;
-};
-Format[bool] = struct{
+});
+Format[bool] = (structure [] {
   def fmt =~ fn [self as bool, io as any] !void
     io:write if (self) ("true ", "false");
-};
-Format[ull] = struct{
+});
+Format[ull] = (structure [] {
   def fmt =~ fn [i as ull,io as any] !void tries(void){
     let s =~ slice(uc).array @where @arr[20,uc]();
     let k = 20 as ull;
@@ -66,8 +66,8 @@ Format[ull] = struct{
     };
     try io:write(s:sub(k, 20 as ull));
   };
-};
-Format[ill] = struct{
+});
+Format[ill] = (structure [] {
   def fmt =~ fn [i as ill,io as any] !void tries(void){
     if i < (0 as ill) ({
       try io:write("-");
@@ -75,15 +75,15 @@ Format[ill] = struct{
     },i as ull)
     |> Format[ull].fmt(_, io)
   };
-};
-Format[ii] = struct{
+});
+Format[ii] = (structure [] {
   def fmt =~ fn [i as ii,io as any] !void
     Format[ill].fmt(i as ill, io);
-};
-Format[ui] = struct{
+});
+Format[ui] = (structure [] {
   def fmt =~ fn [i as ui,io as any] !void
     tries(void) try Format[ull].fmt(i as ull, io);
-};
+});
 
 def do_ct =~ fn [body as ast] inline '((fn [] comptime(any) `body)());
 def format_code =~ fn [format as any, text as astval] ast {
@@ -176,7 +176,7 @@ def fmt_vars =~ fn [rest as ast] inline {
         let \`v = \`a));
     def pick =~ fn [c as comptime(bool), t as ast, f as ast] inline @if[c, t, f];
     ..`Ast.rest(binds);
-    let `r = (@struct{ ..`Ast.rest(fields) })();
+    let `r = (@structure[[], { ..`Ast.rest(fields) }])();
     ..`Ast.rest(sets);
     `r as @unqualified(@typeof(`r))
   }
@@ -197,7 +197,7 @@ def fmt_render =~ fn [format as any, rest as any] comptime(any) {
 def fmt_ct =~ fn [format as ast, rest as @var(ast)] inline
   '((fn [] comptime(any) fmt_render(`format, fmt_vars(`rest)))());
 
-struct{
+(structure [] {
   def do_ct = do_ct;
   def fmt_rt = fmt_rt;
   def fmt_vars = fmt_vars;
@@ -208,4 +208,4 @@ struct{
   @using @import @path "io.cshl";
   @using @import @path "test/lib/traits.cshl";
   @using @import @path "test/lib/slice.cshl";
-}
+})

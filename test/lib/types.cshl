@@ -1,7 +1,7 @@
 @using @import @path "bind.cshl";
 
 def type  = @type();
-@struct{
+@structure[[], {
   def type  = type;
   def vtype = @volatile@type();
 
@@ -28,4 +28,4 @@ def type  = @type();
   def inline= @inlineast() as type;
   def astval= @volatile@ast() as type;
   def bool  = @bool()      as type;
-}
+}]

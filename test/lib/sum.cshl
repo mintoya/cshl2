@@ -26,7 +26,7 @@ def sum =~ fn [M as any] type {
     @repeat()
   }];
   def cells = (size + @sizeof(A) - 1) / @sizeof(A);
-  @struct{
+  @structure[[], {
     def Members = M;
     def Self = @this();
     // which member it holds: its place in Members
@@ -61,7 +61,7 @@ def sum =~ fn [M as any] type {
       @at((@where self.data) as @ptr(T))
     };
     undef index;
-  }
+  }]
 };
 
 def is_sum =~ fn [t as type] cbool
@@ -115,14 +115,14 @@ def sum_or =~ fn [a as type, b as type] type {
   @if[m == 1, @get[uniq, 0], sum(uniq)]
 };
 
-def null_t = @struct{};
+def null_t = @structure[[], {}];
 def null = null_t();
-def err_t = @struct{
+def err_t = @structure[[], {
   let val = ull();
   def is =~ fn [self as @this(), T as type] any ~ T == @this();
   def get =~ fn [self as @this(), T as type] any
     @if[T == @this(), self, @compileerror("that type isn't one of this sum's")];
-};
+}];
 def err = err_t;
 
 def has =~ fn [m as any, t as type] cbool {
@@ -189,7 +189,7 @@ def ! =~ fn [T as type] type ~ sum_or(T, err_t);
 def sum_or_bool =~ fn [a as any, b as any] any
   @if[(@typeof(a) == type) and (@typeof(b) == type), sum_or(a, b), @or(a, b)];
 
-@struct{
+@structure[[], {
   // or is an operator after a name: bound by its name, as an ast
   `'@bind[`@id("or"), sum_or_bool];
   def ? = ?;
@@ -205,4 +205,4 @@ def sum_or_bool =~ fn [a as any, b as any] any
   def narrow = narrow;
   def into = into;
   def goes_into = goes_into;
-}
+}]

@@ -5,7 +5,7 @@
 @using @import @path "meta.cshl";
 @using @import @path "slice.cshl";
 
-def list =~ fn [T as type] type @struct{
+def list =~ fn [T as type] type @structure[[], {
   def item = T;
   let items = slice(T)();
   let len = ull();
@@ -56,8 +56,8 @@ def list =~ fn [T as type] type @struct{
     a:dealloc(self.items);
     self.len = 0 as ull;
   };
-};
+}];
 
-@struct{
+@structure[[], {
   def list = list;
-}
+}]

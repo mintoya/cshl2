@@ -4,7 +4,7 @@
 @using @import @path "iter.cshl";
 def sentinel =~ fn (v as comptime(any)) type {
   def T = @unqualified(@typeof(v));
-  def r = @struct{
+  def r = @structure[[], {
     let p = @ptr(const T)();
     def Sentinel = v;
     def item = T;
@@ -15,8 +15,8 @@ def sentinel =~ fn (v as comptime(any)) type {
         (@compileerror("sentinel doesnt end with sentinel"));
      cons(@this()) [p = @where(a)]
     };
-  };
-  Convert[r] = @struct{
+  }];
+  Convert[r] = @structure[[], {
     def to =~ conversions [
       conversion(slice(T), un[p] cons(slice(T)) [
         ptr = p.p,
@@ -33,8 +33,8 @@ def sentinel =~ fn (v as comptime(any)) type {
       conversion(@ptr(T), un[p]
         cons(r) [p = p]),
     ];
-  };
-  Iterable[r] = @struct{
+  }];
+  Iterable[r] = @structure[[], {
     def next =~ fn [self as @refT(r)] ?T {
       let arr =~ self.p as @ptr(@arr[0,T]);
       ifas(?T) @get[@at arr,0] == r.Sentinel 
@@ -44,15 +44,15 @@ def sentinel =~ fn (v as comptime(any)) type {
           r
         })
     };
-  };
-  Equality[r] = @struct{
+  }];
+  Equality[r] = @structure[[], {
     def eq =~ fn [self as r, other as r] bool
       self.p == other.p;
-  };
+  }];
   comptime_assert (@sizeof r) == (@sizeof r.p);
   r
 };
 
-@struct{
+@structure[[], {
   def sentinel = sentinel;
-}
+}]

@@ -39,13 +39,13 @@ def comptime_callable =~ fn [sig as any] type {
   def params = Ast.apply_n(names, fn [i as int, a as @volatile(ast)] ast
     '(`a as @get[sig, `i]));
   def R = @get[sig, @len(sig) - 1];
-  def result = @volatile(@struct{
+  def result = @volatile(@structure[[], {
     def signature = sig;
     let call =~ fn [] void @compileerror("uninitialized comptime callable");
     `'@bind[`@id("()"), @fn[[self as @this(), ..`params],
       @volatile(@comptime(R)), self.call(..`names)]];
-  });
-  Convert[result] = @struct{
+  }]);
+  Convert[result] = @structure[[], {
     def from =~ conversions [
       conversion(Fn, fn [f as Fn] result {
         let r = result();
@@ -58,12 +58,12 @@ def comptime_callable =~ fn [sig as any] type {
         r
       }),
     ];
-  };
+  }];
   result
 };
 def callable =~ fn (sig as any) type {
   def names = parameter_names(sig);
-  let result = @struct{
+  let result = @structure[[], {
     def signature = sig;
     let ud =~ @zero @ptr void;
     let call =~ @zero sig_fnptr ~
@@ -75,8 +75,8 @@ def callable =~ fn (sig as any) type {
       })
     ] @get[sig,@len(sig)-1] 
       self.call(self.ud, ..`@apply(fn [a as ast] ast '(\`a) , names));
-  };
-  Convert[result] = @struct{
+  }];
+  Convert[result] = @structure[[], {
     def from =~ conversions [
       conversion(Fn,fn [in as Fn] result {
         let r = result();
@@ -120,11 +120,11 @@ def callable =~ fn (sig as any) type {
 
       }),
     ];
-  };
+  }];
   result
 };
-@struct{
+@structure[[], {
   def sig_fnptr = sig_fnptr;
   def callable = callable;
   def comptime_callable = comptime_callable;
-}
+}]

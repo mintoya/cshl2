@@ -2,13 +2,13 @@
 @using @import @path "lib/assign.cshl";
 // x = y goes to x's type's Assign impl when it has one, x worked out once;
 // otherwise it's the = there was: references assign, other values don't
-def Cell = @struct{
+def Cell = @structure[[], {
   let p = @ptr(int)();
   def Self = @this();
-};
-Assign[Cell] = @struct{
+}];
+Assign[Cell] = @structure[[], {
   def assign =~ fn [self as ast, value as ast] inline '(@at((`self).p) = `value);
-};
+}];
 let calls = 0;
 def run =~ fn [] int {
   let x = 1;

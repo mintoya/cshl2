@@ -1,26 +1,26 @@
 @using @import @path "lib/meta.cshl";
-def A = struct{ let n = ii(); };
-def B = struct{ let n = ii(); };
-def C = struct{ let n = ii(); };
-def D = struct{ let n = ii(); };
-Convert[A] = struct{
+def A =~ structure [] { let n = ii(); };
+def B =~ structure [] { let n = ii(); };
+def C =~ structure [] { let n = ii(); };
+def D =~ structure [] { let n = ii(); };
+Convert[A] = (structure [] {
   def to =~ conversions [
     conversion(any, fn [a as A, T as type] T { let r = T(); r.n = 10; r }),
     conversion(B, fn [a as A] B { let r = B(); r.n = 20; r }),
   ];
-};
-Convert[C] = struct{
+});
+Convert[C] = (structure [] {
   def from =~ conversions [
     conversion(any, fn [v as any] C { let r = C(); r.n = 30; r }),
     conversion(A, fn [a as A] C { let r = C(); r.n = 40; r }),
     conversion(ii, fn [n as ii] C { let r = C(); r.n = n; r }),
   ];
-};
-Convert[ui] = struct{
+});
+Convert[ui] = (structure [] {
   def to =~ conversions [
     conversion(any, fn [n as ui] ii 99),
   ];
-};
+});
 def take =~ fn [x as C] ii x.n;
 comptime_assert(converts(A, D));
 comptime_assert(converts(D, C));

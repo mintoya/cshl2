@@ -39,7 +39,7 @@ def splat =~ fn [a as int, v as astval] ast {
 };
 def id_op =~ fn [a as any,b as ast,c as ast] ast 
   append(append(append(empty ,@id a),b),c);
-@struct{
+@structure[[], {
   def l_head = l_head;
   def b_head = b_head;
   def empty = empty;
@@ -51,4 +51,4 @@ def id_op =~ fn [a as any,b as ast,c as ast] ast
   def apply = apply;
   def splat = splat;
   def id_op = id_op;
-}
+}]

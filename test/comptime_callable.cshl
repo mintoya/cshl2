@@ -9,7 +9,7 @@ comptime_assert(f(3) == 4);
 f = twice as Unary;
 comptime_assert(f(3) == 6);
 
-def Counter = struct{
+def Counter =~ structure [] {
   let n = 0 as ii;
   `'@bind[`@id("()"), fn [self as @refT(@this()), x as ii] ii {
     self.n = self.n + x;

@@ -36,7 +36,7 @@ def trait =~ fn [a as ast] inline '@bind[`@get[a, 1], {
         k = k + 1;
         @repeat()
       }];
-      @bind[M, \`('@struct{ @using I; ..`@get[defs,1,@len(defs)] })];
+      @bind[M, \`('@structure[[], { @using I; ..`@get[defs,1,@len(defs)] }])];
       @bind[j, @at@where(0)];
       @loop @if[@compiles(@fieldname(R, j)), {
         @bind[m, @fieldname(R, j)];
@@ -62,7 +62,7 @@ def trait =~ fn [a as ast] inline '@bind[`@get[a, 1], {
   }
 }];
 
-@struct{
+@structure[[], {
   def signature = signature;
   def trait = trait;
-}
+}]

@@ -14,6 +14,9 @@ def Point =~ structure [a as ii, b as ii] {
 
 comptime_assert(@sizeof(Point) == 2 * @sizeof(ii));
 comptime_assert(Point.Self == Point);
+comptime_assert(@offsetof(Point, x) == 0);
+comptime_assert(@offsetof(Point, y) == @sizeof(ii));
+comptime_assert(@compiles(@offsetof(Point, Self)) == false);
 def pt = Point(2, 3);
 comptime_assert(pt.x == 2);
 comptime_assert(pt:scale(3).y == 9);

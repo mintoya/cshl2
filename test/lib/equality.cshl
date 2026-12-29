@@ -2,7 +2,7 @@
 // with it. a == b uses the impl of a's type when it has one, b going in as an
 // argument (so it converts with as); == is what it was otherwise. != likewise
 //
-//   Equality[Bool] = @struct{
+//   Equality[Bool] = structure [] {
 //     def eq =~ fn [a as Bool, b as Bool] bool ~ a.b == b.b;
 //   };
 @using @import @path "bind.cshl";
@@ -14,14 +14,14 @@
 `'(def prev_eq = `@id"==");
 `'(def prev_ne = `@id"!=");
 
-trait Equality =~ fn [T as any] type @struct{
-  def requires =~ @struct{
+trait Equality =~ fn [T as any] type @structure[[], {
+  def requires =~ @structure[[], {
     def eq =~ signature~(T,T)bool;
-  };
-  def provides =~ @struct{
+  }];
+  def provides =~ @structure[[], {
     def ne =~ fn [a as T, b as T] bool ~ prev_eq(Equality[T].eq(a, b), 1 != 1);
-  };
-};
+  }];
+}];
 
 def has_eq =~ fn [T as type] @comptime(@bool()) ~ prev_ne(Equality[T], @zero(type));
 
@@ -30,9 +30,9 @@ def eq_op =~ fn [a as any, b as any] any ~
 def ne_op =~ fn [a as any, b as any] any ~
   @if[has_eq(@typeof(a)), Equality[@typeof(a)].ne(a, b), prev_ne(a, b)];
 
-@struct{
+@structure[[], {
   def Equality = Equality;
   def has_eq = has_eq;
   `'@bind[`@id("=="), eq_op];
   `'@bind[`@id("!="), ne_op];
-}
+}]

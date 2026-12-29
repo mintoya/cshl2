@@ -6,7 +6,7 @@
 def up =~ fn [a as ill, b as ill] ii ~ a <=> b;
 def down =~ fn [a as ill, b as ill] ii ~ b <=> a;
 def sorted =~ fn [s as slice(ill), cmp as any] bool {
-  let ok = true;
+  let ok = true as bool;
   let i = 1 as ull;
   loop if i < s.len {
     def c = cmp(s:get(i - (1 as ull)), s:get(i));

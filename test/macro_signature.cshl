@@ -1,0 +1,15 @@
+@using @import @path "lib/meta.cshl";
+
+// Calls with the same syntax must still run the macro and see current state.
+let count = 0;
+def expand = @fn[[a as @ast(), b as @ast()], @inlineast(), {
+  count = count + 1;
+  '(`a + `b + `count)
+}];
+comptime_assert(expand(2,3) == 6);
+comptime_assert(expand(2,3) == 7);
+comptime_assert(@compiles(expand(2)) == false);
+comptime_assert(@compiles(expand(2,3,4)) == false);
+comptime_assert(count == 2);
+
+fn [] ii 0

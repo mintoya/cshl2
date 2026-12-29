@@ -10,7 +10,7 @@ def view =~ fn [p as @refT(@ptr(ii))] @ptr(ui) {
 def forward =~ fn [p as @refT(@ptr(ii))] @ptr(ui) view(p);
 
 fn [] ii {
-  def S = struct{
+  def S =~ structure [] {
     let words = Words();
     def middle = second(words);
     let p = @where(middle);

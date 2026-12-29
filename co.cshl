@@ -1,7 +1,9 @@
 @using @import @path "test/lib/coroutine.cshl";
 @using @import @path "test/lib/arrays.cshl";
+@using @import @path "test/lib/alloc.cshl";
 @using @import @path "fmt.cshl";
 @using @import @path "test/lib/meta.cshl";
+@using @import @path "test/lib/list.cshl";
 @using @import @path "test/lib/dot.cshl";
 @using @import @path "test/lib/iter.cshl";
 
@@ -20,18 +22,76 @@ def range2 =~ co [first as ull, last as ull] ull {
   };
 };
 
+def idfromany =~ fn [a as any] ast {
+  def T =~ typeof a;
+  def T_bytes =~ (@where T) as (@ptr @arr[sizeof(type),uc]) ;
+  def a_bytes =~ (@where a) as (@ptr @arr[sizeof(typeof a),uc]) ;
+  def nibbles =~ fn [bytes as slice(uc)] any {
+    bytes:iterate()
+    |> lfold(_,list(uc)(),un(acc) un(b) {
+      let l = acc; // reference
+      l:append(comptime_alloc(),(b shr 4) + ch"a");
+      l:append(comptime_alloc(),(b band 0xf) + ch"a");
+      l
+    })
+    |> { @at (_.items.ptr as @ptr(@arr(_.len, comptime uc))) }
+  };
+  let TS =~ 
+    nibbles (slice(uc).array T_bytes);
+  let aS =~
+    nibbles (slice(uc).array a_bytes);
+  @id concat(TS,aS)
+};
+def anyfromid =~ fn [a as astval] comptime(any) {
+  def str = @ast_string(a);
+  let T_var = type();
+  range(ull(),sizeof(type))
+  |> each {
+    let byte = (( @get[str,_*2] - ch"a") shl 4)
+      + ((@get[str,_*2+1] - ch"a" ));
+    @get[@at ((@where T_var) as @ptr(@arr[sizeof type,uc])),_]
+      = byte
+  }
+  ;
+  let val = T_var();
+  range(ull() + sizeof(type),sizeof(type) + sizeof(T_var))
+  |> each {
+    let byte = (( @get[str,_*2] - ch"a") shl 4)
+      + ((@get[str,_*2+1] - ch"a" )) ;
+    @get[@at ((@where val) as @ptr(@arr[sizeof T_var,uc])),_ - sizeof(type)]
+      = byte
+  };
+  val
+};
 
 def quote =~ fn [a as @var(ast)] ast a;
-@log ~ quote(1,2,3);
+def usingruntime =~ fn [t as type] inline {
+  def Ast =~ @import @path "test/lib/ast.cshl";
+  Ast.splat(@len(t),'')
+  :apply_n(fn [n as int, _ as astval] ast 
+    @id@fieldname(t,n))
+  :apply(fn [a as astval] ast {
+    let val = t();
+    def val2 =~ `'(val.`a);
+    def encoded = '(anyfromid '`idfromany(val2 as any));
+    if (@isreferance typeof val2) (
+      '(let `a = `encoded),
+      '(def `a = `encoded))
+  })
+  :push('@unfold)
+};
+usingruntime (structure [] {
+  def i = 0;
+});
 fn [nargs as ii, args as @ptr(@ptr(uc))] ii {
   let out = file.Writer.init(file.stdout()):writer();
+  out:write("hello world");
 
-  let f2 = flatmap2(
-    range2(ull(),5),
-    un(_) range2(ull(),_)
-  );
-  f2 |> each fmt(out,"%\n",_);
-
+  // let f2 = flatmap2(
+  //   range2(ull(),5),
+  //   un(_) range2(ull(),_)
+  // );
+  // f2 |> each fmt(out,"%\n",_);
 
   0
 }

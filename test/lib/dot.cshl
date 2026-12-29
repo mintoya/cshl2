@@ -7,17 +7,17 @@
 // code can use self.field without coming back here. x:f(args) is
 // (x.f)(x, args), so it comes here too.
 //
-//   Dot[T] = struct{
+//   Dot[T] = structure [] {
 //     def dot =~ fn [self as ast, name as ast] inline '(...);
 //   };
 
 // what . was before this file
 `'(def prev_dot = `@id".");
 
-trait Dot =~ fn [T as type] type struct{
-  def requires = struct{};
-  def provides = struct{};
-};
+trait Dot =~ fn [T as type] type (structure [] {
+  def requires =~ structure [] {};
+  def provides =~ structure [] {};
+});
 
 def dot_op =~ fn [v as ast, name as ast] inline '(
   @if[@compiles(prev_dot(`v, `name)), prev_dot(`v, `name),
@@ -25,15 +25,15 @@ def dot_op =~ fn [v as ast, name as ast] inline '(
     Dot[@unqualified(@typeof(`v))].dot(`v, `name)]]
 );
 
-Dot[ast] = struct{
+Dot[ast] = (structure [] {
   def dot =~ fn [a as astval,b as ast] any 
     `'((@import @path "ast.cshl").(`b));
-};
+});
 
-@struct{
+@structure[[], {
   def Dot = Dot;
   // the expansion is worked out where x.name is, so what it names is here;
   // prev_dot also gets at a real member past an impl
   def prev_dot = prev_dot;
   `'@bind[`@id("."), dot_op];
-}
+}]

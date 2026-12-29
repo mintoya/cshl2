@@ -28,6 +28,6 @@ def match = @fn[[a as @ast()], @inlineast(), {
   '{ @bind[`src, `(@get[a, 0])]; `rest }
 }];
 
-@struct{
+@structure[[], {
   def match = match;
-}
+}]

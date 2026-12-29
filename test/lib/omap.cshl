@@ -3,11 +3,13 @@
 @using @import @path "list.cshl";
 //@using @import @path "convert.cshl";
 
-def omap =~ fn [K as type, V as type, cmp as any] type @struct{
-  def Entry = @struct{
-    let key = @zero(K);
-    let val = @zero(V);
-  };
+def map_entry =~ fn [K as type, V as type] type @structure[[], {
+  let key = @zero(K);
+  let val = @zero(V);
+}];
+
+def omap =~ fn [K as type, V as type, cmp as any] type @structure[[], {
+  def Entry = map_entry(K, V);
   let entries = list(Entry)();
   // the first place whose key isn't before key: where it is, or would go
   def place =~ fn [self as any, key as any] ull {
@@ -53,8 +55,8 @@ def omap =~ fn [K as type, V as type, cmp as any] type @struct{
   // the entries, in order
   def view =~ fn [self as any] slice(Entry) ~ self.entries:view();
   def deinit =~ fn [self as @refT(any), a as @refT(any)] void { self.entries:deinit(a); };
-};
+}];
 
-@struct{
+@structure[[], {
   def omap = omap;
-}
+}]

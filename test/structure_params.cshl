@@ -8,6 +8,13 @@ comptime_assert(@compiles(structure [a as ast] {}) == false);
 comptime_assert(@compiles(structure [a as @var(ast)] {}) == false);
 comptime_assert(@compiles(structure [a as ii] {}) == true);
 
+// Each call constructs fresh compile-time storage.
+def Holder =~ structure [] { let item = ii; };
+comptime_assert(@compiles(Holder.item) == false);
+let holder = Holder();
+holder.item = ull;
+comptime_assert(Holder().item == ii);
+
 def Next =~ structure [counter as @refT(ii)] {
   counter = counter + 1;
   let value = counter;

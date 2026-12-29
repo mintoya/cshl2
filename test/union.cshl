@@ -2,10 +2,10 @@
 @using @import @path "lib/slice.cshl";
 @using @import @path "lib/alloc.cshl";
 
-let u = struct{
+let u = (structure [] {
   let i = 0 as ull;
   def j = @at((@where i) as @ptr(uc));
-};
+});
 
 fn [] ii {
   let x = u();

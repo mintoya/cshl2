@@ -4,10 +4,10 @@
 
 def voidp = @ptr(void);
 
-def Allocator_inner = @struct{
+def Allocator_inner = @structure[[], {
   let call = @fnptr[[@refT(@this()),ull,ull,voidp],voidp]();
-};
-def Allocator = @struct{
+}];
+def Allocator = @structure[[], {
   let call = @ptr(Allocator_inner)();
 
   def raw =~ fn [self as @this(), from as ull, to as ull, p as voidp] voidp ~
@@ -45,7 +45,7 @@ def Allocator = @struct{
   ] void {
     self:resize(ptr, 0 as ull);
   };
-};
+}];
 
 // the C allocator: keeps nothing
 def std_fn =~ fn [self as @refT(Allocator_inner), from as ull, to as ull, p as voidp] voidp {
@@ -65,7 +65,7 @@ def stdAllocator =~ fn [] Allocator {
 
 // a compile-time value: it only exists while compiling, so it's typed that way
 def comptime_alloc =~ fn [] any {
-  comptime(@struct{
+  comptime(@structure[[], {
     def alloc =~ fn [
       self as @this(),
       length as comptime(ull),
@@ -108,13 +108,13 @@ def comptime_alloc =~ fn [] any {
     ] volatile(comptime(void)) {
       self:resize(ptr, 0 as ull);
     };
-  })()
+  }])()
 };
 
-@struct{
+@structure[[], {
   def voidp = voidp;
   def Allocator_inner = Allocator_inner;
   def Allocator = Allocator;
   def stdAllocator = stdAllocator;
   def comptime_alloc = comptime_alloc;
-}
+}]

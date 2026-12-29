@@ -17,9 +17,9 @@ def discard = @fn[[names as @ast()],@inlineast(),{
   '{..`@apply(discarditem,@get[names,1,@len(names)])}
 }];
 
-@struct{
+@structure[[], {
   def def = def;
   def let = let;
   def undef = undef;
   def discard = discard;
-}
+}]

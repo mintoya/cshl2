@@ -3,7 +3,7 @@
 @using @import @path "lib/types.cshl";
 @using @import @path "lib/if.cshl";
 
-def t = @struct{let v = 5;};
+def t = @structure[[], {let v = 5;}];
 
 // the program: it exits 0 when it all holds
 fn [] ii {

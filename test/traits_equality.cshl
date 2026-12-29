@@ -5,27 +5,27 @@
 @using @import @path "lib/traits.cshl";
 
 
-trait Equality =~ fn [T as any] type @struct{
-  def requires =~ @struct{
+trait Equality =~ fn [T as any] type @structure[[], {
+  def requires =~ @structure[[], {
     def eq =~ signature~(T,T)bool;
-  };
-  def provides =~ @struct{
+  }];
+  def provides =~ @structure[[], {
     def ne =~ fn [a as T, b as T] bool ~ Equality[T].eq(a, b) == (1 != 1);
-  };
-};
+  }];
+}];
 
-def Bool = @struct{
+def Bool = @structure[[], {
   let b = bool();
   def of =~ fn [b as bool] @this() {
     let result = @this()();
     result.b = b;
     result
   };
-};
-Equality[Bool] = @struct{
+}];
+Equality[Bool] = @structure[[], {
   def eq =~ fn [self as Bool, other as Bool] bool
     self.b == other.b;
-};
+}];
 def true = (1==1);
 def false = (0==1);
 def True = Bool.of(true);

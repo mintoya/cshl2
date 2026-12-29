@@ -3,7 +3,7 @@
 @using @import @path "omap.cshl";
 @using @import @path "alloc.cshl";
 
-def Errors_list_type =~ comptime @struct{
+def Errors_list_type =~ comptime @structure[[], {
   let fm = omap(
     slice(const uc), ull,
     slice(const uc).cmp
@@ -12,7 +12,7 @@ def Errors_list_type =~ comptime @struct{
     ull, slice(const uc),
     `@id"<=>"
   )();
-};
+}];
 let Errors_list =~ Errors_list_type();
 
 
@@ -114,9 +114,9 @@ def orelse =~ fn [b as ast] inline {
   }
 };
 
-@struct{
+@structure[[], {
   def orelse = orelse;
   def tries = tries;
   def Error = Error;
   def ErrorName = ErrorName;
-}
+}]

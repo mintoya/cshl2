@@ -1,7 +1,7 @@
 @using @import @path "bind.cshl";
 @using @import @path "fn.cshl";
 
-@struct {
+@structure[[], {
   def if =~ fn [a as @ast()] @inlineast() 
     @if[@len[a] != 2,
       '@compileerror(""),
@@ -27,4 +27,4 @@
       }]
     }
   };
-}
+}]

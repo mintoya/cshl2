@@ -3,17 +3,17 @@
 // x.name a type doesn't have goes to its Dot impl; what it has stays its own;
 // x is worked out once however often the impl uses it; x:f(args) is
 // (x.f)(x, args), so it goes there too
-def P = @struct{
+def P = @structure[[], {
   let x = 3 as int;
   def Self = @this();
   def add =~ fn [self as Self, k as int] int self.x + k;
-};
-Dot[P] = @struct{
+}];
+Dot[P] = @structure[[], {
   def dot =~ fn [self as ast, name as ast] inline
     @if[@ast_stringeq(name, "twice"), '((`self).x + (`self).x),
     @if[@ast_stringeq(name, "plus"), '((`self).add),
       @compileerror("P has no such member")]];
-};
+}];
 let calls = 0;
 def make =~ fn [] P { calls = calls + 1; P() };
 def run =~ fn [] int {

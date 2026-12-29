@@ -5,12 +5,12 @@
 // conversion from S; a sum takes its members and narrower sums; otherwise as
 // is what it was. calls convert their arguments with it too
 //
-//   Convert[err_t] = @struct{
+//   Convert[err_t] = structure [] {
 //     def to =~ conversions [
 //       conversion(!ull, fn [e as err_t] !ull ~ (!ull).of e),
 //     ];
 //   };
-//   Convert[Meters] = @struct{
+//   Convert[Meters] = structure [] {
 //     def from =~ conversions [
 //       conversion(ull, fn [n as ull] Meters { let m = Meters(); m.v = n; m }),
 //     ];
@@ -34,18 +34,18 @@ def false = (1 != 1) as @bool();
 
 def ctull = @comptime(ull);
 
-trait Convert =~ fn [S as type] type @struct{
-  def requires = @struct{};
-  def provides = @struct{};
-};
+trait Convert =~ fn [S as type] type @structure[[], {
+  def requires = @structure[[], {}];
+  def provides = @structure[[], {}];
+}];
 
 def no_via =~ fn [v as any] any ~
   @compileerror("a Conversion needs a via: make it with conversion(to, via)");
 // to what (or, in a from list, from what), and the function that does it
-def Conversion = @struct{
+def Conversion = @structure[[], {
   let to = @zero(type);
   let via = no_via;
-};
+}];
 def conversion =~ fn [to as type, via as any] Conversion {
   let r = Conversion();
   r.to = to;
@@ -60,7 +60,7 @@ def conversions =~ fn [l as ast] inline {
   def arr = @gensym(conversions);
   def n = @len(l) - 1;
   // from the last item back: each sets its place, then the rest
-  let body = '(`arr);
+  let body = '(`arr as @any());
   let k = @len(l) - 1;
   loop if k > 0 {
     body = '{ @get[`arr, `(k - 1)] = `@get[l, k]; `body };
@@ -140,11 +140,11 @@ def convert_as =~ fn [v as @refT(any), T as type] @if[converts(@typeof(v), T), T
   }], prev_as(v, T)]]]
 };
 
-@struct{
+@structure[[], {
   def Convert = Convert;
   def Conversion = Conversion;
   def conversion = conversion;
   def conversions = conversions;
   def converts = converts;
   `'@bind[`@id("as"), convert_as];
-}
+}]

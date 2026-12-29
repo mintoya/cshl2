@@ -6,26 +6,26 @@
 // Anything else is the = there was: a reference is assigned, and a value that
 // isn't one is still an error.
 //
-//   Assign[T] = struct{
+//   Assign[T] = structure [] {
 //     def assign =~ fn [self as ast, value as ast] inline '(...);
 //   };
 
 // what = was before this file
 `'(def prev_assign = `@id"=");
 
-trait Assign =~ fn [T as type] type @struct{
-  def requires = @struct{};
-  def provides = @struct{};
-};
+trait Assign =~ fn [T as type] type @structure[[], {
+  def requires = @structure[[], {}];
+  def provides = @structure[[], {}];
+}];
 
 def assign_op =~ fn [l as ast, r as ast] inline '(
   @if[Assign[@unqualified(@typeof(`l))] == @zero(@type()), prev_assign(`l, `r),
     Assign[@unqualified(@typeof(`l))].assign(`l, `r)]
 );
 
-@struct{
+@structure[[], {
   def Assign = Assign;
   // the expansion is worked out where x = y is, so what it names is here
   def prev_assign = prev_assign;
   `'@bind[`@id("="), assign_op];
-}
+}]

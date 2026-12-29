@@ -2,7 +2,7 @@
 @using @import @path "lib/meta.cshl";
 fn [] ii {
   let seed = 1 as ii;
-  def S = @struct{ def b = seed; };
+  def S = @structure[[], { def b = seed; }];
   let s = S();
   0 as ii
 }

@@ -6,7 +6,7 @@ def redirect =~ fn [p as @refT(@ptr(ii)), q as @ptr(ii)] void {
   p = q;
 };
 fn [] ii {
-  def S = struct{
+  def S =~ structure [] {
     let a = 1 as ii;
     let b = 2 as ii;
     let p = @where(a);

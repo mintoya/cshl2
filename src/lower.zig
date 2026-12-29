@@ -63,7 +63,7 @@ pub const Cached = struct { val: Val, args: []const Val };
 
 pub const Function = struct {
     // Constructors have one fixed signature, resolved at declaration.
-    constructor: ?struct { params: []Type, version: *Version, items: []const Ast } = null,
+    constructor: ?struct { params: []Type, version: *Version } = null,
     coroutine: bool = false,
     id: u32,
     params: []const Ast,
@@ -1768,31 +1768,22 @@ pub const State = struct {
         const f = self.fr(i);
         const at = srcOf(f.node);
         switch (b) {
-            .@"fn", .coroutine, .structure, .@"struct" => {
-                const shorthand = b == .@"struct";
-                const constructor = shorthand or b == .structure;
-                const params: []const Ast = if (shorthand) blk: {
-                    if (args.len != 1) return self.fail(at, "@struct takes a block", .{});
-                    break :blk &.{};
-                } else blk: {
-                    if (constructor) {
-                        if (args.len != 2 or args[1] != .call or args[1].call.len == 0 or !isId(args[1].call[0], "{}"))
-                            return self.fail(at, "@structure takes [params] and a block", .{});
-                    } else if (args.len != 3) return self.fail(at, "@{s} takes [params], a return type and a body", .{@tagName(b)});
-                    const ps = args[0];
-                    if (ps != .call or ps.call.len == 0 or !isId(ps.call[0], "[]")) return self.fail(at, "@{s}'s parameters are a [] list", .{@tagName(b)});
-                    for (ps.call[1..]) |p| if (p != .call or p.call.len != 3 or !isId(p.call[0], "as") or p.call[1] != .id)
-                        return self.failN(p, "a parameter is `name as T`", .{});
-                    break :blk ps.call[1..];
-                };
-                const body = args[args.len - 1];
-                const items = if (body == .call and body.call.len != 0 and isId(body.call[0], "{}")) body.call[1..] else args[args.len - 1 ..];
+            .@"fn", .coroutine, .structure => {
+                const constructor = b == .structure;
+                if (constructor) {
+                    if (args.len != 2 or args[1] != .call or args[1].call.len == 0 or !isId(args[1].call[0], "{}"))
+                        return self.fail(at, "@structure takes [params] and a block", .{});
+                } else if (args.len != 3) return self.fail(at, "@{s} takes [params], a return type and a body", .{@tagName(b)});
+                const ps = args[0];
+                if (ps != .call or ps.call.len == 0 or !isId(ps.call[0], "[]")) return self.fail(at, "@{s}'s parameters are a [] list", .{@tagName(b)});
+                for (ps.call[1..]) |p| if (p != .call or p.call.len != 3 or !isId(p.call[0], "as") or p.call[1] != .id)
+                    return self.failN(p, "a parameter is `name as T`", .{});
                 const func = try self.new(Function, .{
                     .id = @intCast(self.functions.items.len),
                     .coroutine = b == .coroutine,
-                    .params = params,
+                    .params = ps.call[1..],
                     .ret = if (constructor) null else args[1],
-                    .body = body,
+                    .body = args[args.len - 1],
                     .scope = f.scope,
                     .loc = at,
                     .def_at = self.written(f.cx),
@@ -1800,7 +1791,7 @@ pub const State = struct {
                 });
                 self.seq += 1;
                 try self.functions.append(self.a, func);
-                if (constructor) return self.declareStructure(i, func, items);
+                if (constructor) return self.declareStructure(i, func);
                 return self.finish(i, try self.fnVal(func.id));
             },
             .@"{}" => return self.startBlock(i, args, true),
@@ -2126,7 +2117,7 @@ pub const State = struct {
 
     // ------------------------------------------------------------ struct, file
 
-    fn declareStructure(self: *State, i: usize, func: *Function, items: []const Ast) Error!void {
+    fn declareStructure(self: *State, i: usize, func: *Function) Error!void {
         if (func.params.len > 255) return self.fail(func.loc, "too many constructor parameters", .{});
         const idx = try self.types.add(self.a, .{ .@"struct" = .{} });
         const t = self.mk(idx);
@@ -2135,7 +2126,6 @@ pub const State = struct {
         func.constructor = .{
             .params = try self.a.alloc(Type, func.params.len),
             .version = ver,
-            .items = items,
         };
         try call.startCall(self, i, func, &.{}, false);
         const st = self.fr(i).p.call;
@@ -2151,7 +2141,7 @@ pub const State = struct {
         const st = f.p.call;
         f.step = 4;
         st.vscope = params;
-        const sig = st.func.constructor orelse return self.pushEval(st.func.body, params, cx);
+        if (st.func.constructor == null) return self.pushEval(st.func.body, params, cx);
         // Keep the outermost block alive for the implicit return. Parameters
         // are in its parent and never become members.
         const sc = try self.child(params, .block);
@@ -2162,7 +2152,7 @@ pub const State = struct {
             try self.constructors.put(self.a, st.R.raw, .{ .namespace = sc, .function = st.func });
         }
         try self.pushEval(st.func.body, sc, cx);
-        return self.startBlock(i + 1, sig.items, false);
+        return self.startBlock(i + 1, st.func.body.call[1..], false);
     }
 
     pub fn constructorResult(self: *State, st: *CallSt) Error!?Val {

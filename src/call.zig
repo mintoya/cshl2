@@ -137,6 +137,22 @@ pub fn keyVal(self: *State, k: *List(u8), v: Val) Error!void {
     try k.append(self.a, 0);
 }
 
+fn literalType(node: Ast, name: []const u8) bool {
+    return node == .call and node.call.len == 1 and isId(node.call[0], name);
+}
+
+// Literal builtin types need no evaluation. Still run the macro each time:
+// generated names and reads of compile-time state can differ between calls.
+fn simpleMacro(st: *const CallSt) bool {
+    const func = st.func;
+    if (func.coroutine or st.program or st.sig != null or st.declaring or
+        func.params.len != st.args.len or !literalType(func.ret orelse return false, "@inlineast")) return false;
+    for (func.params, st.args) |p, arg| {
+        if (arg != .ast or !literalType(p.call[2], "@ast")) return false;
+    }
+    return true;
+}
+
 pub fn stCall(self: *State, i: usize) Error!void {
     const f = self.fr(i);
     const st = f.p.call;
@@ -144,6 +160,14 @@ pub fn stCall(self: *State, i: usize) Error!void {
     const at = srcOf(f.node);
     switch (f.step) {
         0 => {
+            // The language server records type expressions as they run.
+            if (st.pi == 0 and self.seen == null and simpleMacro(st)) {
+                for (func.params, st.args) |p, arg|
+                    try self.bind(st.callee, p.call[1].id.gets(), try self.astVal(arg.ast), at);
+                st.mode = .macro;
+                st.R = self.mk(.inlineast);
+                return self.startFunctionBody(i, st.callee, null);
+            }
             if (st.declaring) {
                 if (st.pi < func.params.len) {
                     f.step = 1;

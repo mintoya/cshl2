@@ -1,8 +1,12 @@
 @using @import @path "meta.cshl";
 @using @import @path "iter.cshl";
-@struct{
+@structure[[], {
   def slice =~ fn [T as type] type {
-    def r = @struct{
+    def Cursor =~ structure [] {
+      let len = ull();
+      let ptr = @ptr(@arr(0,T))();
+    };
+    def r = @structure[[], {
       let len = ull();
       let ptr = @ptr(@arr(0,T))();
       def Self = @this();
@@ -71,14 +75,11 @@
           hi:sort(cmp);
         });
       };
-      def iterator = @struct{
+      def iterator = @structure[[], {
         def item = T;
         let place = ull();
-        let curr = @struct{
-          let len = ull();
-          let ptr = @ptr(@arr(0,T))();
-        }();
-      };
+        let curr = Cursor();
+      }];
       def iterate =~ fn [self as Self] iterator {
         let res = @returntype()();
         res.curr.len = self.len;
@@ -99,15 +100,15 @@
           result
         })
       };
-    };
-    Iterable[r.iterator] = @struct{
+    }];
+    Iterable[r.iterator] = @structure[[], {
       def next =~ fn [self as @refT(r.iterator)] ?T 
         if self.place < self.curr.len ({
           def result =~ @get[(@at self.curr.ptr),self.place];
           self.place = self.place + 1;
           @returntype().of(result)
         },@returntype().of(null));
-    };
+    }];
     r
   };
-}
+}]

@@ -2,9 +2,14 @@
 
 def next =~ fn [] ii @c(ii, "({ static int counter = 0; ++counter; })");
 
+def Global =~ structure [] { let x = next(); };
+comptime_assert(@compiles(Global.x) == false);
+
 fn [] ii {
-  def S = struct{ let x = next(); };
+  def S =~ structure [] { let x = next(); };
   let a = S();
   let b = S();
-  if (a.x == 1) and (b.x == 2) (0 as ii, 1 as ii)
+  let c = Global();
+  let d = Global();
+  if (a.x == 1) and (b.x == 2) and (c.x == 3) and (d.x == 4) (0 as ii, 1 as ii)
 }

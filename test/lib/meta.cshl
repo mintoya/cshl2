@@ -1,18 +1,17 @@
 @using @import @path "bind.cshl";
 @using @import @path "fn.cshl";
 def Ast =~ @import @path "ast.cshl";
-@struct{
+@structure[[], {
   def loop    = @loop;
   def thisloop= @thisloop;
   def defer   = @defer;
   def repeat  = @repeat;
-  def struct  = @struct;
   def structure =~ fn [decl as @ast()] @inlineast()
     @if[@len(decl) == 2,
       '@structure[`@get[decl,0], `@get[decl,1]],
       '@compileerror("expected structure [parameters] { body }")];
-  def true    = (1 == 1) as @bool();
-  def false   = (1 != 1) as @bool();
+  def true    = (1 == 1) as @comptime(@bool());
+  def false   = (1 != 1) as @comptime(@bool());
   def typeof  = @typeof;
   def sizeof  = @sizeof;
   def ptr     = @ptr;
@@ -71,7 +70,7 @@ def Ast =~ @import @path "ast.cshl";
     def made = @gensym(made);
     def set =~ fn [x as ast] ast '((`made).`x = `x);
     '{
-      def `rT = ~@struct{
+      def `rT = ~@structure[[], {
         def `Self = @this();
         ..`(@apply[field, caps]);
         `'@bind[`@id("()"),@fn[[this as `Self,..`args],`ret,{
@@ -79,7 +78,7 @@ def Ast =~ @import @path "ast.cshl";
           undef this;
           `body
         }]];
-      };
+      }];
       let `made = (`rT)();
       ..`(@apply[set, caps]);
       `made
@@ -115,7 +114,7 @@ def Ast =~ @import @path "ast.cshl";
           '@compileerror("expected assignment statement"))
       }, Ast.rest(list)));
       // a value, not the let's reference: as r's own type, since Ty again
-      // would be another struct when it's written in place, @struct{...}
+      // would be another struct when it's written in place, structure [] {...}
       `r as @unqualified(@typeof(`r))
     }
   };
@@ -141,4 +140,4 @@ def Ast =~ @import @path "ast.cshl";
   @using @import @path "equality.cshl";
 
   @using @import @path "callable.cshl";
-}
+}]

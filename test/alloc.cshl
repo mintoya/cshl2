@@ -40,11 +40,11 @@ def run =~ fn [] ull {
 
 // a derived one: its inner first, its own fields after; its call casts the
 // inner back. the Allocator handed out points at that inner
-def Counting = @struct{
+def Counting = @structure[[], {
   let inner = Allocator_inner();
   let backing = Allocator();
   let live = ull();
-};
+}];
 def counting_fn =~ fn [self as @refT(Allocator_inner), from as ull, to as ull, p as voidp] voidp {
   def c = (@where self) as @ptr(Counting);
   if from == (0 as ull) ((@at c).live = (@at c).live + (1 as ull), {});

@@ -17,7 +17,7 @@ comptime_assert(@isconst(@typeof(qualified)));
 comptime_assert(@isvolatile(@typeof(qualified)));
 comptime_assert(@iscomptime(@typeof(qualified)));
 comptime_assert(@unqualified(@typeof(qualified)) == ii);
-def Box = @struct{ let value = 0 as ii; };
+def Box = @structure[[], { let value = 0 as ii; }];
 let box = Box();
 comptime_assert(@typeof(box.value) == @refT(ii));
 def ref_identity =~ fn [v as @refT(ii)] @refT(ii) v;

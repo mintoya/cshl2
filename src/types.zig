@@ -96,7 +96,6 @@ pub const BuiltinTypes = enum(u8) {
     @"volatile", // (T) volatile verison of type T
     restrict, // (T) restrict verison of type T
     unqualified, // (T) T with no reference, comptime, const or volatile on it: what `as` to it strips
-    @"struct", // shorthand for @structure[[], block]
     this, // () within a struct, refers to the  type being created
     Fn, // () type of all functions, signature cannot be determined until it's called
     opaqueType, // (str) type of a c type with the name str; its size, alignment and members are what the @cincludes say, if they say
@@ -135,7 +134,7 @@ pub const BuiltinTypes = enum(u8) {
     //
     isptr,
     isarray, // (T) whether it is an @arr[N, T] (not a pointer to one)
-    isstruct, // (T) whether it is a @struct (not a pointer to one)
+    isstruct, // (T) whether it is a structure (not a pointer to one)
     isfnptr, // (T) whether it is a @fnptr (not a pointer to one)
     isreferance,
     isconst,

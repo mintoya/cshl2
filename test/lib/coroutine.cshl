@@ -27,26 +27,26 @@ def coroutine_raw =~ fn [params as ast, O as ast, body as ast] inline {
       let `initial = (`step)(..`@apply(name, Ast.rest(params)));
       def Frame = @unqualified(@typeof(`initial));
       def Output = @unqualified(@typeof(@resume(`initial)));
-      def Instance = struct{
+      def Instance =~ structure [] {
         def Self = @this();
         def item = Output;
         let frame = @zero(Frame);
         def running =~ fn [self as @refT(Self)] bool @running(self.frame);
         def resume =~ fn [self as @refT(Self)] Output @resume(self.frame);
       };
-      (@import `iter_path).Iterable[Instance] = struct{
+      (@import `iter_path).Iterable[Instance] = (structure [] {
         def next =~ fn [self as @refT(Instance)] ?Output {
           def value = self:resume();
           if self:running() (@returntype().of(value), @zero(@returntype()))
         };
-      };
+      });
       let `made = Instance();
       (`made).frame = `initial;
       `made
     }
   }
 };
-struct{
+(structure [] {
   def coroutine_raw = coroutine_raw;
   def co = co;
-}
+})

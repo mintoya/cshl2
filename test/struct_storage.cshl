@@ -1,11 +1,11 @@
 @using @import @path "lib/meta.cshl";
 
 // Names expose construction storage, including typed and interior views.
-def Shared = @struct{
+def Shared = @structure[[], {
   let a = 5 as ii;
   def b = a;
   def unsigned = @at((@where a) as @ptr(ui));
-};
+}];
 comptime_assert(@sizeof(Shared) == @sizeof(ii));
 let ct = Shared();
 ct.b = 9 as ii;
@@ -16,67 +16,67 @@ ct_copy.a = 12 as ii;
 comptime_assert(ct_copy.b == (12 as ii));
 comptime_assert(ct.b == (9 as ii));
 
-def Parts = @struct{
+def Parts = @structure[[], {
   let data = @arr[3, ii]();
   def middle = @get[data, 1];
-};
+}];
 comptime_assert(@sizeof(Parts) == 3 * @sizeof(ii));
 
-def Nested = @struct{
+def Nested = @structure[[], {
   let part = Shared();
   def alias = part.b;
   let tail = 17 as ii;
-};
+}];
 comptime_assert(@sizeof(Nested) == 2 * @sizeof(ii));
 
 // Even if only a view is exposed, the backing allocation stays intact.
-def Hidden = @struct{
+def Hidden = @structure[[], {
   let data = @arr[3, ii]();
   @get[data, 2] = 91 as ii;
   def head = @get[data, 0];
   undef data;
-};
+}];
 comptime_assert(@sizeof(Hidden) == 3 * @sizeof(ii));
 
 // Only the middle element is visible. Its offset differs from the backing
 // allocation's offset, and both hidden ends must survive construction.
-def Interior = @struct{
+def Interior = @structure[[], {
   let data = @arr[3, ii]();
   @get[data, 0] = 11 as ii;
   @get[data, 1] = 22 as ii;
   @get[data, 2] = 33 as ii;
   def middle = @get[data, 1];
   undef data;
-};
-comptime_assert(Interior.middle == 22);
+}];
+comptime_assert(Interior().middle == 22);
 comptime_assert(@sizeof(Interior) == 3 * @sizeof(ii));
 let interior = Interior();
 let other = Interior();
 interior.middle = 44 as ii;
 comptime_assert(other.middle == 22);
-comptime_assert(Interior.middle == 22);
+comptime_assert(Interior().middle == 22);
 def whole = @at((@where interior) as @ptr(@arr[3, ii]));
 comptime_assert(@get[whole,0] == 11);
 comptime_assert(@get[whole,1] == 44);
 comptime_assert(@get[whole,2] == 33);
 
-def Separate = @struct{
+def Separate = @structure[[], {
   let a = 5 as ii;
   let b = a;
-};
+}];
 comptime_assert(@sizeof(Separate) == 2 * @sizeof(ii));
-def ByteView = @struct{
+def ByteView = @structure[[], {
   let word = 0 as ull;
   def byte = @at((@where word) as @ptr(uc));
   undef word;
-};
+}];
 comptime_assert(@sizeof(ByteView) == @sizeof(ull));
 
-def PointerView = @struct{
+def PointerView = @structure[[], {
   let pointer = @where("hi");
   def bits = @at((@where pointer) as @ptr(ull));
   undef pointer;
-};
+}];
 
 fn [] ii {
   let pv = PointerView();
@@ -95,16 +95,16 @@ fn [] ii {
   nested.alias = 18 as ii;
 
   // Runtime construction: a and its typed view trace back to one register.
-  def Runtime = @struct{
+  def Runtime = @structure[[], {
     let a = 54 as ii;
     def b = a;
     def unsigned = @at((@where a) as @ptr(ui));
-  };
-  def RuntimeParts = @struct{
+  }];
+  def RuntimeParts = @structure[[], {
     let data = @arr[3, ii]();
     @get[data, 2] = 83 as ii;
     def middle = @get[data, 1];
-  };
+  }];
   let rp = RuntimeParts();
   rp.middle = 24 as ii;
   let hidden = Hidden();
