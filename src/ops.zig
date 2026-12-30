@@ -40,7 +40,6 @@ const srcOf = State.srcOf;
 const isId = State.isId;
 const isSigned = State.isSigned;
 const isUser = State.isUser;
-const find = State.find;
 const teq = State.teq;
 const builtinNamed = State.builtinNamed;
 const Field = State.Field;
@@ -154,7 +153,7 @@ pub fn memberOf(self: *State, cx: ?*Version, v: ?Val, m: Field, at: ?SrcRef) Err
         return self.fail(at, "field `{s}` requires a structure instance", .{m.m.name});
     }
     const namespace = self.constructors.get(m.owner).?.namespace;
-    return namespace.names.get(m.m.name).?.?;
+    return namespace.ownVal(try self.symOf(m.m.name)).?;
 }
 
 pub fn dot(self: *State, cx: ?*Version, x: Val, name: []const u8, at: ?SrcRef) Error!Val {
@@ -265,22 +264,30 @@ pub fn convert(self: *State, cx: ?*Version, v: Val, T: Type, at: ?SrcRef) Error!
     };
     const vint = uv.raw == .int and !self.isPtr(uv);
     if (vint and self.isCInt(ut)) {
-        const b = State.rdInt(v);
-        const x = b.toInt(i128) catch return self.fail(at, "{f} doesn't fit in a {f}", .{ b, fmt.fmtT(self, T) });
-        if (!fitsC(ut, x)) return self.fail(at, "{f} doesn't fit in a {f}", .{ b, fmt.fmtT(self, T) });
+        const x = if (State.smallIntVal(v)) |x| x else blk: {
+            const b = State.rdInt(v);
+            break :blk b.toInt(i128) catch return self.fail(at, "{f} doesn't fit in a {f}", .{ b, fmt.fmtT(self, T) });
+        };
+        if (!fitsC(ut, x)) {
+            const b = State.rdInt(v);
+            return self.fail(at, "{f} doesn't fit in a {f}", .{ b, fmt.fmtT(self, T) });
+        }
         const r = try self.newMem(T);
         writeC(ut, r.loc.mem, x);
         return r;
     }
     if (vint and self.isFloat(ut)) {
-        const b = State.rdInt(v);
-        const x = b.toInt(i128) catch return self.fail(at, "{f} doesn't fit in a {f}", .{ b, fmt.fmtT(self, T) });
+        const x = if (State.smallIntVal(v)) |x| x else blk: {
+            const b = State.rdInt(v);
+            break :blk b.toInt(i128) catch return self.fail(at, "{f} doesn't fit in a {f}", .{ b, fmt.fmtT(self, T) });
+        };
         const r = try self.newMem(T);
         State.writeF(ut, r.loc.mem, @floatFromInt(x));
         return r;
     }
     if (vint and (ut.raw == .bool and !self.isPtr(ut))) return self.fail(at, "an int isn't a bool", .{});
     if (self.isCInt(uv) and ut.raw == .int and !self.isPtr(ut)) {
+        if (cx == null or self.isCt(v.T)) return self.intOf(readC(uv, v.loc.mem));
         return self.intVal(try self.bigOf(cx, v, at));
     }
     // floats and C's numbers: each to each, as C converts them
@@ -354,6 +361,49 @@ pub fn assign(self: *State, cx: ?*Version, dest: Val, src: Val, at: ?SrcRef) Err
         },
     }
     return dest;
+}
+
+pub fn smallBin(self: *State, b: B, xi: i128, yi: i128, at: ?SrcRef) Error!?Val {
+    switch (b) {
+        .@"<=>" => return try self.intOf(@as(i8, if (xi < yi) -1 else if (xi > yi) 1 else 0)),
+        .@"==", .@"!=", .@"<", .@">", .@"<=", .@">=" => return try self.boolVal(switch (b) {
+            .@"==" => xi == yi,
+            .@"!=" => xi != yi,
+            .@"<" => xi < yi,
+            .@">" => xi > yi,
+            .@"<=" => xi <= yi,
+            .@">=" => xi >= yi,
+            else => unreachable,
+        }),
+        .@"+" => return try self.intOf(xi + yi),
+        .@"-" => return try self.intOf(xi - yi),
+        .@"*" => if (xi >= std.math.minInt(i64) and xi <= std.math.maxInt(i64) and
+            yi >= std.math.minInt(i64) and yi <= std.math.maxInt(i64))
+            return try self.intOf(xi * yi),
+        .@"/" => {
+            if (yi == 0) return self.fail(at, "division by zero", .{});
+            return try self.intOf(@divTrunc(xi, yi));
+        },
+        .@"%" => {
+            if (yi == 0) return self.fail(at, "division by zero", .{});
+            return try self.intOf(@rem(xi, yi));
+        },
+        .band, .bor, .bxor => if (xi >= 0 and yi >= 0) {
+            const z: i128 = switch (b) {
+                .band => xi & yi,
+                .bor => xi | yi,
+                .bxor => xi ^ yi,
+                else => unreachable,
+            };
+            return try self.intOf(z);
+        },
+        .shl, .shr => if (xi >= 0 and yi >= 0 and yi <= 63) {
+            const sh: u7 = @intCast(yi);
+            return try self.intOf(if (b == .shl) xi << sh else xi >> sh);
+        },
+        else => {},
+    }
+    return null;
 }
 
 pub fn bigBin(self: *State, b: B, x: BigConst, y: BigConst, at: ?SrcRef) Error!Val {
@@ -473,6 +523,8 @@ pub fn binop(self: *State, cx: ?*Version, b: B, a0: Val, b0: Val, at: ?SrcRef) E
     const xint = tx.raw == .int and !self.isPtr(tx);
     const yint = ty.raw == .int and !self.isPtr(ty);
     if (xint and yint) {
+        if (State.smallIntVal(x)) |xi| if (State.smallIntVal(y)) |yi|
+            if (try smallBin(self, b, xi, yi, at)) |r| return ctIf(self, r, r.T.raw == .bool);
         const r = try bigBin(self, b, try self.bigOf(cx, x, at), try self.bigOf(cx, y, at), at);
         return ctIf(self, r, r.T.raw == .bool);
     }
@@ -604,7 +656,10 @@ fn ctIf(self: *State, v: Val, ct: bool) Error!Val {
 
 pub fn eqlVal(self: *State, x: Val, y: Val, t: Type) Error!bool {
     return switch (t.raw) {
-        .int => State.rdInt(x).eql(State.rdInt(y)),
+        .int => blk: {
+            if (State.smallIntVal(x)) |xi| if (State.smallIntVal(y)) |yi| break :blk xi == yi;
+            break :blk State.rdInt(x).eql(State.rdInt(y));
+        },
         .ast, .inlineast => eqlAst(rd(Ast, x).*, rd(Ast, y).*),
         .type => teq(rd(Type, x).*, rd(Type, y).*),
         .builtin => rd(B, x).* == rd(B, y).*,

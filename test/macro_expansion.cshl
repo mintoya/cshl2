@@ -1,0 +1,36 @@
+// Each call below executes the same macro call site again.
+@bind[count, @at(@where(0))];
+@bind[inc, @fn[[x as @ast()], @inlineast(), '(`x = `x + 1)]];
+@bind[bump, @fn[[], @void(), { inc(count); }]];
+@bind[read, @fn[[], @inlineast(), '`count]];
+@bind[value, @fn[[], @volatile(@int()), read()]];
+bump();
+@if[value() != 1, @compileerror("first expansion")];
+bump();
+@if[value() != 2, @compileerror("lost a write or reused a mutable read")];
+
+@bind[fresh, @fn[[], @inlineast(), '('`@gensym(name))]];
+@bind[make, @fn[[], @volatile(@ast()), fresh()]];
+@if[make() == make(), @compileerror("reused a generated name")];
+
+// Even a signature can have effects. Its evaluation must stay observable.
+@bind[dynamic, @fn[[], { count = count + 1; @inlineast() }, '0]];
+@bind[run, @fn[[], @void(), { dynamic(); }]];
+run();
+run();
+@if[count != 4, @compileerror("skipped the signature")];
+
+// @get can make calls of different lengths with the very same start.
+@bind[identity, @fn[[x as @ast()], @inlineast(), x]];
+@bind[tree, '(identity(7, 8))];
+@if[`@get[tree, 0, 2] != 7, @compileerror("short slice")];
+@if[@compiles(`tree), @compileerror("lost the arity check")];
+
+// Even an operator can change between executions of a single call site.
+@bind[choose, @fn[[x as @ast()], @inlineast(), @if[1 == 1, x, '0]]];
+@bind[again, @fn[[], @volatile(@int()), choose(7)]];
+@if[again() != 7, @compileerror("expected the original operator")];
+`'@bind[`@id("=="), @fn[[a as @int(), b as @int()], @comptime(@bool()), 0 != 0]];
+@if[again() != 0, @compileerror("missed a new operator")];
+
+@fn[[], @sint(), 0]

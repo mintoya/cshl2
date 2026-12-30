@@ -40,7 +40,6 @@ const srcOf = State.srcOf;
 const isId = State.isId;
 const isSigned = State.isSigned;
 const isUser = State.isUser;
-const find = State.find;
 const teq = State.teq;
 const builtinNamed = State.builtinNamed;
 const Field = State.Field;

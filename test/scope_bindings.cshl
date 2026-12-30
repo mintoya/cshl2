@@ -1,0 +1,27 @@
+// Grow the scope past its small representation, then hide and rebind
+// names. Members stay in declaration order, including a rebound name.
+@bind[S, @structure[[], {
+  @bind[a, 1];
+  @bind[b, 2];
+  @bind[q, 3];
+  @bind[r, 4];
+  @bind[old, @fn[[], @int(), b]];
+  @unbind[b];
+  @bind[c, 5];
+  @bind[d, 6];
+  @bind[e, 7];
+  @bind[f, 8];
+  @bind[g, 9];
+  @bind[hidden, @compiles(b)];
+  @bind[first, q];
+  @unbind[q];
+  @bind[q, 10];
+}]];
+
+@if[S.hidden or @compiles(S.b), @compileerror("an unbound name became visible")];
+@if[S.old() != 2, @compileerror("an older function lost a binding")];
+@if[(S.a != 1) or (S.first != 3) or (S.q != 10), @compileerror("wrong binding")];
+@if[(@len(S) != 11) or (@fieldname(S, 1) != "q") or (@fieldval(S, 2) != 4),
+  @compileerror("member order changed")];
+
+@fn[[], @sint(), 0]

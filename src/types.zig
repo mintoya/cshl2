@@ -219,6 +219,10 @@ test "Decor len and toSlice" {
     try std.testing.expect(d[1].toSlice()[0].@"volatile");
 }
 const DecorMap = struct {
+    const Bits = @typeInfo(Decor).@"struct".backing_integer.?;
+    // Single-level qualifiers fit in a few bits. Keep their indices here
+    // so repeated @comptime and @volatile types need no slice hashing.
+    single: [1 << @bitSizeOf(Decor)]DecorIdx = @splat(0),
     map: std.ArrayHashMapUnmanaged(
         []const Decor,
         DecorIdx,
@@ -227,7 +231,7 @@ const DecorMap = struct {
                 _ = self;
                 // the bits of each entry: its bytes can have padding
                 var h = std.hash.Wyhash.init(0);
-                for (K) |d| h.update(&.{@as(u8, @as(@typeInfo(Decor).@"struct".backing_integer.?, @bitCast(d)))});
+                for (K) |d| h.update(&.{@as(u8, @as(Bits, @bitCast(d)))});
                 return @truncate(h.final());
             }
             pub fn eql(self: @This(), a: []const Decor, b: []const Decor, b_index: usize) bool {
@@ -247,12 +251,17 @@ const DecorMap = struct {
     ) !DecorIdx {
         std.debug.assert(key.len != 0 and key[0].len() == key.len);
         // Zero always denotes the plain level, including in an empty TypeMap.
-        if (key.len == 1 and key[0] == Decor{}) return 0;
-        if (self.map.get(key)) |v| return v;
+        const single = if (key.len == 1)
+            &self.single[@as(Bits, @bitCast(key[0]))]
+        else
+            null;
+        if (single) |slot| {
+            if (key[0] == Decor{} or slot.* != 0) return slot.*;
+        } else if (self.map.get(key)) |v| return v;
         const new = try self.list.getContiguous(alloc, key.len);
         const res: DecorIdx = @intCast(self.list.len - new.len + 1);
         @memcpy(new, key);
-        try self.map.put(alloc, new, res);
+        if (single) |slot| slot.* = res else try self.map.put(alloc, new, res);
         return res;
     }
     pub fn asSlice(
@@ -272,10 +281,16 @@ test "decor map" {
 
     const plain = try m.getOrSet(a, &.{.{}});
     try std.testing.expectEqual(plain, try m.getOrSet(a, &.{.{}}));
+    const ct = try m.getOrSet(a, &.{.{ .@"comptime" = true }});
+    try std.testing.expect(ct != plain);
     // T * const volatile: a const volatile pointer to a T
     const cv_pointer = try m.getOrSet(a, &.{ .{ .@"const" = true, .@"volatile" = true, .@"*" = .default }, .{} });
     try std.testing.expectEqual(cv_pointer, try m.getOrSet(a, &.{ .{ .@"volatile" = true, .@"const" = true, .@"*" = .default }, .{} }));
     try std.testing.expectEqualSlices(Decor, &.{.{}}, m.asSlice(plain));
+    const vol = try m.getOrSet(a, &.{.{ .@"volatile" = true }});
+    try std.testing.expect(vol != ct and vol != cv_pointer);
+    try std.testing.expectEqual(ct, try m.getOrSet(a, &.{.{ .@"comptime" = true }}));
+    try std.testing.expectEqualSlices(Decor, &.{.{ .@"volatile" = true }}, m.asSlice(vol));
     try std.testing.expectEqualSlices(Decor, &.{ .{ .@"const" = true, .@"volatile" = true, .@"*" = .default }, .{} }, m.asSlice(cv_pointer));
     // const T *: a pointer to const, not a const pointer
     try std.testing.expect(cv_pointer != try m.getOrSet(a, &.{ .{ .@"*" = .default }, .{ .@"const" = true } }));
@@ -296,6 +311,15 @@ pub const Layout = struct {
     pub fn of(t: type) @This() {
         return .{ .size = @sizeOf(t), .alignment = @alignOf(t) };
     }
+};
+pub const CtInt = extern struct {
+    data: extern union {
+        limb: u64,
+        big: *const std.math.big.int.Const,
+    },
+    meta: u8,
+    pub const is_big: u8 = 1;
+    pub const is_neg: u8 = 2;
 };
 const DecorIdx = u30;
 pub const Type = struct {
@@ -327,7 +351,7 @@ pub const Type = struct {
             .ulonglong => .of(c_ulonglong),
             .float => .of(f32),
             .lfloat => .of(f64),
-            .int => .of(std.math.big.int.Const),
+            .int => .of(CtInt),
             .builtin => .of(BuiltinTypes),
             .type => .of(Type),
             .inlineast, .ast => .of(@import("ast.zig").Ast),
@@ -371,7 +395,7 @@ pub const TypeMap = struct {
     decors: DecorMap = .empty,
     entries: List(struct { Entry, Type.LayoutError!Layout }) = .empty,
     pub const empty: Self = .{};
-    pub fn levels(self: *const Self, t: Type) []const Decor {
+    pub inline fn levels(self: *const Self, t: Type) []const Decor {
         return self.decors.asSlice(t.decorators.decor);
     }
     pub fn withLevels(self: *Self, alloc: std.mem.Allocator, t: Type, lv: []const Decor) !Type {
@@ -439,12 +463,12 @@ pub const TypeMap = struct {
         }
         return .{ .size = std.mem.alignForward(usize, size, alignment), .alignment = alignment };
     }
-    pub fn cachedLayout(self: *const Self, idx: TypeIdx) Type.LayoutError!Layout {
+    pub inline fn cachedLayout(self: *const Self, idx: TypeIdx) Type.LayoutError!Layout {
         const i = @backingInt(idx);
         std.debug.assert(i >= first);
         return self.entries.items[i - first][1];
     }
-    pub fn get(self: *const Self, idx: TypeIdx) Entry {
+    pub inline fn get(self: *const Self, idx: TypeIdx) Entry {
         const i = @backingInt(idx);
         std.debug.assert(i >= first);
         return self.entries.items[i - first][0];

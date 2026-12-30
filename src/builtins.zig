@@ -40,7 +40,6 @@ const srcOf = State.srcOf;
 const isId = State.isId;
 const isSigned = State.isSigned;
 const isUser = State.isUser;
-const find = State.find;
 const teq = State.teq;
 const builtinNamed = State.builtinNamed;
 const Field = State.Field;
@@ -433,7 +432,7 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             try want(self, vs, 2, b, at);
             const x = try self.astOf(vs[0], at);
             if (x != .id) return self.fail(at, "@bind's name is a name, not {f}", .{x});
-            try self.bind(f.scope, x.id.gets(), vs[1], at);
+            try self.bindId(f.scope, x.id, vs[1], at);
             // a declaration is the value it names: @if[@bind[a, c], a, ...]
             return self.finish(i, vs[1]);
         },
@@ -441,11 +440,10 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             try want(self, vs, 1, b, at);
             const x = try self.astOf(vs[0], at);
             if (x != .id) return self.fail(at, "@unbind takes a name", .{});
-            const v = find(f.scope, x.id.gets());
+            const sym = try self.symOfRef(x.id);
+            const v = State.findAt(f.scope, sym, null);
             if (v == null or v.? == null) return self.fail(at, "`{s}` isn't bound", .{x.id.gets()});
-            self.seq += 1;
-            try f.scope.hidden.put(self.a, x.id.gets(), .{ .seq = self.seq, .val = v.?.? });
-            try f.scope.names.put(self.a, x.id.gets(), null);
+            try self.hideBound(f.scope, sym, x.id.gets());
             return self.finish(i, try self.voidVal());
         },
         .c => {

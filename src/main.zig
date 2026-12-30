@@ -15,7 +15,9 @@ test "inc" {
 }
 
 pub fn main(init: std.process.Init) !void {
-    const arena = init.arena.allocator();
+    // One allocator for the whole run, left to the OS on exit: compile-time
+    // values are built once and stay.
+    const arena = std.heap.c_allocator;
 
     const params = comptime clap.parseParamsComptime(
         \\-h, --help      Display this help and exit.
@@ -230,7 +232,6 @@ fn runTests(init: std.process.Init, a: std.mem.Allocator, dir: []const u8, zig: 
             return testFile(p.init, p.a, path, name, p.zig);
         }
     };
-    // init.arena is threadsafe
     var pool: Pool = .{ .init = init, .a = a, .dir = dir, .zig = zig, .names = names.items };
     const workers = @min(names.items.len, std.Thread.getCpuCount() catch 1);
     var group: std.Io.Group = .init;

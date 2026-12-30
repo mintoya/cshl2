@@ -75,6 +75,7 @@ pub fn build(b: *std.Build) void {
     });
 
     if (c_types) exe.root_module.addImport("aro", aro);
+    exe.root_module.link_libc = true;
 
     b.installArtifact(exe);
 
@@ -89,6 +90,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     if (c_types) cshl.addImport("aro", aro);
+    cshl.link_libc = true;
     const lsp = b.addExecutable(.{
         .name = "cshl-lsp",
         .root_module = b.createModule(.{
@@ -101,7 +103,10 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    b.installArtifact(lsp);
+    lsp.root_module.link_libc = true;
+    const install_lsp = b.addInstallArtifact(lsp, .{});
+    const lsp_step = b.step("lsp", "Build the language server");
+    lsp_step.dependOn(&install_lsp.step);
 
     const run_step = b.step("run", "Run the app");
 
@@ -115,12 +120,14 @@ pub fn build(b: *std.Build) void {
     const mod_tests = b.addTest(.{
         .root_module = exe.root_module,
     });
+    mod_tests.root_module.link_libc = true;
 
     const run_mod_tests = b.addRunArtifact(mod_tests);
 
     const exe_tests = b.addTest(.{
         .root_module = exe.root_module,
     });
+    exe_tests.root_module.link_libc = true;
 
     const run_exe_tests = b.addRunArtifact(exe_tests);
 

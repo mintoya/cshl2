@@ -74,15 +74,13 @@ def usingruntime =~ fn [t as type] inline {
     let val = t();
     def val2 =~ `'(val.`a);
     def encoded = '(anyfromid '`idfromany(val2 as any));
-    if (@isreferance typeof val2) (
-      '(let `a = `encoded),
-      '(def `a = `encoded))
+      if (@isreferance typeof val2) ('let, 'def)
+      |> ('(`_ `a = `encoded))
   })
   :push('@unfold)
 };
-usingruntime (structure [] {
-  def i = 0;
-});
+usingruntime structure [] { def i = 2;};
+@log i;
 fn [nargs as ii, args as @ptr(@ptr(uc))] ii {
   let out = file.Writer.init(file.stdout()):writer();
   out:write("hello world");

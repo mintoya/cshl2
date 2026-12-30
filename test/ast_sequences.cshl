@@ -15,6 +15,13 @@ def list = '([x,y]);
 comptime_assert(@ast_stringeq('([..`list]),"([] [] x y)"));
 comptime_assert(@ast_stringeq('([..`Ast.rest(list)]),"([] x y)"));
 
+// Nested unquotes consume their own inputs. Adjacent and escaped ones
+// keep their places even when a splice expands into several nodes.
+def a = 'one;
+def b = 'two;
+def mixed = '([`a, `('`b), ..`@get[nodes,0,`@len(nodes)], \`a, `b]);
+comptime_assert(@ast_stringeq(mixed, "([] one two x y (` a) two)"));
+
 fn [] ii {
   let n = 0 as ii;
   if true { n = n + 1; n = n + 1; };

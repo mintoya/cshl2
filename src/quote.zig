@@ -41,7 +41,6 @@ const srcOf = State.srcOf;
 const isId = State.isId;
 const isSigned = State.isSigned;
 const isUser = State.isUser;
-const find = State.find;
 const teq = State.teq;
 const builtinNamed = State.builtinNamed;
 const Field = State.Field;
@@ -52,53 +51,89 @@ const BargsSt = lower.BargsSt;
 const FileSt = lower.FileSt;
 const MethodSt = lower.MethodSt;
 
-pub fn collect(a: Allocator, node: *const Ast, jobs: *List(*const Ast)) !void {
-    if (node.* != .call or node.call.len == 0) return;
-    const items = node.call;
-    if (isId(items[0], "\\")) return;
-    if (isId(items[0], "`") and items.len == 2) {
-        try collect(a, &items[1], jobs);
-        try jobs.append(a, node);
-        return;
+/// Compile a quote's shape once. The unquoted expressions still run on
+/// each use, with the current scope, in the order they appear.
+pub const Plan = struct {
+    root: Template,
+    jobs: []const Template,
+};
+
+const Template = union(enum) {
+    literal: Ast,
+    input: usize,
+    spread: usize,
+    call: []const Template,
+
+    fn make(a: Allocator, node: Ast, jobs: *List(Template)) Allocator.Error!Template {
+        if (node != .call or node.call.len == 0) return .{ .literal = node };
+        const items = node.call;
+        if (items.len == 2 and isId(items[0], "\\")) return .{ .literal = items[1] };
+        if (items.len == 2 and isId(items[0], "`")) {
+            // Any unquotes inside this one supply its inputs.
+            const expr = try make(a, items[1], jobs);
+            try jobs.append(a, expr);
+            return .{ .input = jobs.items.len - 1 };
+        }
+        const before = jobs.items.len;
+        const children = try a.alloc(Template, items.len);
+        for (items, children) |it, *out| {
+            if (it == .call and it.call.len == 2 and isId(it.call[0], "..") and it.call[1] == .call and
+                it.call[1].call.len == 2 and isId(it.call[1].call[0], "`"))
+            {
+                out.* = .{ .spread = (try make(a, it.call[1], jobs)).input };
+            } else out.* = try make(a, it, jobs);
+        }
+        const t: Template = .{ .call = children };
+        if (jobs.items.len == before) return .{ .literal = try t.render(a, &.{}) };
+        return t;
     }
-    for (items) |*it| try collect(a, it, jobs);
+
+    fn render(t: Template, a: Allocator, inputs: []const Ast) Allocator.Error!Ast {
+        switch (t) {
+            .literal => |x| return x,
+            .input => |n| return inputs[n],
+            .spread => unreachable, // consumed by the enclosing call
+            .call => |children| {
+                var items = try List(Ast).initCapacity(a, children.len);
+                for (children) |child| {
+                    if (child == .spread) {
+                        const r = inputs[child.spread];
+                        if (r == .call) try items.appendSlice(a, r.call) else try items.append(a, r);
+                    } else try items.append(a, try child.render(a, inputs));
+                }
+                return .{ .call = items.items };
+            },
+        }
+    }
+};
+
+pub fn planFor(self: *State, node: *const Ast) Error!*const Plan {
+    const entry = try self.quotes.getOrPut(self.a, node);
+    if (!entry.found_existing) {
+        var jobs: List(Template) = .empty;
+        const root = try Template.make(self.a, node.*, &jobs);
+        entry.value_ptr.* = try self.new(Plan, .{ .root = root, .jobs = jobs.items });
+    }
+    return entry.value_ptr.*;
 }
 
-pub fn rebuild(self: *State, st: *QuoteSt, node: *const Ast) Error!Ast {
-    if (node.* != .call or node.call.len == 0) return node.*;
-    const items = node.call;
-    if (isId(items[0], "\\") and items.len == 2) return items[1];
-    if (isId(items[0], "`") and items.len == 2) return st.results.get(node).?;
-    var out = try List(Ast).initCapacity(self.a, items.len);
-    for (items) |*it| {
-        if (it.* == .call and it.call.len == 2 and isId(it.call[0], "..") and it.call[1] == .call and
-            it.call[1].call.len == 2 and isId(it.call[1].call[0], "`"))
-        {
-            const r = st.results.get(&it.call[1]).?;
-            if (r == .call) try out.appendSlice(self.a, r.call) else try out.append(self.a, r);
-            continue;
-        }
-        try out.append(self.a, try rebuild(self, st, it));
-    }
-    return .{ .call = out.items };
+pub fn start(self: *State, i: usize, node: *const Ast) Error!void {
+    const plan = try planFor(self, node);
+    if (plan.root == .literal) return self.finish(i, try self.astVal(plan.root.literal));
+    self.become(i, .quote, .{ .quote = .{ .plan = plan, .results = try self.a.alloc(Ast, plan.jobs.len) } });
 }
 
 pub fn stQuote(self: *State, i: usize) Error!void {
     const f = self.fr(i);
-    const st = f.p.quote;
-    const at = srcOf(f.node);
-    if (f.step == 1) {
-        const v = self.pop();
-        try st.results.put(self.a, st.jobs.items[st.k - 1], try toAst(self, f.cx, v, at));
-    }
-    if (st.k < st.jobs.items.len) {
-        const job = st.jobs.items[st.k];
+    const st = &f.p.quote;
+    if (st.k != 0) st.results[st.k - 1] = try toAst(self, f.cx, self.pop(), srcOf(f.node));
+    const inputs = st.results[0..st.k];
+    if (st.k < st.plan.jobs.len) {
+        const e = try st.plan.jobs[st.k].render(self.a, inputs);
         st.k += 1;
-        f.step = 1;
-        const e = try rebuild(self, st, &job.call[1]);
         return self.pushEval(e, f.scope, f.cx);
     }
-    return self.finish(i, try self.astVal(try rebuild(self, st, &st.root)));
+    return self.finish(i, try self.astVal(try st.plan.root.render(self.a, inputs)));
 }
 
 /// what an unquote splices: asts, integers and strings

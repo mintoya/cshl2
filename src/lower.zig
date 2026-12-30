@@ -19,11 +19,13 @@ const Type = types.Type;
 const TypeIdx = types.TypeIdx;
 const TypeMap = types.TypeMap;
 const Decor = types.Decor;
+const CtInt = types.CtInt;
 const B = types.BuiltinTypes;
 const ops = @import("ops.zig");
 const builtins = @import("builtins.zig");
 const call = @import("call.zig");
 const quote = @import("quote.zig");
+const expansion = @import("expansion.zig");
 const fmt = @import("fmt.zig");
 const irm = @import("ir.zig");
 const storage_map = @import("storage.zig");
@@ -77,6 +79,7 @@ pub const Function = struct {
     span: ?Span = null,
     /// when it was made: an @unbind after this doesn't hide a name from it
     seq: u64 = 0,
+    expansions: expansion.Policy = .unchecked,
     cache: std.StringHashMapUnmanaged(Cached) = .empty,
     versions: std.StringHashMapUnmanaged(*Version) = .empty,
 };
@@ -116,9 +119,104 @@ pub const Version = struct {
     }
 };
 
+/// A name interned once: scopes and lookups compare these, not strings.
+pub const Sym = u32;
+
+/// SrcRef is just where an id was written: hash its fields directly rather
+/// than through autoHash's generic byte hashing.
+const RefCtx = struct {
+    pub inline fn hash(_: RefCtx, r: SrcRef) u64 {
+        var x = @as(u64, @intFromPtr(r.src)) ^ ((@as(u64, r.off) << 32 | r.len) *% 0x9e3779b97f4a7c15);
+        x ^= x >> 33;
+        x *%= 0xff51afd7ed558ccd;
+        x ^= x >> 33;
+        return x;
+    }
+    pub inline fn eql(_: RefCtx, a: SrcRef, b: SrcRef) bool {
+        return a.src == b.src and a.off == b.off and a.len == b.len;
+    }
+};
+
+/// One binding in a scope. Bindings are allocated once and scopes refer to
+/// them by pointer, so a flattened visible table can be copied or shadowed
+/// without moving the binding itself.
+const Binding = struct {
+    sym: Sym,
+    name: []const u8,
+    val: ?Val,
+    owner: *Scope,
+};
+
+/// A flattened map from symbol to the nearest visible binding. A child scope
+/// shares its parent's table until it binds its own name; then the table is
+/// copied once and updated in place. An expected lookup is one hash probe.
+const Visible = struct {
+    slots: []?*Binding = &.{},
+    len: u32 = 0,
+
+    inline fn hash(sym: Sym) usize {
+        var x: usize = @as(usize, sym) *% 2654435761;
+        x ^= x >> 16;
+        return x;
+    }
+
+    inline fn findSlot(self: *const Visible, sym: Sym) usize {
+        const mask = self.slots.len - 1;
+        var i = hash(sym) & mask;
+        while (true) {
+            const b = self.slots[i] orelse return i;
+            if (b.sym == sym) return i;
+            i = (i + 1) & mask;
+        }
+    }
+
+    pub inline fn get(self: *const Visible, sym: Sym) ?*Binding {
+        if (self.slots.len == 0) return null;
+        const mask = self.slots.len - 1;
+        var i = hash(sym) & mask;
+        while (true) {
+            const b = self.slots[i] orelse return null;
+            if (b.sym == sym) return b;
+            i = (i + 1) & mask;
+        }
+    }
+
+    fn grow(self: *Visible, a: Allocator, cap: usize) !void {
+        const old = self.slots;
+        const ns = try a.alloc(?*Binding, cap);
+        @memset(ns, null);
+        self.slots = ns;
+        for (old) |maybe| {
+            const b = maybe orelse continue;
+            var i = hash(b.sym) & (cap - 1);
+            while (ns[i] != null) i = (i + 1) & (cap - 1);
+            ns[i] = b;
+        }
+    }
+
+    inline fn put(self: *Visible, a: Allocator, b: *Binding) !void {
+        if (self.slots.len == 0) try self.grow(a, 16);
+        var pos = self.findSlot(b.sym);
+        if (self.slots[pos] != null) {
+            self.slots[pos] = b;
+            return;
+        }
+        if ((self.len + 1) * 4 > self.slots.len * 3) {
+            try self.grow(a, self.slots.len * 2);
+            pos = self.findSlot(b.sym);
+        }
+        self.slots[pos] = b;
+        self.len += 1;
+    }
+};
+
 pub const Scope = struct {
     parent: ?*Scope,
-    names: std.StringArrayHashMapUnmanaged(?Val) = .empty,
+    /// own bindings in declaration order, for struct layout and @fieldname
+    entries: List(*Binding) = .empty,
+    /// all bindings visible from here, flattened and hash indexed by Sym
+    visible: *Visible,
+    owns_visible: bool = false,
     kind: Kind,
     this: ?TypeIdx = null,
     ret: ?Type = null,
@@ -126,11 +224,19 @@ pub const Scope = struct {
     /// a function's scope: when the function was made
     seen: ?u64 = null,
     /// names @unbind hid here, when, and what they were
-    hidden: std.StringHashMapUnmanaged(struct { seq: u64, val: Val }) = .empty,
+    hidden: std.AutoHashMapUnmanaged(Sym, struct { seq: u64, val: Val }) = .empty,
     /// a struct's block: the storage it makes, compile-time memory from
     /// alloc on and body's registers from regs on. its fields are views of that
     own: ?struct { alloc: u64, body: ?*Version, regs: usize } = null,
     pub const Kind = enum { root, file, block, func };
+    pub inline fn ownBinding(s: *const Scope, sym: Sym) ?*Binding {
+        for (s.entries.items) |b| if (b.sym == sym) return b;
+        return null;
+    }
+    pub fn ownVal(s: *const Scope, sym: Sym) ?Val {
+        const b = s.ownBinding(sym) orelse return null;
+        return b.val;
+    }
 };
 
 pub const Arg = union(enum) { ast: Ast, val: Val };
@@ -148,11 +254,13 @@ pub const Prof = struct {
     tag_n: [ntags]u64 = @splat(0),
     b_ns: [nbs]u64 = @splat(0),
     b_n: [nbs]u64 = @splat(0),
+    builtin: ?B = null,
     fn_ns: std.AutoArrayHashMapUnmanaged(*Function, struct { ns: u64 = 0, n: u64 = 0 }) = .empty,
     top_ns: u64 = 0,
-    /// calls started, by how they run, and compile-time calls the cache answered
+    /// Calls by execution mode, and hits in the two caches.
     modes: [5]u64 = @splat(0),
     ct_hits: u64 = 0,
+    macro_hits: u64 = 0,
 
     pub fn report(p: *Prof, s: *State, w: *std.Io.Writer) !void {
         const ms = struct {
@@ -163,7 +271,7 @@ pub const Prof = struct {
         try w.print("evaluator: {d} steps, {d:.1} ms\n\nby frame:\n", .{ p.steps, ms(p.total_ns) });
         inline for (@typeInfo(Tag).@"enum".field_names, 0..) |fname, k| if (p.tag_n[k] != 0)
             try w.print("  {s:<10} {d:>9.1} ms {d:>10} steps\n", .{ fname, ms(p.tag_ns[k]), p.tag_n[k] });
-        try w.print("\ncalls: macro {d}, inline {d}, compile-time {d} ({d} cached), interpreted {d}, runtime {d}\n", .{ p.modes[0], p.modes[1], p.modes[2], p.ct_hits, p.modes[3], p.modes[4] });
+        try w.print("\ncalls: macro {d} ({d} cached), inline {d}, compile-time {d} ({d} cached), interpreted {d}, runtime {d}\n", .{ p.modes[0], p.macro_hits, p.modes[1], p.modes[2], p.ct_hits, p.modes[3], p.modes[4] });
         // the builtins and functions that took the most
         const Row = struct { name: []const u8, ns: u64, n: u64 };
         var rows: std.ArrayList(Row) = .empty;
@@ -199,6 +307,7 @@ pub const CallSt = struct {
     callee: *Scope,
     caller: *Scope,
     ccx: ?*Version,
+    expansion_cache: ?*expansion.Cache = null,
     declaring: bool = false,
     pi: usize = 0,
     ptypes: List(Type) = .empty,
@@ -237,9 +346,8 @@ pub const BlockSt = struct {
 pub const IfSt = struct { args: []const Ast, cond: Reg = 0, res: ?Val = null, then_void: bool = false };
 pub const LoopSt = struct { serial: u32, res: ?Val = null };
 pub const QuoteSt = struct {
-    root: Ast,
-    jobs: List(*const Ast) = .empty,
-    results: std.AutoHashMapUnmanaged(*const Ast, Ast) = .empty,
+    plan: *const quote.Plan,
+    results: []Ast,
     k: usize = 0,
 };
 /// Bindings and initialization belong to the constructor, separate from layout.
@@ -265,7 +373,7 @@ pub const P = union(enum) {
     blk: *BlockSt,
     ifs: *IfSt,
     loop: *LoopSt,
-    quote: *QuoteSt,
+    quote: QuoteSt,
     file: *FileSt,
     comp: *CompSt,
     apply: *ApplySt,
@@ -318,7 +426,7 @@ pub const Frame = struct {
     /// call as it was written, so code the macro wrote is put there
     site: ?Span = null,
     /// a method call's receiver name: unbound when the call is done
-    unbind: ?struct { scope: *Scope, name: []const u8 } = null,
+    unbind: ?struct { scope: *Scope, sym: Sym, name: []const u8 } = null,
 };
 
 /// the text a node was written as: in each file its leaves are in, from
@@ -407,6 +515,10 @@ pub const State = struct {
     pages: std.AutoHashMapUnmanaged(usize, Page) = .empty,
     /// the page being filled, for each slot size
     slot_pages: [slot_sizes.len]?*SlotPage = @splat(null),
+    binding_chunk: []Binding = &.{},
+    binding_used: usize = 0,
+    visible_chunk: []Visible = &.{},
+    visible_used: usize = 0,
     /// the rest of the current chunk, which pages are cut from
     chunk_next: usize = 0,
     chunk_end: usize = 0,
@@ -416,10 +528,14 @@ pub const State = struct {
     last_loc: ?*const SrcRef = null,
     vals: List(Val) = .empty,
     root: *Scope = undefined,
+    quotes: std.AutoHashMapUnmanaged(*const Ast, *const quote.Plan) = .empty,
     files: std.StringHashMapUnmanaged(FileEntry) = .empty,
     /// a file's text by its whole path, read in place of what's on disk: an
     /// editor's unsaved buffers
     sources: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// interned names: text -> id, and each source identifier's id once seen
+    symbols: std.StringHashMapUnmanaged(Sym) = .empty,
+    ref_syms: std.HashMapUnmanaged(SrcRef, Sym, RefCtx, std.hash_map.default_max_load_percentage) = .empty,
     includes: List([]const u8) = .empty,
     /// what the includes declare: C types, for @c(type, X) and @opaqueType
     cinfo: cinfo.CInfo = .{},
@@ -476,7 +592,8 @@ pub const State = struct {
             .{ "as", .as },      .{ "=", .@"=" },       .{ ".", .@"." },   .{ ":", .@":" },
             .{ "{}", .@"{}" },   .{ "[]", .unfold },
         };
-        for (opnames) |o| try s.root.names.put(a, o[0], try s.builtinVal(o[1]));
+        for (opnames) |o|
+            try s.bind(s.root, o[0], try s.builtinVal(o[1]), null);
         s.init = try s.newVersion(null, &.{}, s.mk(.void));
         return s;
     }
@@ -525,6 +642,7 @@ pub const State = struct {
         return switch (node) {
             .nil, .str, .num, .id => |r| r,
             .call => |items| for (items) |it| {
+                if (it == .id) break it.id;
                 if (srcOf(it)) |r| break r;
             } else null,
         };
@@ -535,10 +653,10 @@ pub const State = struct {
 
     // ------------------------------------------------------------ types
 
-    pub fn mk(_: *State, raw: TypeIdx) Type {
+    pub inline fn mk(_: *State, raw: TypeIdx) Type {
         return .{ .raw = raw };
     }
-    pub fn levels(self: *State, t: Type) []const Decor {
+    pub inline fn levels(self: *State, t: Type) []const Decor {
         return self.types.levels(t);
     }
     pub fn withLevels(self: *State, t: Type, lv: []const Decor) Error!Type {
@@ -568,8 +686,8 @@ pub const State = struct {
         n[0].@"volatile" = n[0].@"volatile" or q.@"volatile";
         return self.withLevels(t, n);
     }
-    pub fn isPtr(self: *State, t: Type) bool {
-        return self.levels(t).len > 1;
+    pub inline fn isPtr(self: *State, t: Type) bool {
+        return t.decorators.decor != 0 and self.levels(t).len > 1;
     }
     /// whether t is compile time, or leads to what is through its addresses
     pub fn reachesCt(self: *State, t: Type, depth: u8) Error!bool {
@@ -609,7 +727,7 @@ pub const State = struct {
         r.decorators.@"&" = false;
         return r;
     }
-    pub fn deref(t: Type) Type {
+    pub inline fn deref(t: Type) Type {
         var r = t;
         r.decorators.@"&" = false;
         return r;
@@ -618,7 +736,12 @@ pub const State = struct {
     /// const/volatile of its own level
     pub fn unq(self: *State, t: Type) Error!Type {
         var r = deref(t);
+        if (t.decorators.decor == 0) return r;
         const lv = self.levels(t);
+        if (lv.len == 1) {
+            r.decorators.decor = 0;
+            return r;
+        }
         if (lv[0].@"comptime" or lv[0].@"const" or lv[0].@"volatile") {
             const n = try self.a.dupe(Decor, lv);
             n[0].@"comptime" = false;
@@ -628,7 +751,7 @@ pub const State = struct {
         }
         return r;
     }
-    pub fn teq(a: Type, b: Type) bool {
+    pub inline fn teq(a: Type, b: Type) bool {
         return a.raw == b.raw and
             a.decorators.@"&" == b.decorators.@"&" and a.decorators.rest == b.decorators.rest and a.decorators.decor == b.decorators.decor;
     }
@@ -637,9 +760,8 @@ pub const State = struct {
     }
     /// only ever known while compiling
     pub fn isCt(self: *State, t: Type) bool {
-        if (self.levels(t)[0].@"comptime") return true;
         if (t.raw.get_comptime() != null) return true;
-        if (self.isPtr(t)) return false;
+        if (t.decorators.decor != 0 and self.levels(t)[0].@"comptime") return true;
         // an array or struct holding what's only known while compiling is too
         if (self.entry(t)) |e| switch (e) {
             .arr => |a| return self.isCt(a.elem),
@@ -848,7 +970,7 @@ pub const State = struct {
         self.chunk_next += n;
         return base;
     }
-    pub fn rd(comptime X: type, v: Val) *X {
+    pub inline fn rd(comptime X: type, v: Val) *X {
         return @ptrCast(@alignCast(v.loc.mem));
     }
     pub fn newMem(self: *State, t: Type) Error!Val {
@@ -856,7 +978,9 @@ pub const State = struct {
         return .{ .T = t, .loc = .{ .mem = bytes } };
     }
     pub fn of(self: *State, t: Type, comptime X: type, x: X) Error!Val {
-        const v = try self.newMem(t);
+        // X is the compile-time representation of t. Its size is already
+        // known, even for the many temporary asts made during expansion.
+        const v: Val = .{ .T = t, .loc = .{ .mem = try self.memTyped(@sizeOf(X), deref(t)) } };
         rd(X, v).* = x;
         return v;
     }
@@ -880,10 +1004,46 @@ pub const State = struct {
     pub fn astVal(self: *State, x: Ast) Error!Val {
         return self.of(self.mk(.ast), Ast, x);
     }
+    pub fn smallInt(self: *State, mag: u64, positive: bool) Error!Val {
+        const i: CtInt = .{
+            .data = .{ .limb = mag },
+            .meta = if (mag != 0 and !positive) CtInt.is_neg else 0,
+        };
+        return self.of(self.mk(.int), CtInt, i);
+    }
     pub fn intVal(self: *State, x: BigConst) Error!Val {
-        return self.of(self.mk(.int), BigConst, x);
+        if (x.limbs.len == 0) return self.smallInt(0, true);
+        if (x.limbs.len == 1) if (std.math.cast(u64, x.limbs[0])) |mag|
+            return self.smallInt(mag, x.positive or mag == 0);
+        const p = try self.a.create(BigConst);
+        p.* = x;
+        return self.of(self.mk(.int), CtInt, .{
+            .data = .{ .big = p },
+            .meta = CtInt.is_big,
+        });
     }
     pub fn intOf(self: *State, x: anytype) Error!Val {
+        switch (@typeInfo(@TypeOf(x))) {
+            .int => |info| switch (info.signedness) {
+                .signed => if (info.bits <= 127) {
+                    const v: i128 = @intCast(x);
+                    const neg = v < 0;
+                    const mag: u128 = @intCast(if (neg) -v else v);
+                    if (std.math.cast(u64, mag)) |m| return self.smallInt(m, !neg);
+                },
+                .unsigned => if (info.bits <= 64) {
+                    return self.smallInt(@intCast(x), true);
+                },
+            },
+            .comptime_int => {
+                if (x >= 0) {
+                    if (x <= std.math.maxInt(u64)) return self.smallInt(@intCast(x), true);
+                } else if (-x <= std.math.maxInt(u64)) {
+                    return self.smallInt(@intCast(-x), false);
+                }
+            },
+            else => {},
+        }
         var m = try BigM.init(self.a);
         try m.set(x);
         return self.intVal(m.toConst());
@@ -929,14 +1089,29 @@ pub const State = struct {
         try self.readNow(cx, v, at);
         return rd(u8, v).* != 0;
     }
-    const digit_limbs = [_]std.math.big.Limb{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
     const zero_limbs = [_]std.math.big.Limb{0};
     /// a known int's value: zeroed storage, as an int that was never set
     /// has, is 0
-    pub fn rdInt(v: Val) BigConst {
-        const b = rd(BigConst, v).*;
-        if (b.limbs.len == 0) return .{ .limbs = &zero_limbs, .positive = true };
-        return b;
+    pub inline fn rdInt(v: Val) BigConst {
+        const i = rd(CtInt, v);
+        if (i.meta & CtInt.is_big != 0) {
+            const b = i.data.big.*;
+            if (b.limbs.len == 0) return .{ .limbs = &zero_limbs, .positive = true };
+            return b;
+        }
+        const mag = i.data.limb;
+        if (mag == 0) return .{ .limbs = &zero_limbs, .positive = true };
+        const limb: *const std.math.big.Limb = @ptrCast(&i.data.limb);
+        return .{
+            .limbs = limb[0..1],
+            .positive = (i.meta & CtInt.is_neg) == 0,
+        };
+    }
+    pub inline fn smallIntVal(v: Val) ?i128 {
+        const i = rd(CtInt, v);
+        if (i.meta & CtInt.is_big != 0) return null;
+        const mag: i128 = @intCast(i.data.limb);
+        return if (i.meta & CtInt.is_neg != 0) -mag else mag;
     }
     pub fn bigOf(self: *State, cx: ?*Version, v: Val, at: ?SrcRef) Error!BigConst {
         const t = deref(v.T);
@@ -950,6 +1125,9 @@ pub const State = struct {
         return self.fail(at, "expected an integer, got a {f}", .{fmt.fmtT(self, t)});
     }
     pub fn usizeOf(self: *State, cx: ?*Version, v: Val, at: ?SrcRef) Error!usize {
+        const t = deref(v.T);
+        if (t.raw == .int and !self.isPtr(t)) if (smallIntVal(v)) |x|
+            if (x >= 0 and x <= std.math.maxInt(usize)) return @intCast(x);
         const b = try self.bigOf(cx, v, at);
         return b.toInt(usize) catch self.fail(at, "{f} is out of range", .{b});
     }
@@ -1297,32 +1475,75 @@ pub const State = struct {
 
     pub fn newScope(self: *State, parent: ?*Scope, kind: Scope.Kind, dir: []const u8) Error!*Scope {
         const s = try self.a.create(Scope);
-        s.* = .{ .parent = parent, .kind = kind, .dir = dir };
+        if (parent) |p| {
+            s.* = .{ .parent = p, .visible = p.visible, .kind = kind, .dir = dir };
+        } else {
+            const v = try self.newVisible();
+            v.* = .{};
+            s.* = .{ .parent = null, .visible = v, .owns_visible = true, .kind = kind, .dir = dir };
+        }
         return s;
+    }
+    fn newVisible(self: *State) Error!*Visible {
+        if (self.visible_used == self.visible_chunk.len) {
+            self.visible_chunk = try self.a.alloc(Visible, 256);
+            self.visible_used = 0;
+        }
+        const v = &self.visible_chunk[self.visible_used];
+        self.visible_used += 1;
+        return v;
+    }
+    fn newBinding(self: *State) Error!*Binding {
+        if (self.binding_used == self.binding_chunk.len) {
+            self.binding_chunk = try self.a.alloc(Binding, 256);
+            self.binding_used = 0;
+        }
+        const b = &self.binding_chunk[self.binding_used];
+        self.binding_used += 1;
+        return b;
     }
     pub fn child(self: *State, s: *Scope, kind: Scope.Kind) Error!*Scope {
         return self.newScope(s, kind, s.dir);
     }
+    pub fn symOf(self: *State, name: []const u8) Error!Sym {
+        if (self.symbols.get(name)) |sym| return sym;
+        const sym: Sym = @intCast(self.symbols.count());
+        try self.symbols.put(self.a, name, sym);
+        return sym;
+    }
+    pub fn symOfRef(self: *State, r: SrcRef) Error!Sym {
+        if (self.ref_syms.get(r)) |sym| return sym;
+        const sym = try self.symOf(r.gets());
+        try self.ref_syms.put(self.a, r, sym);
+        return sym;
+    }
     /// what name is bound to from s. a name hidden by @unbind is hidden from
     /// functions made after the @unbind, not from the ones made before it
-    pub fn find(s: *Scope, name: []const u8) ??Val {
-        var seen: ?u64 = null;
+    pub fn findAt(s: *Scope, sym: Sym, seq: ?u64) ??Val {
+        if (s.visible.get(sym)) |b| if (b.val != null) return b.val;
+        // misses can be a binding added to an ancestor after this scope's
+        // visible table was copied, an @unbind, or a lookup that needs the
+        // historical binding for a function made before an @unbind
+        var seen = seq;
         var it: ?*Scope = s;
         while (it) |sc| : (it = sc.parent) {
-            if (sc.names.get(name)) |v| {
-                if (v != null) return v;
-                if (seen) |t| if (sc.hidden.get(name)) |h| if (h.seq > t) return h.val;
+            if (sc.ownBinding(sym)) |b| {
+                if (b.val != null) return b.val;
+                if (seen) |t| if (sc.hidden.get(sym)) |h| if (h.seq > t) return h.val;
                 return @as(?Val, null);
             }
             if (seen == null) seen = sc.seen;
         }
         return null;
     }
+    pub fn findName(self: *State, s: *Scope, name: []const u8) Error!??Val {
+        return findAt(s, try self.symOf(name), null);
+    }
     /// Constructor parameters belong to the same version as the body.
-    fn outsideBlock(s: *Scope, name: []const u8, v: Val) bool {
+    fn outsideBlock(s: *Scope, sym: Sym, v: Val) bool {
         var it: ?*Scope = s;
         while (it) |sc| : (it = sc.parent) {
-            if (sc.names.get(name) != null) return false;
+            if (sc.ownBinding(sym) != null) return false;
             if (sc.own) |own|
                 return own.body != v.loc.reg.ver.body();
         }
@@ -1331,15 +1552,70 @@ pub const State = struct {
     pub fn lookup(self: *State, s: *Scope, name: []const u8, at: ?SrcRef) Error!Val {
         if (name.len > 1 and name[0] == '@') return self.builtinVal(builtinNamed(name[1..]) orelse
             return self.fail(at, "{s} isn't a builtin", .{name}));
-        const v = find(s, name) orelse return self.fail(at, "`{s}` isn't bound", .{name});
+        const v = findAt(s, try self.symOf(name), null) orelse return self.fail(at, "`{s}` isn't bound", .{name});
         return v orelse self.fail(at, "`{s}` isn't bound", .{name});
     }
+    pub fn lookupId(self: *State, s: *Scope, r: SrcRef) Error!Val {
+        const name = r.gets();
+        if (name.len > 1 and name[0] == '@') return self.builtinVal(builtinNamed(name[1..]) orelse
+            return self.fail(r, "{s} isn't a builtin", .{name}));
+        const v = findAt(s, try self.symOfRef(r), null) orelse return self.fail(r, "`{s}` isn't bound", .{name});
+        return v orelse self.fail(r, "`{s}` isn't bound", .{name});
+    }
     pub fn bind(self: *State, s: *Scope, name: []const u8, v: Val, at: ?SrcRef) Error!void {
-        if (s.names.get(name)) |old| if (old != null)
-            return self.fail(at, "`{s}` is already bound in this scope", .{name});
-        try s.names.put(self.a, name, v);
+        return self.bindSym(s, try self.symOf(name), name, v, at);
+    }
+    pub fn bindId(self: *State, s: *Scope, r: SrcRef, v: Val, at: ?SrcRef) Error!void {
+        return self.bindSym(s, try self.symOfRef(r), r.gets(), v, at);
+    }
+    fn ownBound(s: *Scope, sym: Sym) ?*Binding {
+        if (s.entries.items.len <= 4) {
+            for (s.entries.items) |b| if (b.sym == sym) return b;
+            return null;
+        }
+        if (s.visible.get(sym)) |b| if (b.owner == s) return b;
+        return null;
+    }
+    fn visOwn(self: *State, s: *Scope) Error!void {
+        if (s.owns_visible) return;
+        const old = s.visible;
+        const v = try self.newVisible();
+        v.* = .{ .len = old.len };
+        if (old.slots.len != 0) v.slots = try self.a.dupe(?*Binding, old.slots);
+        s.visible = v;
+        s.owns_visible = true;
+    }
+    fn bindSym(self: *State, s: *Scope, sym: Sym, name: []const u8, v: Val, at: ?SrcRef) Error!void {
+        if (ownBound(s, sym)) |b| {
+            if (b.val != null)
+                return self.fail(at, "`{s}` is already bound in this scope", .{name});
+            b.val = v;
+            if (v.loc == .mem and !self.isPtr(v.T) and v.T.raw == .Fn)
+                if (!self.fn_names.contains(rd(u32, v).*)) try self.fn_names.put(self.a, rd(u32, v).*, name);
+            return;
+        }
+        const b = try self.newBinding();
+        b.* = .{ .sym = sym, .name = name, .val = v, .owner = s };
+        try s.entries.append(self.a, b);
+        try self.visOwn(s);
+        try s.visible.put(self.a, b);
         if (v.loc == .mem and !self.isPtr(v.T) and v.T.raw == .Fn)
             if (!self.fn_names.contains(rd(u32, v).*)) try self.fn_names.put(self.a, rd(u32, v).*, name);
+    }
+    pub fn hideBound(self: *State, s: *Scope, sym: Sym, name: []const u8) Error!void {
+        const found = State.findAt(s, sym, null) orelse return self.fail(null, "`{s}` isn't bound", .{name});
+        const val = found orelse return self.fail(null, "`{s}` isn't bound", .{name});
+        self.seq += 1;
+        try s.hidden.put(self.a, sym, .{ .seq = self.seq, .val = val });
+        if (ownBound(s, sym)) |b| {
+            b.val = null;
+            return;
+        }
+        const b = try self.newBinding();
+        b.* = .{ .sym = sym, .name = name, .val = null, .owner = s };
+        try s.entries.append(self.a, b);
+        try self.visOwn(s);
+        try s.visible.put(self.a, b);
     }
     pub fn builtinNamed(name: []const u8) ?B {
         return std.meta.stringToEnum(B, name);
@@ -1347,7 +1623,7 @@ pub const State = struct {
 
     // ------------------------------------------------------------ frames
 
-    pub fn fr(self: *State, i: usize) *Frame {
+    pub inline fn fr(self: *State, i: usize) *Frame {
         return &self.frames.items[i];
     }
     pub fn push(self: *State, f: Frame) Error!void {
@@ -1356,6 +1632,10 @@ pub const State = struct {
         try self.frames.append(self.a, x);
     }
     pub fn pushEval(self: *State, node: Ast, scope: *Scope, cx: ?*Version) Error!void {
+        // A compile-time atom finishes immediately. There is no register
+        // to materialize and no frame to resume. Keep the frame for Seen.
+        if (cx == null and node != .call and self.seen == null)
+            return self.vals.append(self.a, try self.atom(node, scope, self.frames.items.len));
         try self.push(.{ .tag = .eval, .node = node, .scope = scope, .cx = cx, .base = 0 });
     }
     pub fn finish(self: *State, i: usize, v0: Val) Error!void {
@@ -1371,12 +1651,7 @@ pub const State = struct {
         {
             v = regVal(ver, try self.materialize(ver, v, srcOf(f.node)), v.T, false);
         };
-        if (f.unbind) |u| {
-            // as @unbind: functions made during the call still see it
-            self.seq += 1;
-            try u.scope.hidden.put(self.a, u.name, .{ .seq = self.seq, .val = u.scope.names.get(u.name).?.? });
-            try u.scope.names.put(self.a, u.name, null);
-        }
+        if (f.unbind) |u| try self.hideBound(u.scope, u.sym, u.name);
         self.vals.items.len = f.base;
         self.frames.items.len = i;
         try self.vals.append(self.a, v);
@@ -1414,10 +1689,10 @@ pub const State = struct {
             gop.value_ptr.bytes = m;
         } else |_| {};
     }
-    pub fn pop(self: *State) Val {
+    pub inline fn pop(self: *State) Val {
         return self.vals.pop().?;
     }
-    pub fn become(self: *State, i: usize, tag: Tag, p: P) void {
+    pub inline fn become(self: *State, i: usize, tag: Tag, p: P) void {
         const f = self.fr(i);
         f.tag = tag;
         f.p = p;
@@ -1509,12 +1784,11 @@ pub const State = struct {
         const i = self.frames.items.len - 1;
         const f = self.fr(i);
         const tag = f.tag;
-        var b: ?B = null;
-        if (tag == .bargs) b = f.p.bargs.b;
-        if (tag == .eval and f.step == 0 and f.node == .call and f.node.call.len > 0 and f.node.call[0] == .id) {
-            const name = f.node.call[0].id.gets();
-            if (name.len > 1 and name[0] == '@') b = builtinNamed(name[1..]);
-        }
+        // A builtin can start and finish in one step, including operators
+        // found by name. Nested runs have their own current builtin.
+        const outer = p.builtin;
+        defer p.builtin = outer;
+        p.builtin = if (tag == .bargs) f.p.bargs.b else null;
         var func: ?*Function = null;
         var k = i + 1;
         while (k > 0) {
@@ -1531,7 +1805,7 @@ pub const State = struct {
         p.total_ns += dt;
         p.tag_ns[@intFromEnum(tag)] += dt;
         p.tag_n[@intFromEnum(tag)] += 1;
-        if (b) |x| {
+        if (p.builtin) |x| {
             p.b_ns[@intFromEnum(x)] += dt;
             p.b_n[@intFromEnum(x)] += 1;
         }
@@ -1564,51 +1838,57 @@ pub const State = struct {
 
     // ------------------------------------------------------------ eval
 
-    pub fn isId(x: Ast, s: []const u8) bool {
-        return x == .id and std.mem.eql(u8, x.id.gets(), s);
+    pub inline fn isId(x: Ast, s: []const u8) bool {
+        return x == .id and x.id.len == s.len and std.mem.eql(u8, x.id.gets(), s);
+    }
+
+    fn atom(self: *State, node: Ast, scope: *Scope, i: usize) Error!Val {
+        return switch (node) {
+            .nil => self.voidVal(),
+            .num => |r| self.intFromText(r.gets(), r),
+            .str => |r| self.strVal(try unescape(self.a, r.gets())),
+            .id => |r| blk: {
+                const name = r.gets();
+                const v = try self.lookupId(scope, r);
+                // Constructor bodies cannot capture another function's registers.
+                if (v.loc == .reg and outsideBlock(scope, try self.symOfRef(r), v) and !call.underTypeof(self, i))
+                    return self.fail(r, "can't use a runtime value from outside it: `{s}` is outside this struct's block", .{name});
+                break :blk v;
+            },
+            .call => unreachable,
+        };
     }
 
     pub fn stEval(self: *State, i: usize) Error!void {
         const f = self.fr(i);
-        const at = srcOf(f.node);
         switch (f.step) {
             0 => switch (f.node) {
-                .nil => return self.finish(i, try self.voidVal()),
-                .num => |r| return self.finish(i, try self.intFromText(r.gets(), at)),
-                .str => |r| return self.finish(i, try self.strVal(try unescape(self.a, r.gets()))),
-                .id => |r| {
-                    const v = try self.lookup(f.scope, r.gets(), at);
-                    // Constructor bodies cannot capture another function's registers.
-                    if (v.loc == .reg and outsideBlock(f.scope, r.gets(), v) and !call.underTypeof(self, i))
-                        return self.fail(at, "can't use a runtime value from outside it: `{s}` is outside this struct's block", .{r.gets()});
-                    return self.finish(i, v);
-                },
+                .nil, .num, .str, .id => return self.finish(i, try self.atom(f.node, f.scope, i)),
                 .call => |items| {
                     if (items.len == 0) return self.failN(f.node, "cannot evaluate an empty call", .{});
                     const head = items[0];
                     if (head == .id) {
                         const name = head.id.gets();
-                        if (std.mem.eql(u8, name, "'")) {
-                            if (items.len != 2) return self.failN(f.node, "' takes one argument", .{});
-                            const st = try self.new(QuoteSt, .{ .root = items[1] });
-                            quote.collect(self.a, &st.root, &st.jobs) catch return error.OutOfMemory;
-                            self.become(i, .quote, .{ .quote = st });
-                            return;
-                        }
-                        if (std.mem.eql(u8, name, "`")) {
-                            if (items.len != 2) return self.failN(f.node, "` takes one argument", .{});
-                            f.step = 2;
-                            return self.pushEval(items[1], f.scope, f.cx);
-                        }
-                        if (std.mem.eql(u8, name, "\\") or std.mem.eql(u8, name, ".."))
-                            return self.failN(f.node, "{s} only means something inside a quote", .{name});
                         if (name.len > 1 and name[0] == '@') {
                             const b = builtinNamed(name[1..]) orelse return self.failN(head, "{s} isn't a builtin", .{name});
                             return self.startBuiltin(i, b, items[1..]);
                         }
+                        if (name.len == 1 and name[0] == '\'') {
+                            if (items.len != 2) return self.failN(f.node, "' takes one argument", .{});
+                            return quote.start(self, i, &items[1]);
+                        }
+                        if (name.len == 1 and name[0] == '`') {
+                            if (items.len != 2) return self.failN(f.node, "` takes one argument", .{});
+                            f.step = 2;
+                            return self.pushEval(items[1], f.scope, f.cx);
+                        }
+                        if ((name.len == 1 and name[0] == '\\') or std.mem.eql(u8, name, ".."))
+                            return self.failN(f.node, "{s} only means something inside a quote", .{name});
+                        if (f.cx == null and self.seen == null)
+                            return self.evalCallee(i, try self.atom(head, f.scope, i + 1));
                     }
                     if (head == .call and head.call.len == 3 and head.call[0] == .id) {
-                        const hv = find(f.scope, head.call[0].id.gets());
+                        const hv = findAt(f.scope, try self.symOfRef(head.call[0].id), null);
                         if (hv != null and hv.? != null and deref(hv.?.?.T).raw == .builtin and rd(B, hv.?.?).* == .@":") {
                             const m = head.call[2];
                             var name: []const u8 = undefined;
@@ -1630,27 +1910,10 @@ pub const State = struct {
                     return self.pushEval(head, f.scope, f.cx);
                 },
             },
-            1 => {
-                const callee = self.pop();
-                const items = f.node.call;
-                // x.name or x = y with . or = overloaded: x is worked out
-                // first, once, and the overload gets a fresh name bound to it
-                // (a reference stays one), as x:f(args)'s method does, so
-                // splicing it twice doesn't do x twice. name and y are as written
-                if (items.len == 3 and (isId(items[0], ".") or isId(items[0], "=")) and deref(callee.T).raw == .Fn and !self.isPtr(callee.T)) {
-                    try self.vals.append(self.a, callee);
-                    f.step = 3;
-                    return self.pushEval(items[1], f.scope, f.cx);
-                }
-                if (deref(callee.T).raw == .builtin and !self.isPtr(callee.T))
-                    return self.startBuiltin(i, rd(B, callee).*, items[1..]);
-                const args = try self.a.alloc(Arg, items.len - 1);
-                for (items[1..], 0..) |x, k| args[k] = .{ .ast = x };
-                return self.callValue(i, callee, args);
-            },
+            1 => return self.evalCallee(i, self.pop()),
             2 => {
                 const v = self.pop();
-                const x = try self.astOf(v, at);
+                const x = try self.astOf(v, srcOf(f.node));
                 f.step = 0;
                 f.node = x;
             },
@@ -1666,13 +1929,40 @@ pub const State = struct {
         }
     }
 
-    pub fn intFromText(self: *State, text: []const u8, at: ?SrcRef) Error!Val {
-        // Small indices dominate syntax manipulation. Each value still has
-        // its own storage, but the immutable magnitude can be shared.
-        if (text.len == 1 and std.ascii.isDigit(text[0])) {
-            const i = text[0] - '0';
-            return self.intVal(.{ .limbs = digit_limbs[i..][0..1], .positive = true });
+    fn evalCallee(self: *State, i: usize, callee: Val) Error!void {
+        const f = self.fr(i);
+        const items = f.node.call;
+        if (callee.T.raw == .builtin and !self.isPtr(callee.T))
+            return self.startBuiltin(i, rd(B, callee).*, items[1..]);
+        if (callee.T.raw == .Fn and !self.isPtr(callee.T)) {
+            // x.name or x = y with . or = overloaded: x is worked out
+            // first, once, and the overload gets a fresh name bound to it
+            // (a reference stays one), as x:f(args)'s method does, so
+            // splicing it twice doesn't do x twice. name and y are as written
+            if (items.len == 3 and (isId(items[0], ".") or isId(items[0], "="))) {
+                try self.vals.append(self.a, callee);
+                f.step = 3;
+                return self.pushEval(items[1], f.scope, f.cx);
+            }
+            const func = self.functions.items[rd(u32, callee).*];
+            if (try expansion.start(self, i, func, items)) return;
         }
+        const args = try self.a.alloc(Arg, items.len - 1);
+        for (items[1..], 0..) |x, k| args[k] = .{ .ast = x };
+        return self.callValue(i, callee, args);
+    }
+
+    pub fn expand(self: *State, i: usize, x: Ast) Error!void {
+        const f = self.fr(i);
+        // The first call's location applies to the macro's own expansions.
+        if (f.site == null) f.site = try Span.of(self.a, f.node);
+        f.node = x;
+        self.become(i, .eval, .none);
+    }
+
+    pub fn intFromText(self: *State, text: []const u8, at: ?SrcRef) Error!Val {
+        if (text.len == 1 and text[0] >= '0' and text[0] <= '9')
+            return self.smallInt(text[0] - '0', true);
         var neg = false;
         var t = text;
         if (t.len > 0 and t[0] == '-') {
@@ -1685,6 +1975,31 @@ pub const State = struct {
             .{ 2, t[2..] }
         else
             .{ 10, t };
+        if (digits.len > 0) {
+            var mag: u128 = 0;
+            var ok = true;
+            for (digits) |ch| {
+                const d: u8 = switch (ch) {
+                    '0'...'9' => ch - '0',
+                    'a'...'f' => ch - 'a' + 10,
+                    'A'...'F' => ch - 'A' + 10,
+                    else => {
+                        ok = false;
+                        break;
+                    },
+                };
+                if (d >= base) {
+                    ok = false;
+                    break;
+                }
+                mag = mag * base + d;
+                if (mag > std.math.maxInt(u64)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) return self.smallInt(@intCast(mag), !neg or mag == 0);
+        }
         var n = try BigM.init(self.a);
         n.setString(base, digits) catch return self.fail(at, "`{s}` isn't a number", .{text});
         if (neg) n.negate();
@@ -1773,17 +2088,17 @@ pub const State = struct {
     // ------------------------------------------------------------ builtins
 
     pub fn startBuiltin(self: *State, i: usize, b: B, args: []const Ast) Error!void {
+        if (self.prof) |p| p.builtin = b;
         const f = self.fr(i);
-        const at = srcOf(f.node);
         switch (b) {
             .@"fn", .coroutine, .structure => {
                 const constructor = b == .structure;
                 if (constructor) {
                     if (args.len != 2 or args[1] != .call or args[1].call.len == 0 or !isId(args[1].call[0], "{}"))
-                        return self.fail(at, "@structure takes [params] and a block", .{});
-                } else if (args.len != 3) return self.fail(at, "@{s} takes [params], a return type and a body", .{@tagName(b)});
+                        return self.failN(f.node, "@structure takes [params] and a block", .{});
+                } else if (args.len != 3) return self.failN(f.node, "@{s} takes [params], a return type and a body", .{@tagName(b)});
                 const ps = args[0];
-                if (ps != .call or ps.call.len == 0 or !isId(ps.call[0], "[]")) return self.fail(at, "@{s}'s parameters are a [] list", .{@tagName(b)});
+                if (ps != .call or ps.call.len == 0 or !isId(ps.call[0], "[]")) return self.failN(f.node, "@{s}'s parameters are a [] list", .{@tagName(b)});
                 for (ps.call[1..]) |p| if (p != .call or p.call.len != 3 or !isId(p.call[0], "as") or p.call[1] != .id)
                     return self.failN(p, "a parameter is `name as T`", .{});
                 const func = try self.new(Function, .{
@@ -1793,7 +2108,7 @@ pub const State = struct {
                     .ret = if (constructor) null else args[1],
                     .body = args[args.len - 1],
                     .scope = f.scope,
-                    .loc = at,
+                    .loc = srcOf(f.node),
                     .def_at = self.written(f.cx),
                     .seq = self.seq + 1,
                 });
@@ -1804,23 +2119,23 @@ pub const State = struct {
             },
             .@"{}" => return self.startBlock(i, args, true),
             .@"if" => {
-                if (args.len < 2 or args.len > 3) return self.fail(at, "@if takes a condition and one or two branches", .{});
+                if (args.len < 2 or args.len > 3) return self.failN(f.node, "@if takes a condition and one or two branches", .{});
                 self.become(i, .ifs, .{ .ifs = try self.new(IfSt, .{ .args = args }) });
             },
             .loop => {
-                if (args.len != 1) return self.fail(at, "@loop takes a body", .{});
+                if (args.len != 1) return self.failN(f.node, "@loop takes a body", .{});
                 // outside a function there's nothing for it to be: not
                 // runtime code, and compile time repeats with functions
                 var sc: ?*Scope = f.scope;
                 while (sc) |x| : (sc = x.parent) {
                     if (x.kind == .func) break;
-                } else return self.fail(at, "a loop has to be in a function", .{});
+                } else return self.failN(f.node, "a loop has to be in a function", .{});
                 self.serial += 1;
                 self.become(i, .loop, .{ .loop = try self.new(LoopSt, .{ .serial = self.serial }) });
             },
             .thisloop => {
                 if (f.cx) |ver| {
-                    if (ver.body().loops == 0) return self.fail(at, "@thisloop() isn't in a loop", .{});
+                    if (ver.body().loops == 0) return self.failN(f.node, "@thisloop() isn't in a loop", .{});
                     return self.finish(i, try self.intOf(ver.body().loops));
                 }
                 var k = i;
@@ -1830,11 +2145,11 @@ pub const State = struct {
                     if (g.tag == .loop and g.cx == null) return self.finish(i, try self.intOf(g.p.loop.serial));
                     if (g.tag == .call and (g.p.call.mode == .ct or g.p.call.mode == .interp) and g.step >= 4) break;
                 }
-                return self.fail(at, "@thisloop() isn't in a loop", .{});
+                return self.failN(f.node, "@thisloop() isn't in a loop", .{});
             },
             .@"defer" => {
-                if (args.len != 1) return self.fail(at, "@defer takes what to run", .{});
-                const blk = self.blockOf(i) orelse return self.fail(at, "@defer isn't in a block", .{});
+                if (args.len != 1) return self.failN(f.node, "@defer takes what to run", .{});
+                const blk = self.blockOf(i) orelse return self.failN(f.node, "@defer isn't in a block", .{});
                 try blk.defers.append(self.a, args[0]);
                 return self.finish(i, try self.voidVal());
             },
@@ -1845,10 +2160,10 @@ pub const State = struct {
                     const g = self.fr(k);
                     if (g.tag == .block and g.p.blk.in_defers) return self.finish(i, g.p.blk.yielded.?);
                 }
-                return self.fail(at, "@yield() is only in deferred code", .{});
+                return self.failN(f.node, "@yield() is only in deferred code", .{});
             },
             .compiles, .typeof => {
-                if (args.len != 1) return self.fail(at, "@{s} takes one expression", .{@tagName(b)});
+                if (args.len != 1) return self.failN(f.node, "@{s} takes one expression", .{@tagName(b)});
                 const st = try self.new(CompSt, .{
                     .mark = if (f.cx) |v| v.body().addresses.mark() else .{},
                     .ir_len = if (f.cx) |v| v.body().ir.items.len else 0,
@@ -1860,7 +2175,7 @@ pub const State = struct {
                 self.become(i, .compiles, .{ .comp = st });
             },
             .outlineast => {
-                if (args.len != 1 or args[0] != .call) return self.fail(at, "@outlineast takes a macro call", .{});
+                if (args.len != 1 or args[0] != .call) return self.failN(f.node, "@outlineast takes a macro call", .{});
                 const st = try self.new(MethodSt, .{ .name = "", .args = args[0].call[1..] });
                 self.become(i, .method, .{ .method = st });
                 self.fr(i).step = 10;
@@ -1868,7 +2183,7 @@ pub const State = struct {
             },
             .fnptr => {
                 if (args.len != 2 or args[0] != .call or !isId(args[0].call[0], "[]"))
-                    return self.fail(at, "@fnptr takes [argument types] and a result type", .{});
+                    return self.failN(f.node, "@fnptr takes [argument types] and a result type", .{});
                 const flat = try self.a.alloc(Ast, args[0].call.len);
                 @memcpy(flat[0 .. flat.len - 1], args[0].call[1..]);
                 flat[flat.len - 1] = args[1];
@@ -1876,7 +2191,7 @@ pub const State = struct {
             },
             .@"extern" => {
                 if (args.len != 4 or args[2] != .call or !isId(args[2].call[0], "[]"))
-                    return self.fail(at, "@extern takes a name, a function, [argument types] and a result type", .{});
+                    return self.failN(f.node, "@extern takes a name, a function, [argument types] and a result type", .{});
                 const items = args[2].call[1..];
                 const flat = try self.a.alloc(Ast, items.len + 3);
                 flat[0] = args[0];
@@ -1892,6 +2207,7 @@ pub const State = struct {
                     else => 0,
                 };
                 self.become(i, .bargs, .{ .bargs = .{ .b = b, .args = args, .syntax = syntax } });
+                return self.stBargs(i);
             },
         }
     }
@@ -1914,6 +2230,10 @@ pub const State = struct {
             st.k += 1;
             if (k < 32 and st.syntax & (@as(u32, 1) << @intCast(k)) != 0) {
                 try self.vals.append(self.a, try self.astVal(st.args[k]));
+                continue;
+            }
+            if (f.cx == null and self.seen == null and st.args[k] != .call) {
+                try self.vals.append(self.a, try self.atom(st.args[k], f.scope, i + 1));
                 continue;
             }
             return self.pushEval(st.args[k], f.scope, f.cx);
@@ -2181,7 +2501,7 @@ pub const State = struct {
         const st = self.types.get(t.raw).@"struct";
         for (st.storage, self.constructors.get(t.raw).?.sources) |storage, index| {
             const m = st.members[index];
-            const v = (scope.names.get(m.name) orelse null) orelse
+            const v = (scope.ownVal(try self.symOf(m.name)) orelse null) orelse
                 return self.fail(at, "missing field `{s}` during construction", .{m.name});
             const place = try self.storagePlace(v, m.name, at);
             if (place.memory == null or !teq(storage.type, place.backingType(self)) or
@@ -2290,28 +2610,27 @@ pub const State = struct {
     fn setMembers(self: *State, idx: TypeIdx, scope: *Scope, at: ?SrcRef) Error![]const StoragePlace {
         var ms: List(TypeMap.StructMember) = .empty;
         var places: List(?StoragePlace) = .empty;
-        var it = scope.names.iterator();
-        while (it.next()) |e| {
-            const v = e.value_ptr.* orelse continue;
+        for (scope.entries.items) |e| {
+            const v = e.val orelse continue;
             const t = deref(v.T);
-            const place = if (v.T.decorators.@"&") try self.storagePlace(v, e.key_ptr.*, at) else null;
+            const place = if (v.T.decorators.@"&") try self.storagePlace(v, e.name, at) else null;
             if (place) |p| if (!self.ownStorage(scope, p)) {
-                if (p.memory == null) return self.fail(at, "`{s}` refers to runtime storage from outside the struct's block: let makes a field of its own", .{e.key_ptr.*});
+                if (p.memory == null) return self.fail(at, "`{s}` refers to runtime storage from outside the struct's block: let makes a field of its own", .{e.name});
                 try places.append(self.a, null);
-                try ms.append(self.a, .{ .type = v.T, .name = e.key_ptr.* });
+                try ms.append(self.a, .{ .type = v.T, .name = e.name });
                 continue;
             };
             const field = place != null;
             try places.append(self.a, place);
             if (!try self.reachesCt(t, 0) and try self.size(t) != 0) {
-                if (!field) return self.fail(at, "`{s}` is a runtime value: only a field can be made at runtime", .{e.key_ptr.*});
+                if (!field) return self.fail(at, "`{s}` is a runtime value: only a field can be made at runtime", .{e.name});
                 try self.checkRuntime(t, at);
             }
             if (field and t.raw == .any and !self.isPtr(t)) return self.fail(at, "a field can't be @any()", .{});
             if (field and !self.isPtr(t)) if (self.constructors.get(t.raw)) |ctor| {
                 if (!ctor.ready) return self.fail(at, "that struct is still being defined", .{});
             };
-            try ms.append(self.a, .{ .type = t, .name = e.key_ptr.* });
+            try ms.append(self.a, .{ .type = t, .name = e.name });
         }
         return self.layoutStorage(idx, ms.items, places.items);
     }
@@ -2403,9 +2722,9 @@ pub const State = struct {
         const f = self.fr(i);
         self.serial += 1;
         const id = try self.synth(.id, try std.fmt.allocPrint(self.a, "self_{d}", .{self.serial}));
-        try self.bind(f.scope, id.id.gets(), recv, srcOf(f.node));
+        try self.bindId(f.scope, id.id, recv, srcOf(f.node));
         // only for the call: in a struct's block it would be a member
-        f.unbind = .{ .scope = f.scope, .name = id.id.gets() };
+        f.unbind = .{ .scope = f.scope, .sym = try self.symOfRef(id.id), .name = id.id.gets() };
         return .{ .ast = id };
     }
     pub fn stMethod(self: *State, i: usize) Error!void {
@@ -2533,3 +2852,31 @@ pub const State = struct {
     // ------------------------------------------------------------ printing
 
 };
+
+test "reuse syntax with fresh caller values and preserve editor observations" {
+    const path = "macro.cshl";
+    const source =
+        \\@bind[id, @fn[[x as @ast()], @inlineast(), x]];
+        \\@bind[run, @fn[[a as @int()], @volatile(@int()), id(a)]];
+        \\@if[run(1) != 1, @compileerror("first value")];
+        \\@if[run(2) != 2, @compileerror("stale value")];
+    ;
+    for ([_]bool{ false, true }) |record| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const s = try State.create(arena.allocator(), std.testing.io);
+        try s.sources.put(s.a, path, source);
+        var prof: Prof = .{};
+        s.prof = &prof;
+        var seen: Seen = .{ .path = path };
+        if (record) s.seen = &seen;
+        try s.runRoot(path);
+        try std.testing.expectEqual(2, prof.modes[0]);
+        try std.testing.expectEqual(@as(u64, @intFromBool(!record)), prof.macro_hits);
+        if (record) {
+            const pos: u64 = std.mem.indexOf(u8, source, "x]];").?;
+            const body = seen.recs.get((pos << 32) | (pos + 1)).?;
+            try std.testing.expectEqual(2, body.n);
+        }
+    }
+}

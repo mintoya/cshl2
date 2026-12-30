@@ -43,7 +43,6 @@ const srcOf = State.srcOf;
 const isId = State.isId;
 const isSigned = State.isSigned;
 const isUser = State.isUser;
-const find = State.find;
 const teq = State.teq;
 const builtinNamed = State.builtinNamed;
 const Field = State.Field;
@@ -189,13 +188,13 @@ pub fn stCall(self: *State, i: usize) Error!void {
                     return self.failN(p, "a structure parameter must have a concrete runtime type", .{});
                 func.constructor.?.params[st.pi] = t;
                 const arg = try runtimeParam(self, st.ver.?, t, @intCast(st.pi));
-                try self.bind(st.callee, p.call[1].id.gets(), arg, srcOf(p));
+                try self.bindId(st.callee, p.call[1].id, arg, srcOf(p));
                 st.pi += 1;
                 f.step = 0;
                 return;
             }
             const T = if (func.constructor) |sig| sig.params[st.pi] else try self.typeOf(self.pop(), srcOf(func.params[st.pi]));
-            const name = func.params[st.pi].call[1].id.gets();
+            const pid = func.params[st.pi].call[1].id;
             if (T.decorators.rest) {
                 if (st.pi + 1 != func.params.len) return self.fail(srcOf(func.params[st.pi]), "a @var() is a function's last parameter", .{});
                 if (st.sig != null) return sigFail(self, st, at);
@@ -218,12 +217,12 @@ pub fn stCall(self: *State, i: usize) Error!void {
                         break :blk v;
                     },
                 };
-                try param(self, st, name, T, v, at);
+                try param(self, st, pid, T, v, at);
                 f.step = 0;
                 return;
             }
             switch (arg) {
-                .val => |v| return argParam(self, i, st, name, T, v, at),
+                .val => |v| return argParam(self, i, st, pid, T, v, at),
                 .ast => |x| {
                     try st.ptypes.append(self.a, T);
                     f.step = 2;
@@ -234,8 +233,8 @@ pub fn stCall(self: *State, i: usize) Error!void {
         2 => {
             const v = self.pop();
             const T = st.ptypes.pop().?;
-            const name = func.params[st.pi].call[1].id.gets();
-            return argParam(self, i, st, name, T, v, srcOf(st.args[st.pi].ast));
+            const pid = func.params[st.pi].call[1].id;
+            return argParam(self, i, st, pid, T, v, srcOf(st.args[st.pi].ast));
         },
         // a @var(): each of the rest of the arguments, as its element type
         // takes it, then all of them as one [] ast
@@ -246,8 +245,8 @@ pub fn stCall(self: *State, i: usize) Error!void {
                 const items = try self.a.alloc(Ast, st.rest_items.items.len + 1);
                 items[0] = try self.synth(.id, "[]");
                 @memcpy(items[1..], st.rest_items.items);
-                const name = func.params[st.pi].call[1].id.gets();
-                try param(self, st, name, E, try self.astVal(.{ .call = items }), at);
+                const pid = func.params[st.pi].call[1].id;
+                try param(self, st, pid, E, try self.astVal(.{ .call = items }), at);
                 f.step = 0;
                 return;
             }
@@ -268,8 +267,7 @@ pub fn stCall(self: *State, i: usize) Error!void {
         6 => {
             const v = self.pop();
             const T = st.ptypes.pop().?;
-            const name = func.params[st.pi].call[1].id.gets();
-            try param(self, st, name, T, try ops.convert(self, st.ccx, v, T, srcOf(f.node)), srcOf(f.node));
+            try param(self, st, func.params[st.pi].call[1].id, T, try ops.convert(self, st.ccx, v, T, at), at);
             f.step = 0;
         },
         3 => {
@@ -399,14 +397,14 @@ pub fn stCall(self: *State, i: usize) Error!void {
             vs.ret = RV;
             var argi: u8 = 0;
             for (func.params, st.ptypes.items, st.pvals.items) |p, pt, v| {
-                const name = p.call[1].id.gets();
+                const pid = p.call[1].id;
                 if (noArg(self, pt, v)) {
-                    try self.bind(vs, name, v, at);
+                    try self.bindId(vs, pid, v, at);
                     continue;
                 }
                 var bt = deref(v.T);
                 bt.decorators.@"&" = pt.decorators.@"&";
-                try self.bind(vs, name, try runtimeParam(self, ver, bt, argi), at);
+                try self.bindId(vs, pid, try runtimeParam(self, ver, bt, argi), at);
                 argi += 1;
             }
             return self.startFunctionBody(i, vs, ver);
@@ -422,14 +420,10 @@ pub fn stCall(self: *State, i: usize) Error!void {
                 .macro => {
                     const x = try self.astOf(v, at);
                     if (st.outline) return self.finish(i, try self.astVal(x));
-                    // the first call's: a macro's own calls are its text
-                    if (f.site == null) f.site = try lower.Span.of(self.a, f.node);
-                    f.tag = .eval;
-                    f.node = x;
+                    if (st.expansion_cache) |cache| try cache.put(self.a, f.node.call, x);
                     f.scope = st.caller;
                     f.cx = st.ccx;
-                    f.step = 0;
-                    f.p = .none;
+                    return self.expand(i, x);
                 },
                 .inl => {
                     // what it gives is the caller's
@@ -514,7 +508,7 @@ fn userAs(self: *State, st: *CallSt, T: Type, v: Val) Error!?Val {
     if (T.decorators.@"&" or isBareAst(self, T)) return null;
     if (!self.isPtr(T) and (T.raw == .any or T.raw == .type)) return null;
     if (teq(try self.unq(v.T), try self.unq(T))) return null;
-    const x = (State.find(st.func.scope, "as") orelse return null) orelse return null;
+    const x = ((try self.findName(st.func.scope, "as")) orelse return null) orelse return null;
     const t = deref(x.T);
     if (!self.isPtr(t) and t.raw == .builtin and rd(B, x).* == .as) return null;
     return x;
@@ -529,7 +523,7 @@ fn restItem(self: *State, st: *CallSt, v: Val, at: ?SrcRef) Error!void {
 
 /// v given for the parameter name, a T: through the function's `as` if it
 /// has its own, as it is otherwise
-fn argParam(self: *State, i: usize, st: *CallSt, name: []const u8, T: Type, v: Val, at: ?SrcRef) Error!void {
+fn argParam(self: *State, i: usize, st: *CallSt, pid: SrcRef, T: Type, v: Val, at: ?SrcRef) Error!void {
     const f = self.fr(i);
     if (st.runtime_arg == null and !self.isCt(v.T)) st.runtime_arg = at orelse srcOf(f.node);
     if (try userAs(self, st, T, v)) |x| {
@@ -541,16 +535,16 @@ fn argParam(self: *State, i: usize, st: *CallSt, name: []const u8, T: Type, v: V
         try self.push(.{ .tag = .eval, .node = f.node, .scope = st.caller, .cx = st.ccx, .base = 0 });
         return self.callValue(self.frames.items.len - 1, x, args);
     }
-    try param(self, st, name, T, try ops.convert(self, st.ccx, v, T, at), at);
+    try param(self, st, pid, T, try ops.convert(self, st.ccx, v, T, at), at);
     f.step = 0;
 }
 
-pub fn param(self: *State, st: *CallSt, name: []const u8, T0: Type, v: Val, at: ?SrcRef) Error!void {
+pub fn param(self: *State, st: *CallSt, pid: SrcRef, T0: Type, v: Val, at: ?SrcRef) Error!void {
     var T = T0;
     if (T.decorators.@"&" and T.raw == .ast and self.levels(T).len == 1) T = v.T;
     try st.ptypes.append(self.a, T);
     try st.pvals.append(self.a, v);
-    try self.bind(st.callee, name, v, at);
+    try self.bindId(st.callee, pid, v, at);
     st.pi += 1;
 }
 
