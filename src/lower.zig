@@ -269,6 +269,15 @@ pub const Prof = struct {
                 return @as(f64, @floatFromInt(ns)) / 1e6;
             }
         }.f;
+        if (s.engine.mode != .ast) {
+            const e = &s.engine;
+            try w.print("comptime IR: {d} programs, {d} interpreted, {d:.3} ms preparing, {d:.3} ms executing\n", .{
+                e.compiled, e.interpreted, ms(e.prepare_ns), ms(e.run_ns),
+            });
+            try w.print("IR generation: {d:.3} ms lowering, {d:.3} ms preparing instructions, {d} bytes of frames, {d} retries\n", .{
+                ms(e.lower_ns), ms(e.codegen_ns), e.frame_bytes, e.retries,
+            });
+        }
         try w.print("evaluator: {d} steps, {d:.1} ms\n\nby frame:\n", .{ p.steps, ms(p.total_ns) });
         inline for (@typeInfo(Tag).@"enum".field_names, 0..) |fname, k| if (p.tag_n[k] != 0)
             try w.print("  {s:<10} {d:>9.1} ms {d:>10} steps\n", .{ fname, ms(p.tag_ns[k]), p.tag_n[k] });
@@ -571,6 +580,9 @@ pub const State = struct {
     probe: ?*ctor_plan.Probe = null,
     /// --profile: where the evaluator's time goes
     prof: ?*Prof = null,
+    engine: @import("execution.zig").Engine = .{},
+    /// Isolated speculative lowering for the compile-time IR backend.
+    building_ir: bool = false,
     serial: u32 = 0,
     /// orders functions being made and names being unbound
     seq: u64 = 0,
@@ -2257,6 +2269,16 @@ pub const State = struct {
         // Builtins consume the arguments before replacing the frame or
         // pushing more values. The stack already holds a contiguous slice.
         const args = self.vals.items[f.base..];
+        // A write performed by the lowerer would run once, even inside a
+        // repeated loop. Leave such bodies and named repeats to the evaluator.
+        if (self.building_ir) switch (st.b) {
+            .@"=" => if (args.len != 2 or args[0].loc != .reg) return error.CompileError,
+            .repeat => if (args.len != 0) return error.CompileError,
+            .where => if (args.len != 1 or args[0].loc != .reg) return error.CompileError,
+            // A bare @bind inside a branch may only exist on one path.
+            .bind => if (i == 0 or self.fr(i - 1).tag != .block) return error.CompileError,
+            else => {},
+        };
         if (self.probe) |p| p.operands(self, f.scope, st.b, args);
         return builtins.apply(self, i, st.b, args);
     }

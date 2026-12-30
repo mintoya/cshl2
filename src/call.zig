@@ -338,9 +338,15 @@ pub fn stCall(self: *State, i: usize) Error!void {
                     }
                 }
                 st.made = self.types.entries.items.len;
+                if (try self.engine.execute(self, st)) |result| {
+                    // Finish through the ordinary compile-time result cache.
+                    f.step = 4;
+                    return self.vals.append(self.a, result);
+                }
                 return self.startFunctionBody(i, st.callee, null);
             }
             if (!func.coroutine and st.ccx == null) {
+                if (try self.engine.execute(self, st)) |result| return self.finish(i, result);
                 st.mode = .interp;
                 return self.startFunctionBody(i, st.callee, null);
             }

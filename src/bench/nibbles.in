@@ -1,0 +1,30 @@
+@bind[byte, @uchar()];
+@bind[U, @ulonglong()];
+@bind[A, @arr[16,byte]];
+@bind[B, @arr[32,byte]];
+@bind[hi, @fn[[v as byte], byte, (v shr 4) + 97]];
+@bind[encode, @fn[[a as A], B, {
+  @bind[out, @at(@where(@zero(B)))];
+  @bind[i, @at(@where(0 as U))];
+  @loop @if[i < @len(a), {
+    @get[out,i*2] = hi(@get[a,i]);
+    @get[out,i*2+1] = (@get[a,i] band 15) + 97;
+    i = i + 1;
+    @repeat()
+  }];
+  out
+}]];
+@bind[decode, @fn[[a as B], A, {
+  @bind[out, @at(@where(@zero(A)))];
+  @bind[i, @at(@where(0 as U))];
+  @loop @if[i < @len(out), {
+    @get[out,i] = ((@get[a,i*2] - 97) shl 4) bor (@get[a,i*2+1] - 97);
+    i = i + 1;
+    @repeat()
+  }];
+  out
+}]];
+@bind[msg, "0123456789abcdef"];
+@bind[enc, encode(msg)];
+@if[enc != "dadbdcdddedfdgdhdidjgbgcgdgegfgg", @compileerror("wrong bytes")];
+@if[decode(enc) != msg, @compileerror("wrong roundtrip")];

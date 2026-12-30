@@ -1,0 +1,6 @@
+@bind[count, @fn[[n as @ulonglong()], @ulonglong(), {
+  @bind[i, @at(@where(0 as @ulonglong()))];
+  @loop @if[i < n, { i = i + 1; @repeat() }];
+  i
+}]];
+@if[count(1000000) != 1000000, @compileerror("wrong")];

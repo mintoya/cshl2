@@ -23,6 +23,8 @@ pub fn main(init: std.process.Init) !void {
         \\-h, --help      Display this help and exit.
         \\--ast           Print the file's ast instead of running it.
         \\--emit-c        Print the program as C instead of running it.
+        \\--comptime-ir   Interpret eligible compile-time calls using IR (default).
+        \\--comptime-ast  Disable IR interpretation for compile-time calls.
         \\--profile       Print where compiling the file spent its time.
         \\--reuse-registers  Give values whose lives don't overlap one C variable: smaller stacks, harder to read C.
         \\--test <dir>    Run every .cshl file in dir: each is a program that exits 0, or fails with the error its first line names.
@@ -44,6 +46,7 @@ pub fn main(init: std.process.Init) !void {
     if (res.args.help != 0)
         return clap.helpToFile(init.io, .stderr(), clap.Help, &params, .{});
     const zig = res.args.zig orelse "zig";
+    execution_mode = if (res.args.@"comptime-ast" != 0) .ast else .ir;
     reuse_registers = res.args.@"reuse-registers" != 0;
     if (res.args.@"test") |dir| std.process.exit(try runTests(init, arena, dir, zig));
     const files = res.positionals[0];
@@ -69,6 +72,7 @@ pub fn main(init: std.process.Init) !void {
 
     const s = try lower.State.create(arena, init.io);
     s.zig = zig;
+    s.engine.mode = execution_mode;
     var prof: lower.Prof = .{};
     if (res.args.profile != 0) s.prof = &prof;
     const t_start = std.Io.Timestamp.now(init.io, .awake);
@@ -118,6 +122,7 @@ pub fn main(init: std.process.Init) !void {
 
 /// --reuse-registers: share storage when emitting C
 var reuse_registers = false;
+var execution_mode: @import("execution.zig").Mode = .ir;
 var prof_lower_ns: u64 = 0;
 var prof_cgen_ns: u64 = 0;
 
@@ -250,6 +255,7 @@ fn testFile(init: std.process.Init, a: std.mem.Allocator, path: []const u8, name
     const expect_err: ?[]const u8 = if (std.mem.startsWith(u8, first, "// error: ")) first["// error: ".len..] else null;
     const s = try lower.State.create(a, init.io);
     s.zig = zig;
+    s.engine.mode = execution_mode;
     const code = compile(s, path) catch |err| switch (err) {
         error.CompileError => {
             if (expect_err) |e| {
