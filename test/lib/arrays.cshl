@@ -1,6 +1,7 @@
 @using @import @path "bind.cshl";
 def Ast =~ @import @path "ast.cshl";
 @using @import @path "fn.cshl";
+@using @import @path "if.cshl";
 @using @import @path "types.cshl";
 
 // array(ii, 3, 5, 8) or array(type, uc, ull). The type also allows array(ii).
@@ -82,10 +83,31 @@ def fill =~ fn [T as type, n as int, value as T] @arr[n,T] {
   }];
   out
 };
+def max =~ fn [a as any,b as any] any if a > b (a,b);
+def min =~ fn [a as any,b as any] any if a < b (a,b);
+def split =~ fn [array as any, p as @comptime(ull)] any {
+  min(p, @len array);
+  let a = @arr[min(p, @len array),@membertype @typeof array]();
+  let b = @arr[(@len array) - min(p, @len array),@membertype @typeof array]();
+  let n = ull();
+  @loop if n < @len(array) {
+    if n < @len(a) (
+    @get[a,n] = @get[array,n],
+    @get[b,n - @len(a)] = @get[array,n]);
+
+    n = n + 1;
+    @repeat();
+  };
+  @structure[[],{
+    def first = a;
+    def rest = b;
+  }]
+};
 
 @structure[[], {
   def array = array;
   def concat = concat;
   def generate = generate;
   def fill = fill;
+  def split = split;
 }]

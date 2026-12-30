@@ -22,47 +22,46 @@ def range2 =~ co [first as ull, last as ull] ull {
   };
 };
 
-def idfromany =~ fn [a as any] ast {
-  def T =~ typeof a;
-  def T_bytes =~ (@where T) as (@ptr @arr[sizeof(type),uc]) ;
-  def a_bytes =~ (@where a) as (@ptr @arr[sizeof(typeof a),uc]) ;
-  def nibbles =~ fn [bytes as slice(uc)] any {
-    bytes:iterate()
-    |> lfold(_,list(uc)(),un(acc) un(b) {
-      let l = acc; // reference
-      l:append(comptime_alloc(),(b shr 4) + ch"a");
-      l:append(comptime_alloc(),(b band 0xf) + ch"a");
-      l
-    })
-    |> { @at (_.items.ptr as @ptr(@arr(_.len, comptime uc))) }
+def nibbles =~ structure [] {
+  def encode =~ fn [a as any] any {
+    if typeof(a) != @comptime@arr[@len a,uc] 
+      @compileerror "not an array of uc";
+    let res =~ (@comptime@arr[@len(a)*2,uc])();
+    range(ull(),@len a) |> each {
+      @get[res,_*2   ] =~ @get[a,_] shr 4    |> _ + ch"a";
+      @get[res,_*2 +1] =~ @get[a,_] band 0xf |> _ + ch"a";
+    };
+    res
   };
-  let TS =~ 
-    nibbles (slice(uc).array T_bytes);
-  let aS =~
-    nibbles (slice(uc).array a_bytes);
-  @id concat(TS,aS)
+  def decode =~ fn [a as any] any {
+    if typeof(a) != @comptime@arr[@len a,uc] 
+      @compileerror "not an array of uc";
+    if @len(a)%2==1
+      @compileerror "not even";
+    let res =~ (@comptime@arr[@len(a)/2,uc])();
+    range(ull(),@len(a)/2) |> each {
+      @get[res,_] =
+            ((@get[a,_ * 2   ] - ch"a" |> _ shl 4)) 
+        bor (@get[a,_ * 2 + 1] - ch"a");
+    };
+    res
+  };
+  def cast   =~ fn [a as comptime(any)] any 
+    bitcast(@comptime@arr[sizeof typeof a,uc])
+      a;
+};
+
+def idfromany =~ fn [a as any] ast {
+  @id nibbles.encode concat(
+    nibbles.cast typeof a,
+    nibbles.cast a,
+  )
 };
 def anyfromid =~ fn [a as astval] comptime(any) {
-  def str = @ast_string(a);
-  let T_var = type();
-  range(ull(),sizeof(type))
-  |> each {
-    let byte = (( @get[str,_*2] - ch"a") shl 4)
-      + ((@get[str,_*2+1] - ch"a" ));
-    @get[@at ((@where T_var) as @ptr(@arr[sizeof type,uc])),_]
-      = byte
-  }
-  ;
-  let val = T_var();
-  range(ull() + sizeof(type),sizeof(type) + sizeof(T_var))
-  |> each {
-    let byte = (( @get[str,_*2] - ch"a") shl 4)
-      + ((@get[str,_*2+1] - ch"a" )) ;
-    @get[@at ((@where val) as @ptr(@arr[sizeof T_var,uc])),_ - sizeof(type)]
-      = byte
-  };
-  val
+  def sp = split(nibbles.decode @ast_string(a),sizeof(type));
+  bitcast(bitcast(type) sp.first) sp.rest
 };
+@log anyfromid idfromany 1;
 
 def quote =~ fn [a as @var(ast)] ast a;
 def usingruntime =~ fn [t as type] inline {
