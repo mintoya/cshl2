@@ -38,7 +38,8 @@ pub fn start(s: *State, i: usize, func: *lower.Function, items: []const Ast) low
     if (s.seen != null or func.params.len != items.len - 1) return false;
     if (func.expansions == .unchecked) func.expansions = try check(s, func);
     if (func.expansions != .syntax) return false;
-    var cache = func.expansions.syntax;
+    // A constructor probe needs to see the operators the macro reads.
+    var cache = if (s.probe == null) func.expansions.syntax else null;
     if (cache) |c| {
         // Even {} and == can be rebound after the macro was defined.
         if (!try matches(s, func, c.operators)) {

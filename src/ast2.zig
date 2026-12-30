@@ -14,10 +14,9 @@ pub const SrcRef = struct {
     len: u32,
 };
 pub const Ast = union(enum(u8)) {
-    nil: SrcRef, 
-    str: SrcRef,
-    num: SrcRef,
+    nil: SrcRef,
     id: SrcRef,
+    val: struct { Types.TypeIdx, [*]u8 },
     call: []const Ast,
-
 };
+

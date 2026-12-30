@@ -25,6 +25,7 @@ const ops = @import("ops.zig");
 const builtins = @import("builtins.zig");
 const call = @import("call.zig");
 const quote = @import("quote.zig");
+const ctor_plan = @import("constructor.zig");
 const expansion = @import("expansion.zig");
 const fmt = @import("fmt.zig");
 const irm = @import("ir.zig");
@@ -331,6 +332,9 @@ pub const CallSt = struct {
     rest_items: List(Ast) = .empty,
 };
 pub const BlockSt = struct {
+    probe: ?*ctor_plan.Probe = null,
+    tail: ?*const ctor_plan.Tail = null,
+    functions: usize = 0,
     items: []const Ast,
     i: usize = 0,
     defers: List(Ast) = .empty,
@@ -352,6 +356,8 @@ pub const QuoteSt = struct {
 };
 /// Bindings and initialization belong to the constructor, separate from layout.
 const StructConstructor = struct {
+    examined: bool = false,
+    tail: ?*const ctor_plan.Tail = null,
     namespace: *Scope,
     function: *Function,
     // One binding per allocation for locating its source under interpretation.
@@ -562,6 +568,7 @@ pub const State = struct {
     print_logs: bool = true,
     /// for the language server: what each expression in one file gave
     seen: ?*Seen = null,
+    probe: ?*ctor_plan.Probe = null,
     /// --profile: where the evaluator's time goes
     prof: ?*Prof = null,
     serial: u32 = 0,
@@ -1586,6 +1593,7 @@ pub const State = struct {
         s.owns_visible = true;
     }
     fn bindSym(self: *State, s: *Scope, sym: Sym, name: []const u8, v: Val, at: ?SrcRef) Error!void {
+        if (self.probe) |p| try p.bind(self, s, sym, v);
         if (ownBound(s, sym)) |b| {
             if (b.val != null)
                 return self.fail(at, "`{s}` is already bound in this scope", .{name});
@@ -1603,6 +1611,7 @@ pub const State = struct {
             if (!self.fn_names.contains(rd(u32, v).*)) try self.fn_names.put(self.a, rd(u32, v).*, name);
     }
     pub fn hideBound(self: *State, s: *Scope, sym: Sym, name: []const u8) Error!void {
+        if (self.probe) |p| p.unbind(self, s, sym);
         const found = State.findAt(s, sym, null) orelse return self.fail(null, "`{s}` isn't bound", .{name});
         const val = found orelse return self.fail(null, "`{s}` isn't bound", .{name});
         self.seq += 1;
@@ -1718,6 +1727,7 @@ pub const State = struct {
         }
     }
     pub fn recover(self: *State, depth: usize) Error!void {
+        self.probe = null;
         var i = self.frames.items.len;
         while (i > depth) {
             i -= 1;
@@ -1850,6 +1860,7 @@ pub const State = struct {
             .id => |r| blk: {
                 const name = r.gets();
                 const v = try self.lookupId(scope, r);
+                if (self.probe) |p| if (name.len < 2 or name[0] != '@') try p.read(self, scope, r, v);
                 // Constructor bodies cannot capture another function's registers.
                 if (v.loc == .reg and outsideBlock(scope, try self.symOfRef(r), v) and !call.underTypeof(self, i))
                     return self.fail(r, "can't use a runtime value from outside it: `{s}` is outside this struct's block", .{name});
@@ -1879,6 +1890,7 @@ pub const State = struct {
                         }
                         if (name.len == 1 and name[0] == '`') {
                             if (items.len != 2) return self.failN(f.node, "` takes one argument", .{});
+                            self.probe = null;
                             f.step = 2;
                             return self.pushEval(items[1], f.scope, f.cx);
                         }
@@ -1887,6 +1899,7 @@ pub const State = struct {
                         if (f.cx == null and self.seen == null)
                             return self.evalCallee(i, try self.atom(head, f.scope, i + 1));
                     }
+                    if (head != .id) self.probe = null;
                     if (head == .call and head.call.len == 3 and head.call[0] == .id) {
                         const hv = findAt(f.scope, try self.symOfRef(head.call[0].id), null);
                         if (hv != null and hv.? != null and deref(hv.?.?.T).raw == .builtin and rd(B, hv.?.?).* == .@":") {
@@ -1940,6 +1953,7 @@ pub const State = struct {
             // (a reference stays one), as x:f(args)'s method does, so
             // splicing it twice doesn't do x twice. name and y are as written
             if (items.len == 3 and (isId(items[0], ".") or isId(items[0], "="))) {
+                self.probe = null;
                 try self.vals.append(self.a, callee);
                 f.step = 3;
                 return self.pushEval(items[1], f.scope, f.cx);
@@ -1947,6 +1961,7 @@ pub const State = struct {
             const func = self.functions.items[rd(u32, callee).*];
             if (try expansion.start(self, i, func, items)) return;
         }
+        self.probe = null;
         const args = try self.a.alloc(Arg, items.len - 1);
         for (items[1..], 0..) |x, k| args[k] = .{ .ast = x };
         return self.callValue(i, callee, args);
@@ -2088,6 +2103,7 @@ pub const State = struct {
     // ------------------------------------------------------------ builtins
 
     pub fn startBuiltin(self: *State, i: usize, b: B, args: []const Ast) Error!void {
+        if (self.probe) |p| p.builtin(self, self.fr(i).scope, b);
         if (self.prof) |p| p.builtin = b;
         const f = self.fr(i);
         switch (b) {
@@ -2240,7 +2256,9 @@ pub const State = struct {
         }
         // Builtins consume the arguments before replacing the frame or
         // pushing more values. The stack already holds a contiguous slice.
-        return builtins.apply(self, i, st.b, self.vals.items[f.base..]);
+        const args = self.vals.items[f.base..];
+        if (self.probe) |p| p.operands(self, f.scope, st.b, args);
+        return builtins.apply(self, i, st.b, args);
     }
 
 
@@ -2307,6 +2325,20 @@ pub const State = struct {
         const st = f.p.blk;
         switch (f.step) {
             0 => {
+                if (st.defers.items.len == 0) {
+                    if (st.tail) |tail| {
+                        if (st.i == tail.start and st.functions == self.functions.items.len and tail.matches(f.scope)) {
+                            self.serial += tail.serials;
+                            return self.finish(i, try self.voidVal());
+                        }
+                    }
+                    if (st.probe) |p| {
+                        if (st.i == st.items.len) {
+                            if (p.finish(self)) |tail|
+                                self.constructors.getPtr(f.scope.this.?).?.tail = try self.new(ctor_plan.Tail, tail);
+                        } else if (self.probe == null) p.begin(self, st.i);
+                    }
+                }
                 if (st.i < st.items.len) {
                     self.vals.items.len = f.base;
                     const k = st.i;
@@ -2481,7 +2513,22 @@ pub const State = struct {
             try self.constructors.put(self.a, st.R.raw, .{ .namespace = sc, .function = st.func });
         }
         try self.pushEval(st.func.body, sc, cx);
-        return self.startBlock(i + 1, st.func.body.call[1..], false);
+        try self.startBlock(i + 1, st.func.body.call[1..], false);
+        if (!st.declaring and self.seen == null) {
+            const ctor = self.constructors.getPtr(st.R.raw).?;
+            const block = self.fr(i + 1).p.blk;
+            block.tail = ctor.tail;
+            block.functions = self.functions.items.len;
+            if (!ctor.examined) {
+                ctor.examined = true;
+                for (ctor.namespace.entries.items) |binding| {
+                    const v = binding.val orelse continue;
+                    if (!self.plainIs(v.T, .Fn)) continue;
+                    block.probe = try self.new(ctor_plan.Probe, .{ .scope = sc, .functions = block.functions });
+                    break;
+                }
+            }
+        }
     }
 
     pub fn constructorResult(self: *State, st: *CallSt) Error!?Val {
@@ -2879,4 +2926,70 @@ test "reuse syntax with fresh caller values and preserve editor observations" {
             try std.testing.expectEqual(2, body.n);
         }
     }
+}
+
+test "interpreted constructors keep initializers and omit trailing method definitions" {
+    const path = "constructor.cshl";
+    const source =
+        \\@bind[S, @structure[[n as @refT(@sint())], {
+        \\    n = n + 1;
+        \\    @bind[x, @at(@where(n as @sint()))];
+        \\    @bind[method, @fn[[a as @sint()], @sint(), a + 1]];
+        \\}]];
+        \\@bind[count, @at(@where(0 as @sint()))];
+        \\@bind[a, S(count)];
+        \\@bind[b, S(count)];
+        \\@if[a.x != 1, @compileerror("lost first instance")];
+        \\@if[b.x != 2, @compileerror("lost initializer")];
+        \\@if[S.method(count) != 3, @compileerror("lost method")];
+    ;
+    for ([_]bool{ false, true }) |record| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const s = try State.create(arena.allocator(), std.testing.io);
+        try s.sources.put(s.a, path, source);
+        var seen: Seen = .{ .path = path };
+        if (record) s.seen = &seen;
+        const before = s.functions.items.len;
+        try s.runRoot(path);
+        // The constructor, its method, and the first interpreted method.
+        try std.testing.expectEqual(before + 3 + @as(usize, @intFromBool(record)), s.functions.items.len);
+    }
+}
+
+test "constructor method suffix respects macro dependencies and local captures" {
+    const path = "dependencies.cshl";
+    const source =
+        \\@bind[flag, @at(@where(0 == 1))];
+        \\@bind[observed, @at(@where(0))];
+        \\@bind[make, @fn[[], @inlineast(), @if[flag,
+        \\    '{ observed = observed + 1; @fn[[], @int(), 2] },
+        \\    '@fn[[], @int(), 1]]]];
+        \\@bind[Dynamic, @structure[[], { @bind[m, make()]; }]];
+        \\Dynamic();
+        \\flag = 1 == 1;
+        \\Dynamic();
+        \\@if[observed != 1, @compileerror("skipped a macro side effect")];
+        \\@bind[Capture, @structure[[n as @sint()], {
+        \\    @bind[local, @fn[[], @inlineast(), 'n]];
+        \\    @bind[value, @at(@where(local()))];
+        \\    @bind[method, @fn[[], @sint(), 0]];
+        \\}]];
+        \\@if[Capture(1).value != 1, @compileerror("bad first capture")];
+        \\@if[Capture(2).value != 2, @compileerror("stale capture")];
+        \\@bind[choose, @fn[[], @inlineast(), @if[1 == 1,
+        \\    '@fn[[], @int(), 0],
+        \\    '{ observed = observed + 1; @fn[[], @int(), 1] }]]];
+        \\@bind[Rebound, @structure[[], { @bind[m, choose()]; }]];
+        \\Rebound();
+        \\@if[observed != 1, @compileerror("unexpected side effect")];
+        \\`'@bind[`@id("=="), @fn[[a as @int(), b as @int()], @comptime(@bool()), 0 != 0]];
+        \\Rebound();
+        \\@if[observed != 2, @compileerror("missed a rebound operator")];
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const s = try State.create(arena.allocator(), std.testing.io);
+    try s.sources.put(s.a, path, source);
+    try s.runRoot(path);
 }
