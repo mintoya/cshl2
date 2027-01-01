@@ -12,17 +12,16 @@
 //   };
 
 // what . was before this file
-`'(def prev_dot = `@id".");
-
+`'(def `@id"builtin." = `@id".");
 trait Dot =~ fn [T as type] type (structure [] {
   def requires =~ structure [] {};
   def provides =~ structure [] {};
 });
 
 def dot_op =~ fn [v as ast, name as ast] inline '(
-  @if[@compiles(prev_dot(`v, `name)), prev_dot(`v, `name),
-  @if[Dot[@unqualified(@typeof(`v))] == @zero(@type()), prev_dot(`v, `name),
-    Dot[@unqualified(@typeof(`v))].dot(`v, `name)]]
+  if Dot[@unqualified(@typeof(`v))] == @zero(@type()) 
+    (``@id"builtin."|(`v, `name),
+    Dot[@unqualified(@typeof(`v))].dot(`v, `name))
 );
 
 Dot[ast] = (structure [] {
@@ -34,6 +33,7 @@ Dot[ast] = (structure [] {
   def Dot = Dot;
   // the expansion is worked out where x.name is, so what it names is here;
   // prev_dot also gets at a real member past an impl
-  def prev_dot = prev_dot;
+  // def prev_dot = prev_dot;
   `'@bind[`@id("."), dot_op];
+  `'@bind[`@id("builtin."),`^@id"builtin."];
 }]

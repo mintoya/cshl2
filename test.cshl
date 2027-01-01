@@ -1,0 +1,5 @@
+@using @import @path "test/lib/meta.cshl";
+let x = 0;
+def y =~ fn [] void 
+  x = x + 1;
+@log `'((^`@id"=")(^x,((`@id"+")(^x,1))));

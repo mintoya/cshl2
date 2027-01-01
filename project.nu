@@ -1,6 +1,6 @@
-export def b [
-] { ^zig build };
-export def r --wrapped [
+export def test [
+] { ^zig build run -- --test test };
+export def main --wrapped [
   -f # releasefast
   --watch # watch file
   file:string # file

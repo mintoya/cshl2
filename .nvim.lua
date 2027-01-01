@@ -45,8 +45,7 @@ end
 local lsp = root .. "/zig-out/bin/cshl-lsp"
 
 local function start(buf)
-  local name = vim.api.nvim_buf_get_name(buf)
-  if vim.bo[buf].filetype == "cshl" and name:sub(1, #root + 1) == root .. "/" then
+  if vim.bo[buf].filetype == "cshl" then
     if has_parser then vim.treesitter.start(buf, "cshl") end
     if vim.fn.executable(lsp) == 1 then
       vim.lsp.start({ name = "cshl-lsp", cmd = { lsp }, cmd_cwd = root, root_dir = root }, { bufnr = buf })

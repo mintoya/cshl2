@@ -279,7 +279,7 @@ const Server = struct {
         _ = self;
         const d = s.diag;
         // in macro-made code: the first call in a file stands in for it
-        var at: ?SrcRef = if (d.at) |x| (if (x.src.* == .disk) x else null) else null;
+        var at: ?SrcRef = if (d.at.get()) |x| (if (x.src.* == .disk) x else null) else null;
         if (at == null) for (d.trace) |t| if (t.src.* == .disk) {
             at = t;
             break;
@@ -338,10 +338,10 @@ const Server = struct {
                 return r.src.* == .disk and std.mem.eql(u8, r.src.disk.filename, path);
             }
         }.f;
-        if (l.at) |at| if (in_root(at, root))
+        if (l.at.get()) |at| if (in_root(at, root))
             return ds.append(a, .{ .range = rangeOf(at), .severity = 3, .source = "@log", .message = l.msg });
         for (l.trace) |t| if (in_root(t, root)) {
-            const msg = if (l.at) |at| (if (at.src.* == .disk)
+            const msg = if (l.at.get()) |at| (if (at.src.* == .disk)
                 try std.fmt.allocPrint(a, "{s} (from {s}:{d})", .{ l.msg, at.src.disk.filename, rangeOf(at).start.line + 1 })
             else
                 l.msg) else l.msg;

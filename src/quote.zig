@@ -1,5 +1,5 @@
 //! ' builds syntax. Every ` in it, at any depth, belongs to it; \` keeps one
-//! for later and .. spreads every node of a call.
+//! for later and .. spreads every node of a call. ^ embeds even ASTs as values.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const List = std.ArrayList;
@@ -55,8 +55,10 @@ const MethodSt = lower.MethodSt;
 /// each use, with the current scope, in the order they appear.
 pub const Plan = struct {
     root: Template,
-    jobs: []const Template,
+    jobs: []Job,
 };
+
+const Job = struct { expr: Template, embed: bool, resolved: ?*Ast = null };
 
 const Template = union(enum) {
     literal: Ast,
@@ -64,14 +66,15 @@ const Template = union(enum) {
     spread: usize,
     call: []const Template,
 
-    fn make(a: Allocator, node: Ast, jobs: *List(Template)) Allocator.Error!Template {
+    fn make(a: Allocator, node: Ast, jobs: *List(Job)) Allocator.Error!Template {
         if (node != .call or node.call.len == 0) return .{ .literal = node };
         const items = node.call;
         if (items.len == 2 and isId(items[0], "\\")) return .{ .literal = items[1] };
-        if (items.len == 2 and isId(items[0], "`")) {
+        const embed = isId(items[0], "^");
+        if (items.len == 2 and (embed or isId(items[0], "`"))) {
             // Any unquotes inside this one supply its inputs.
             const expr = try make(a, items[1], jobs);
-            try jobs.append(a, expr);
+            try jobs.append(a, .{ .expr = expr, .embed = embed });
             return .{ .input = jobs.items.len - 1 };
         }
         const before = jobs.items.len;
@@ -110,7 +113,7 @@ const Template = union(enum) {
 pub fn planFor(self: *State, node: *const Ast) Error!*const Plan {
     const entry = try self.quotes.getOrPut(self.a, node);
     if (!entry.found_existing) {
-        var jobs: List(Template) = .empty;
+        var jobs: List(Job) = .empty;
         const root = try Template.make(self.a, node.*, &jobs);
         entry.value_ptr.* = try self.new(Plan, .{ .root = root, .jobs = jobs.items });
     }
@@ -126,37 +129,37 @@ pub fn start(self: *State, i: usize, node: *const Ast) Error!void {
 pub fn stQuote(self: *State, i: usize) Error!void {
     const f = self.fr(i);
     const st = &f.p.quote;
-    if (st.k != 0) st.results[st.k - 1] = try toAst(self, f.cx, self.pop(), srcOf(f.node));
+    if (st.k != 0) {
+        const n = st.k - 1;
+        const v = self.pop();
+        const at = st.input_src.get();
+        st.results[n] = if (st.plan.jobs[n].embed)
+            try embedValue(self, f.cx, v, at)
+        else
+            try toAst(self, f.cx, v, at);
+    }
     const inputs = st.results[0..st.k];
     if (st.k < st.plan.jobs.len) {
-        const e = try st.plan.jobs[st.k].render(self.a, inputs);
+        const job = &st.plan.jobs[st.k];
+        const e = try job.expr.render(self.a, inputs);
+        // A nested splice can produce different executable syntax on every use.
+        if (f.slot != null and job.expr == .literal and job.resolved == null)
+            job.resolved = try self.new(Ast, e);
+        st.input_src = .init(srcOf(e) orelse srcOf(f.node));
         st.k += 1;
-        return self.pushEval(e, f.scope, f.cx);
+        return self.pushSlot(e, f.scope, f.cx, job.resolved);
     }
     return self.finish(i, try self.astVal(try st.plan.root.render(self.a, inputs)));
 }
 
-/// what an unquote splices: asts, integers and strings
+/// Splice syntax directly and retain typed storage for captured values.
 pub fn toAst(self: *State, cx: ?*Version, v: Val, at: ?SrcRef) Error!Ast {
     const t = deref(v.T);
     if ((t.raw == .ast or t.raw == .inlineast) and !self.isPtr(t)) return rd(Ast, v).*;
-    // what's spliced is read while compiling
+    return embedValue(self, cx, v, at);
+}
+
+fn embedValue(self: *State, cx: ?*Version, v: Val, at: ?SrcRef) Error!Ast {
     try self.readNow(cx, v, at);
-    if (t.raw == .int and !self.isPtr(t) or self.isCInt(t)) {
-        var w: std.Io.Writer.Allocating = .init(self.a);
-        (try self.bigOf(cx, v, at)).format(&w.writer) catch return error.OutOfMemory;
-        return self.synth(.num, w.written());
-    }
-    if (self.entry(t)) |e| if (e == .arr and (e.arr.elem.raw == .uchar or e.arr.elem.raw == .schar)) {
-        var w: std.Io.Writer.Allocating = .init(self.a);
-        for (try self.strOf(cx, v, at)) |ch| switch (ch) {
-            '"' => w.writer.writeAll("\\\"") catch return error.OutOfMemory,
-            '\\' => w.writer.writeAll("\\\\") catch return error.OutOfMemory,
-            '\n' => w.writer.writeAll("\\n") catch return error.OutOfMemory,
-            0 => w.writer.writeAll("\\0") catch return error.OutOfMemory,
-            else => w.writer.writeByte(ch) catch return error.OutOfMemory,
-        };
-        return self.synth(.str, w.written());
-    };
-    return self.fail(at, "only asts, integers and strings can be spliced, not a {f}", .{fmt.fmtT(self, t)});
+    return Ast.fromValue(self.a, v, at);
 }

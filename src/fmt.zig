@@ -177,7 +177,8 @@ fn nodeText(node: Ast) ?[]const u8 {
 }
 fn leafSpan(node: Ast, src: *const astm.FileItem, lo: *u32, hi: *u32) void {
     switch (node) {
-        .nil, .str, .num, .id => |x| if (x.src == src) {
+        .nil, .val, .id => if (State.srcOf(node)) |x| {
+            if (x.src != src) return;
             lo.* = @min(lo.*, x.off);
             hi.* = @max(hi.*, x.off + x.len);
         },
@@ -225,7 +226,7 @@ pub const VFmt = struct {
             .bool => return w.writeAll(if (v.loc.mem[0] != 0) "true" else "false"),
             .int => return w.print("{f}", .{State.rdInt(v)}),
             .type => return w.print("{f}", .{fmtT(s, rd(Type, v).*)}),
-            .ast, .inlineast => return w.print("'{f}", .{rd(Ast, v).*}),
+            .ast, .inlineast => return w.print("'{f}", .{rd(Ast, v).fmt(s)}),
             .void => return w.writeAll("void"),
             .Fn => return fnText(s, rd(u32, v).*, w),
             .builtin => return w.print("@{s}", .{@tagName(rd(B, v).*)}),

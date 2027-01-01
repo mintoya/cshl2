@@ -1,0 +1,6 @@
+// error: `missing` isn't bound
+@bind[guard, @fn[[n as @int()], @void(), {
+  @bind[local, @at(@where(n))];
+  @if[local > 0, local = 2, missing()];
+}]];
+guard(1)

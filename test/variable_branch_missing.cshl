@@ -1,0 +1,4 @@
+// error: `missing` isn't bound
+@bind[n, @at(@where(1))];
+@bind[guard, @fn[[], @volatile(@int()), @if[n > 0, n, missing]]];
+guard()

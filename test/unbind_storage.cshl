@@ -1,0 +1,35 @@
+@using @import @path "lib/meta.cshl";
+
+let temp = 10;
+def saved = @where(temp);
+def earlier =~ fn [] void { temp = temp + 1; };
+def delayed =~ fn [] void { temp = temp + 2; };
+earlier();
+@unbind[temp];
+comptime_assert(@compiles(temp) == false);
+comptime_assert(@at(saved) == 11);
+def during_gap =~ fn [] any temp;
+let temp = 20;
+comptime_assert(@compiles(during_gap()) == false);
+earlier();
+delayed();
+comptime_assert(@at(saved) == 14);
+comptime_assert(temp == 20);
+
+def second = @where(temp);
+def middle =~ fn [] void { temp = temp + 3; };
+@unbind[temp];
+let temp = 30;
+earlier();
+middle();
+comptime_assert(@at(saved) == 15);
+comptime_assert(@at(second) == 23);
+comptime_assert(temp == 30);
+
+fn [] @sint() {
+  let backing = @arr[2, @sint()]();
+  def ptr = @where(@get[backing, 0]);
+  @unbind[backing];
+  @at(ptr) = 42;
+  @at(ptr) - 42
+}

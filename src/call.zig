@@ -19,6 +19,7 @@ const cir = irm.c;
 const BigConst = std.math.big.int.Const;
 const BigM = std.math.big.int.Managed;
 const lower = @import("lower.zig");
+const branch = @import("branch.zig");
 const State = lower.State;
 const Val = lower.Val;
 const Version = lower.Version;
@@ -62,6 +63,7 @@ pub fn underTypeof(self: *State, i: usize) bool {
         k -= 1;
         const g = self.fr(k);
         if (g.tag == .compiles and g.p.comp.typeof) return true;
+        if (g.tag == .compiled and g.p.compiled.type_query) return true;
         // a body that has to run, or a signature being worked out
         if (g.tag == .call and !(g.step == 4 and g.p.call.mode == .inl)) return false;
         if (g.tag == .file or g.tag == .apply or g.tag == .quote) return false;
@@ -81,13 +83,27 @@ fn noArg(self: *State, pt: Type, v: Val) bool {
 }
 
 pub fn startCall(self: *State, i: usize, func: *Function, args: []const Arg, outline: bool) Error!void {
+    return beginCall(self, i, func, .{ .mixed = args }, outline);
+}
+
+pub fn startSyntaxCall(self: *State, i: usize, func: *Function, args: []const Ast, outline: bool) Error!void {
+    return beginCall(self, i, func, .{ .syntax = args }, outline);
+}
+
+fn beginCall(self: *State, i: usize, func: *Function, args: CallSt.Args, outline: bool) Error!void {
     const f = self.fr(i);
-    const callee = try self.newScope(func.scope, .func, func.scope.dir);
-    callee.seen = func.seq;
+    const prepared = if (func.branch_code != null and !outline and f.cx == null and
+        args.len() == func.branch_code.?.params.len and self.probe == null and self.seen == null)
+        func.branch_code
+    else
+        null;
+    const callee = if (prepared != null) func.scope else try self.newScope(func.scope, .func, func.scope.dir);
+    if (prepared == null) callee.seen = func.seq;
     const st = try self.new(CallSt, .{
         .func = func,
         .args = args,
         .callee = callee,
+        .prepared = prepared,
         .caller = f.scope,
         .ccx = f.cx,
         .outline = outline,
@@ -115,25 +131,53 @@ pub fn keyOf(self: *State, st: *CallSt) Error![]const u8 {
     return k.items;
 }
 
+fn keyAst(self: *State, k: *List(u8), node: Ast) Error!void {
+    const a = self.a;
+    try k.append(a, @intFromEnum(node));
+    switch (node) {
+        .nil => {},
+        .id => |r| {
+            try k.appendSlice(a, std.mem.asBytes(&r.len));
+            try k.appendSlice(a, r.gets());
+        },
+        .val => |v| if (v.ty.decorators.@"&") {
+            // A reference binds the specialization to storage, even if its contents change.
+            try k.appendSlice(a, std.mem.asBytes(&v.ty));
+            try k.appendSlice(a, std.mem.asBytes(&v.data));
+        } else try keyVal(self, k, v.value()),
+        .call => |items| {
+            try k.appendSlice(a, std.mem.asBytes(&items.len));
+            for (items) |item| try keyAst(self, k, item);
+        },
+    }
+}
+
 pub fn keyVal(self: *State, k: *List(u8), v: Val) Error!void {
     const t = deref(v.T);
     try k.appendSlice(self.a, std.mem.asBytes(&t));
     // compile-time parameters, or a call that runs while compiling: bytes
     std.debug.assert(v.loc == .mem);
-    switch (t.raw) {
+    if (self.isPtr(t)) {
+        try k.appendSlice(self.a, v.loc.mem[0..@sizeOf(usize)]);
+    } else switch (t.raw) {
         .int => {
             var w: std.Io.Writer.Allocating = .init(self.a);
             State.rdInt(v).format(&w.writer) catch return error.OutOfMemory;
             try k.appendSlice(self.a, w.written());
         },
-        .ast, .inlineast => {
-            var w: std.Io.Writer.Allocating = .init(self.a);
-            rd(Ast, v).*.format(&w.writer) catch return error.OutOfMemory;
-            try k.appendSlice(self.a, w.written());
-        },
+        .ast, .inlineast => try keyAst(self, k, rd(Ast, v).*),
         else => try k.appendSlice(self.a, v.loc.mem[0..try self.size(t)]),
     }
     try k.append(self.a, 0);
+}
+
+// An indirect callee or a parameter accepting syntax can require a
+// different specialization. Preserve arguments that already ran.
+fn restoreScope(self: *State, st: *CallSt, program: *const branch.Program, at: ?SrcRef) Error!void {
+    st.prepared = null;
+    st.callee = try self.newScope(st.func.scope, .func, st.func.scope.dir);
+    st.callee.seen = st.func.seq;
+    for (st.pvals.items, 0..) |v, k| try self.bindId(st.callee, program.names[k], v, at);
 }
 
 pub fn stCall(self: *State, i: usize) Error!void {
@@ -143,6 +187,30 @@ pub fn stCall(self: *State, i: usize) Error!void {
     const at = srcOf(f.node);
     switch (f.step) {
         0 => {
+            if (st.prepared) |program| {
+                if (st.pi < program.params.len) {
+                    const plan = program.params[st.pi];
+                    if (plan == .expression) {
+                        f.step = 1;
+                        return plan.start(self, st);
+                    }
+                    const arg = st.args.get(st.pi);
+                    if (arg == .val) return argParam(self, i, st, program.names[st.pi], plan.fixed, arg.val, at);
+                    try st.ptypes.append(self.a, plan.fixed);
+                    f.step = 2;
+                    if (st.lowered_args) return branch.pushArgument(self, i, arg.ast);
+                    const slot = if (st.args == .syntax) f.argSlot(st.args.syntax, st.pi) else null;
+                    return self.pushSlot(arg.ast, st.caller, null, slot);
+                }
+                if (!program.accepts(self, st.pvals.items)) {
+                    try restoreScope(self, st, program, at);
+                    return;
+                }
+                f.step = 3;
+                if (program.result == .expression) return program.result.start(self, st);
+                st.R = program.result.fixed;
+                return;
+            }
             if (st.declaring) {
                 if (st.pi < func.params.len) {
                     f.step = 1;
@@ -154,9 +222,9 @@ pub fn stCall(self: *State, i: usize) Error!void {
                 return self.startFunctionBody(i, st.callee, ver);
             }
             if (st.pi == func.params.len) {
-                if (st.args.len != func.params.len and st.rest == null and st.sig != null) return sigFail(self, st, at);
-                if (st.args.len != func.params.len and st.rest == null)
-                    return self.fail(at, "this function takes {d} argument{s}, not {d}", .{ func.params.len, if (func.params.len == 1) "" else "s", st.args.len });
+                if (st.args.len() != func.params.len and st.rest == null and st.sig != null) return sigFail(self, st, at);
+                if (st.args.len() != func.params.len and st.rest == null)
+                    return self.fail(at, "this function takes {d} argument{s}, not {d}", .{ func.params.len, if (func.params.len == 1) "" else "s", st.args.len() });
                 if (func.constructor) |sig| {
                     st.ver = sig.version;
                     st.R = sig.version.ret;
@@ -173,9 +241,9 @@ pub fn stCall(self: *State, i: usize) Error!void {
             }
             // the last parameter can be a @var(), which takes none just as well
             const last = st.pi + 1 == func.params.len;
-            if (st.pi >= st.args.len and !last and st.sig != null) return sigFail(self, st, at);
-            if (st.pi >= st.args.len and !last)
-                return self.fail(at, "this function takes {d} argument{s}, not {d}", .{ func.params.len, if (func.params.len == 1) "" else "s", st.args.len });
+            if (st.pi >= st.args.len() and !last and st.sig != null) return sigFail(self, st, at);
+            if (st.pi >= st.args.len() and !last)
+                return self.fail(at, "this function takes {d} argument{s}, not {d}", .{ func.params.len, if (func.params.len == 1) "" else "s", st.args.len() });
             f.step = 1;
             if (func.constructor != null) return;
             return self.pushEval(func.params[st.pi].call[2], st.callee, null);
@@ -193,8 +261,11 @@ pub fn stCall(self: *State, i: usize) Error!void {
                 f.step = 0;
                 return;
             }
-            const T = if (func.constructor) |sig| sig.params[st.pi] else try self.typeOf(self.pop(), srcOf(func.params[st.pi]));
-            const pid = func.params[st.pi].call[1].id;
+            const pid = if (st.prepared) |p| p.names[st.pi] else func.params[st.pi].call[1].id;
+            const T = if (func.constructor) |sig| sig.params[st.pi] else try self.typeOf(self.pop(), pid);
+            if (st.prepared) |program| {
+                if (T.decorators.rest or isBareAst(self, T)) try restoreScope(self, st, program, at);
+            }
             if (T.decorators.rest) {
                 if (st.pi + 1 != func.params.len) return self.fail(srcOf(func.params[st.pi]), "a @var() is a function's last parameter", .{});
                 if (st.sig != null) return sigFail(self, st, at);
@@ -204,12 +275,13 @@ pub fn stCall(self: *State, i: usize) Error!void {
                 f.step = 7;
                 return;
             }
-            if (st.pi >= st.args.len) {
+            if (st.pi >= st.args.len()) {
                 if (st.sig != null) return sigFail(self, st, at);
-                return self.fail(at, "this function takes {d} argument{s}, not {d}", .{ func.params.len, if (func.params.len == 1) "" else "s", st.args.len });
+                return self.fail(at, "this function takes {d} argument{s}, not {d}", .{ func.params.len, if (func.params.len == 1) "" else "s", st.args.len() });
             }
-            const arg = st.args[st.pi];
+            const arg = st.args.get(st.pi);
             if (isBareAst(self, T)) {
+                if (st.lowered_args) branch.skipArgument(self, i);
                 const v = switch (arg) {
                     .ast => |x| try self.astVal(x),
                     .val => |v| blk: {
@@ -226,54 +298,68 @@ pub fn stCall(self: *State, i: usize) Error!void {
                 .ast => |x| {
                     try st.ptypes.append(self.a, T);
                     f.step = 2;
-                    return self.pushEval(x, st.caller, st.ccx);
+                    if (st.lowered_args) return branch.pushArgument(self, i, x);
+                    const slot = if (st.args == .syntax) f.argSlot(st.args.syntax, st.pi) else null;
+                    return self.pushSlot(x, st.caller, st.ccx, slot);
                 },
             }
         },
         2 => {
             const v = self.pop();
             const T = st.ptypes.pop().?;
-            const pid = func.params[st.pi].call[1].id;
-            return argParam(self, i, st, pid, T, v, srcOf(st.args[st.pi].ast));
+            const pid = if (st.prepared) |p| p.names[st.pi] else func.params[st.pi].call[1].id;
+            return argParam(self, i, st, pid, T, v, srcOf(st.args.get(st.pi).ast));
         },
         // a @var(): each of the rest of the arguments, as its element type
         // takes it, then all of them as one [] ast
         7 => {
             const E = st.rest.?;
             const k = st.pi + st.rest_items.items.len;
-            if (k == st.args.len) {
+            if (k == st.args.len()) {
                 const items = try self.a.alloc(Ast, st.rest_items.items.len + 1);
                 items[0] = try self.synth(.id, "[]");
                 @memcpy(items[1..], st.rest_items.items);
-                const pid = func.params[st.pi].call[1].id;
+                const pid = if (st.prepared) |p| p.names[st.pi] else func.params[st.pi].call[1].id;
                 try param(self, st, pid, E, try self.astVal(.{ .call = items }), at);
                 f.step = 0;
                 return;
             }
-            switch (st.args[k]) {
+            switch (st.args.get(k)) {
                 .ast => |x| {
-                    if (isBareAst(self, E)) return st.rest_items.append(self.a, x);
+                    if (isBareAst(self, E)) {
+                        if (st.lowered_args) branch.skipArgument(self, i);
+                        return st.rest_items.append(self.a, x);
+                    }
                     f.step = 8;
-                    return self.pushEval(x, st.caller, st.ccx);
+                    if (st.lowered_args) return branch.pushArgument(self, i, x);
+                    const slot = if (st.args == .syntax) f.argSlot(st.args.syntax, k) else null;
+                    return self.pushSlot(x, st.caller, st.ccx, slot);
                 },
                 .val => |v| try restItem(self, st, v, at),
             }
         },
         8 => {
-            try restItem(self, st, self.pop(), srcOf(st.args[st.pi + st.rest_items.items.len].ast));
+            try restItem(self, st, self.pop(), srcOf(st.args.get(st.pi + st.rest_items.items.len).ast));
             f.step = 7;
         },
         // what the function's `as` made of an argument
         6 => {
             const v = self.pop();
             const T = st.ptypes.pop().?;
-            try param(self, st, func.params[st.pi].call[1].id, T, try ops.convert(self, st.ccx, v, T, at), at);
+            const pid = if (st.prepared) |p| p.names[st.pi] else func.params[st.pi].call[1].id;
+            try param(self, st, pid, T, try ops.convert(self, st.ccx, v, T, at), at);
             f.step = 0;
         },
         3 => {
-            const R = try self.typeOf(self.pop(), srcOf(func.ret.?));
+            const R = if (st.prepared) |p| switch (p.result) {
+                .fixed => st.R,
+                .expression => try self.typeOf(self.pop(), p.site),
+            } else try self.typeOf(self.pop(), srcOf(func.ret.?));
+            if (st.prepared) |p| {
+                if (self.plainIs(R, .inlineast)) try restoreScope(self, st, p, at);
+            }
             st.R = R;
-            st.callee.ret = R;
+            if (st.prepared == null) st.callee.ret = R;
             if (func.coroutine) {
                 if (st.program or st.sig != null)
                     return self.fail(at, "a coroutine constructor cannot serve as an ordinary function pointer or entry point", .{});
@@ -296,8 +382,9 @@ pub fn stCall(self: *State, i: usize) Error!void {
             if (st.sig != null and (self.isCt(R) or deref(R).raw == .any or self.plainIs(R, .inlineast))) return sigFail(self, st, at);
             const ret_raw = deref(R).raw;
             if (self.plainIs(R, .inlineast)) {
+                func.is_macro = true;
                 st.mode = .macro;
-                st.callee.ret = null;
+                if (st.prepared == null) st.callee.ret = null;
                 return self.startFunctionBody(i, st.callee, null);
             }
             if (st.outline) return self.fail(at, "@outlineast takes a macro call", .{});
@@ -309,7 +396,7 @@ pub fn stCall(self: *State, i: usize) Error!void {
             const infer = ret_raw == .any and !self.isPtr(R) and !self.levels(R)[0].@"comptime";
             if (infer and !func.coroutine and st.ccx == null) {
                 st.mode = .inl;
-                st.callee.ret = null;
+                if (st.prepared == null) st.callee.ret = null;
                 return self.startFunctionBody(i, st.callee, null);
             }
             // in @typeof, a runtime function's type is its result type: it
@@ -322,7 +409,7 @@ pub fn stCall(self: *State, i: usize) Error!void {
                 // from runtime code, what goes in has to be compile time as
                 // it's given: whether a runtime value happens to be known
                 // doesn't matter
-                if (st.ccx != null) if (st.runtime_arg) |ra|
+                if (st.ccx != null) if (st.runtime_arg.get()) |ra|
                     return self.fail(ra, "this is a runtime value, and the function it's given to runs while compiling", .{});
                 const vol = self.levels(R)[0].@"volatile" or (ret_raw == .void and !self.levels(R)[0].@"comptime");
                 if (!vol) {
@@ -338,15 +425,15 @@ pub fn stCall(self: *State, i: usize) Error!void {
                     }
                 }
                 st.made = self.types.entries.items.len;
-                if (try self.engine.execute(self, st)) |result| {
+                if (st.prepared == null) if (try self.engine.execute(self, st)) |result| {
                     // Finish through the ordinary compile-time result cache.
                     f.step = 4;
                     return self.vals.append(self.a, result);
-                }
+                };
                 return self.startFunctionBody(i, st.callee, null);
             }
             if (!func.coroutine and st.ccx == null) {
-                if (try self.engine.execute(self, st)) |result| return self.finish(i, result);
+                if (st.prepared == null) if (try self.engine.execute(self, st)) |result| return self.finish(i, result);
                 st.mode = .interp;
                 return self.startFunctionBody(i, st.callee, null);
             }
@@ -417,6 +504,20 @@ pub fn stCall(self: *State, i: usize) Error!void {
         },
         4 => {
             const last = self.pop();
+            // The first evaluation has inlined stable syntax macros. Resolve
+            // the resulting body once, after its caller-local bindings exist.
+            if (func.resolved != null and !func.checked_body and func.branch_code == null and
+                st.ccx == null and self.seen == null and self.probe == null and !self.building_ir and
+                (st.mode == .ct or st.mode == .interp or st.mode == .inl))
+            {
+                func.checked_body = true;
+                if (branch.prepare(self, st)) |program| {
+                    func.branch_code = try self.new(branch.Program, program);
+                } else |err| switch (err) {
+                    error.Dynamic => {},
+                    else => |e| return e,
+                }
+            }
             const v = if (func.constructor != null)
                 try self.constructorResult(st) orelse return self.finish(i, try self.typeVal(st.R))
             else
@@ -429,7 +530,9 @@ pub fn stCall(self: *State, i: usize) Error!void {
                     if (st.expansion_cache) |cache| try cache.put(self.a, f.node.call, x);
                     f.scope = st.caller;
                     f.cx = st.ccx;
-                    return self.expand(i, x);
+                    const stable = st.expansion_cache != null or (st.direct_macro and f.slot != null and
+                        try @import("expansion.zig").privateTemplate(self, func));
+                    return self.expand(i, x, stable);
                 },
                 .inl => {
                     // what it gives is the caller's
@@ -514,7 +617,7 @@ fn userAs(self: *State, st: *CallSt, T: Type, v: Val) Error!?Val {
     if (T.decorators.@"&" or isBareAst(self, T)) return null;
     if (!self.isPtr(T) and (T.raw == .any or T.raw == .type)) return null;
     if (teq(try self.unq(v.T), try self.unq(T))) return null;
-    const x = ((try self.findName(st.func.scope, "as")) orelse return null) orelse return null;
+    const x = (if (st.prepared) |p| p.conversion else (try self.findName(st.func.scope, "as")) orelse null) orelse return null;
     const t = deref(x.T);
     if (!self.isPtr(t) and t.raw == .builtin and rd(B, x).* == .as) return null;
     return x;
@@ -531,7 +634,7 @@ fn restItem(self: *State, st: *CallSt, v: Val, at: ?SrcRef) Error!void {
 /// has its own, as it is otherwise
 fn argParam(self: *State, i: usize, st: *CallSt, pid: SrcRef, T: Type, v: Val, at: ?SrcRef) Error!void {
     const f = self.fr(i);
-    if (st.runtime_arg == null and !self.isCt(v.T)) st.runtime_arg = at orelse srcOf(f.node);
+    if (st.runtime_arg.get() == null and !self.isCt(v.T)) st.runtime_arg = .init(at orelse srcOf(f.node));
     if (try userAs(self, st, T, v)) |x| {
         try st.ptypes.append(self.a, T);
         f.step = 6;
@@ -550,7 +653,7 @@ pub fn param(self: *State, st: *CallSt, pid: SrcRef, T0: Type, v: Val, at: ?SrcR
     if (T.decorators.@"&" and T.raw == .ast and self.levels(T).len == 1) T = v.T;
     try st.ptypes.append(self.a, T);
     try st.pvals.append(self.a, v);
-    try self.bindId(st.callee, pid, v, at);
+    if (st.prepared == null) try self.bindId(st.callee, pid, v, at);
     st.pi += 1;
 }
 
@@ -560,7 +663,9 @@ pub fn startSigCall(self: *State, i: usize, func: *Function, T: Type) Error!void
     const args = try self.a.alloc(Arg, ts.len - 1);
     for (ts[0 .. ts.len - 1], 0..) |t, k| args[k] = .{ .val = try self.newMem(t) };
     try startCall(self, i, func, args, false);
-    self.fr(i).p.call.sig = T;
+    const st = self.fr(i).p.call;
+    if (st.prepared) |p| try restoreScope(self, st, p, null);
+    st.sig = T;
 }
 fn sigFail(self: *State, st: *CallSt, at: ?SrcRef) Error {
     return self.fail(at, "this function doesn't have the signature of a {f}", .{fmt.fmtT(self, st.sig.?)});
@@ -738,7 +843,7 @@ pub fn programFn(self: *State, v: Val) Error!Val {
         break :blk try ops.memberOf(self, null, null, m, null);
     } else v;
     const func = self.functions.items[rd(u32, fv).*];
-    const at = func.loc;
+    const at = func.loc.get();
     const off: usize = @intFromBool(callable);
     const n = func.params.len - @min(off, func.params.len);
     if (n != 0 and n != 2)

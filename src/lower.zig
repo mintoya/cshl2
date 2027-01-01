@@ -24,6 +24,7 @@ const B = types.BuiltinTypes;
 const ops = @import("ops.zig");
 const builtins = @import("builtins.zig");
 const call = @import("call.zig");
+const branch = @import("branch.zig");
 const quote = @import("quote.zig");
 const ctor_plan = @import("constructor.zig");
 const expansion = @import("expansion.zig");
@@ -41,7 +42,7 @@ pub const Error = error{ CompileError, OutOfMemory };
 
 pub const Diag = struct {
     msg: []const u8 = "",
-    at: ?SrcRef = null,
+    at: SrcRef.Optional = .{},
     /// the calls that led there, innermost first
     trace: []const SrcRef = &.{},
 };
@@ -72,15 +73,21 @@ pub const Function = struct {
     params: []const Ast,
     ret: ?Ast, // a constructor returns its own type implicitly
     body: Ast,
+    // Private to this closure, even when several functions share the source AST.
+    resolved: ?*Ast = null,
+    branch_code: ?*const branch.Program = null,
+    checked_body: bool = false,
     scope: *Scope,
-    loc: ?SrcRef,
+    loc: SrcRef.Optional,
     /// where it's defined as it was written: through the macros that made it
-    def_at: ?SrcRef = null,
+    def_at: SrcRef.Optional = .{},
     /// its parameters', result's and body's text, once it's needed
     span: ?Span = null,
     /// when it was made: an @unbind after this doesn't hide a name from it
     seq: u64 = 0,
     expansions: expansion.Policy = .unchecked,
+    private_template: ?bool = null,
+    is_macro: bool = false,
     cache: std.StringHashMapUnmanaged(Cached) = .empty,
     versions: std.StringHashMapUnmanaged(*Version) = .empty,
 };
@@ -146,6 +153,26 @@ const Binding = struct {
     name: []const u8,
     val: ?Val,
     owner: *Scope,
+    history: ?*Hidden = null,
+
+    // Unbinding ends a name's visibility. The storage and older closures survive.
+    const Hidden = struct {
+        val: Val,
+        until: u64,
+        rebound: ?u64 = null,
+        older: ?*Hidden,
+    };
+
+    fn at(b: *const Binding, seen: ?u64) ?Val {
+        const seq = seen orelse return b.val;
+        var v = b.val;
+        var it = b.history;
+        while (it) |h| : (it = h.older) {
+            if (seq >= h.until) return if (h.rebound != null and seq >= h.rebound.?) v else null;
+            v = h.val;
+        }
+        return v;
+    }
 };
 
 /// A flattened map from symbol to the nearest visible binding. A child scope
@@ -224,8 +251,6 @@ pub const Scope = struct {
     dir: []const u8,
     /// a function's scope: when the function was made
     seen: ?u64 = null,
-    /// names @unbind hid here, when, and what they were
-    hidden: std.AutoHashMapUnmanaged(Sym, struct { seq: u64, val: Val }) = .empty,
     /// a struct's block: the storage it makes, compile-time memory from
     /// alloc on and body's registers from regs on. its fields are views of that
     own: ?struct { alloc: u64, body: ?*Version, regs: usize } = null,
@@ -242,7 +267,7 @@ pub const Scope = struct {
 
 pub const Arg = union(enum) { ast: Ast, val: Val };
 
-pub const Tag = enum { eval, bargs, call, block, ifs, loop, quote, file, compiles, apply, method, ccall, root_done };
+pub const Tag = enum { eval, bargs, call, block, ifs, compiled, loop, quote, file, compiles, apply, method, ccall, root_done };
 
 /// Time per interpreter step, by frame, by builtin, and by the function the
 /// step is in (the innermost call on the stack), for --profile.
@@ -299,7 +324,7 @@ pub const Prof = struct {
         var it = p.fn_ns.iterator();
         while (it.next()) |e| {
             const func = e.key_ptr.*;
-            const name = if (func.def_at orelse func.loc) |at| switch (at.src.*) {
+            const name = if (func.def_at.get() orelse func.loc.get()) |at| switch (at.src.*) {
                 .disk => |d| try std.fmt.allocPrint(s.a, "{s}:{d}", .{ std.fs.path.basename(d.filename), std.mem.count(u8, d.content[0..at.off], "\n") + 1 }),
                 .memory => "<macro-made>",
             } else "<?>";
@@ -312,12 +337,36 @@ pub const Prof = struct {
 };
 
 pub const CallSt = struct {
+    // Ordinary calls borrow the original syntax. Synthesized calls can mix
+    // syntax with arguments that have already been evaluated.
+    pub const Args = union(enum) {
+        syntax: []const Ast,
+        mixed: []const Arg,
+
+        pub fn len(args: Args) usize {
+            return switch (args) {
+                .syntax => |xs| xs.len,
+                .mixed => |xs| xs.len,
+            };
+        }
+
+        pub fn get(args: Args, i: usize) Arg {
+            return switch (args) {
+                .syntax => |xs| .{ .ast = xs[i] },
+                .mixed => |xs| xs[i],
+            };
+        }
+    };
+
     func: *Function,
-    args: []const Arg,
+    args: Args,
     callee: *Scope,
     caller: *Scope,
     ccx: ?*Version,
     expansion_cache: ?*expansion.Cache = null,
+    direct_macro: bool = false,
+    prepared: ?*const branch.Program = null,
+    lowered_args: bool = false,
     declaring: bool = false,
     pi: usize = 0,
     ptypes: List(Type) = .empty,
@@ -335,18 +384,19 @@ pub const CallSt = struct {
     made: usize = 0,
     /// an argument that was a runtime value as it was given, before its
     /// parameter's type converted it
-    runtime_arg: ?SrcRef = null,
+    runtime_arg: SrcRef.Optional = .{},
     /// a @var() parameter's element type, and what it has taken so far
     rest: ?Type = null,
     rest_items: List(Ast) = .empty,
 };
+pub const Deferred = struct { node: Ast, slot: ?*Ast };
 pub const BlockSt = struct {
     probe: ?*ctor_plan.Probe = null,
     tail: ?*const ctor_plan.Tail = null,
     functions: usize = 0,
     items: []const Ast,
     i: usize = 0,
-    defers: List(Ast) = .empty,
+    defers: List(Deferred) = .empty,
     di: usize = 0,
     in_defers: bool = false,
     yielded: ?Val = null,
@@ -360,6 +410,7 @@ pub const IfSt = struct { args: []const Ast, cond: Reg = 0, res: ?Val = null, th
 pub const LoopSt = struct { serial: u32, res: ?Val = null };
 pub const QuoteSt = struct {
     plan: *const quote.Plan,
+    input_src: SrcRef.Optional = .{},
     results: []Ast,
     k: usize = 0,
 };
@@ -387,6 +438,7 @@ pub const P = union(enum) {
     call: *CallSt,
     blk: *BlockSt,
     ifs: *IfSt,
+    compiled: branch.Frame,
     loop: *LoopSt,
     quote: QuoteSt,
     file: *FileSt,
@@ -420,7 +472,8 @@ pub const Seen = struct {
     }
     fn extent(self: *Seen, node: Ast, lo: *u32, hi: *u32) void {
         switch (node) {
-            .nil, .str, .num, .id => |x| if (self.inFile(x)) {
+            .nil, .val, .id => if (State.srcOf(node)) |x| {
+                if (!self.inFile(x)) return;
                 lo.* = @min(lo.*, x.off);
                 hi.* = @max(hi.*, x.off + x.len);
             },
@@ -430,6 +483,9 @@ pub const Seen = struct {
 };
 
 pub const Frame = struct {
+    // node is always the original syntax. Only evaluated positions use the
+    // matching slot in a closure's private, incrementally resolved body.
+    slot: ?*Ast = null,
     tag: Tag,
     node: Ast,
     scope: *Scope,
@@ -442,6 +498,20 @@ pub const Frame = struct {
     site: ?Span = null,
     /// a method call's receiver name: unbound when the call is done
     unbind: ?struct { scope: *Scope, sym: Sym, name: []const u8 } = null,
+
+    fn childSlot(f: *const Frame, k: usize) ?*Ast {
+        const slot = f.slot orelse return null;
+        // stEval made this call slice private before dispatching the call.
+        std.debug.assert(slot.call.ptr != f.node.call.ptr);
+        return @constCast(&slot.call[k]);
+    }
+
+    pub fn argSlot(f: *const Frame, args: []const Ast, k: usize) ?*Ast {
+        // Flattened, applied and synthesized arguments have no matching slot.
+        if (f.slot == null or f.node != .call or f.node.call.len == 0 or
+            args.ptr != f.node.call[1..].ptr) return null;
+        return f.childSlot(k + 1);
+    }
 };
 
 /// the text a node was written as: in each file its leaves are in, from
@@ -458,7 +528,7 @@ pub const Span = struct {
     }
     fn widen(a: Allocator, l: *List(Range), node: Ast) Error!void {
         switch (node) {
-            .nil, .str, .num, .id => |x| {
+            .nil, .val, .id => if (State.srcOf(node)) |x| {
                 for (l.items) |*r| if (r.src == x.src) {
                     r.start = @min(r.start, x.off);
                     r.end = @max(r.end, x.off + x.len);
@@ -496,7 +566,7 @@ pub const FileEntry = union(enum) { busy, done: Val };
 
 pub const RomReloc = struct { at: u64, target: u64 };
 /// a constant in rom holding addresses: placed once compiling is done
-pub const Pending = struct { off: u64, t: Type, at: ?SrcRef };
+pub const Pending = struct { off: u64, t: Type, at: SrcRef.Optional };
 /// a block of compile-time memory; seq orders when blocks were made
 pub const Alloc = struct { base: usize, len: usize, seq: u64, type: Type };
 
@@ -620,7 +690,7 @@ pub const State = struct {
     // ------------------------------------------------------------ errors
 
     pub fn fail(self: *State, at: ?SrcRef, comptime f: []const u8, args: anytype) Error {
-        self.diag = .{ .msg = std.fmt.allocPrint(self.a, f, args) catch "out of memory", .at = at, .trace = self.trace(at) };
+        self.diag = .{ .msg = std.fmt.allocPrint(self.a, f, args) catch "out of memory", .at = .init(at), .trace = self.trace(at) };
         return error.CompileError;
     }
     /// where each call on the stack was made, innermost first, each once
@@ -659,7 +729,8 @@ pub const State = struct {
     }
     pub fn srcOf(node: Ast) ?SrcRef {
         return switch (node) {
-            .nil, .str, .num, .id => |r| r,
+            .val => |v| v.src.get(),
+            .nil, .id => |r| r,
             .call => |items| for (items) |it| {
                 if (it == .id) break it.id;
                 if (srcOf(it)) |r| break r;
@@ -1094,7 +1165,7 @@ pub const State = struct {
         return v.loc.mem[0..e.?.arr.len];
     }
     pub fn typeOf(self: *State, v: Val, at: ?SrcRef) Error!Type {
-        if (!self.plainIs(deref(v.T), .type) and deref(v.T).raw != .type)
+        if (v.T.raw != .type or self.isPtr(v.T))
             return self.fail(at, "expected a type, got a {f}", .{fmt.fmtT(self, v.T)});
         return rd(Type, v).*;
     }
@@ -1227,7 +1298,7 @@ pub const State = struct {
                 const nodes: []const Ast = if (func.ret) |ret| &.{ params, ret, func.body } else &.{ params, func.body };
                 func.span = try Span.of(self.a, .{ .call = nodes });
             }
-            if (r == null or func.span == null or !func.span.?.has(r.?)) r = func.def_at orelse r;
+            if (r == null or func.span == null or !func.span.?.has(r.?)) r = func.def_at.get() orelse r;
         }
         const x = r orelse return self.last_loc orelse &nowhere;
         if (self.last_loc) |l| if (l.src == x.src and l.off == x.off) return l;
@@ -1257,7 +1328,7 @@ pub const State = struct {
                 // defers run last first: the one running is at di
                 if (st.in_defers) {
                     if (st.di >= st.defers.items.len) continue;
-                    break :blk srcOf(st.defers.items[st.di]) orelse continue;
+                    break :blk srcOf(st.defers.items[st.di].node) orelse continue;
                 }
                 if (st.i == 0 or st.i > st.items.len) continue;
                 break :blk srcOf(st.items[st.i - 1]) orelse continue;
@@ -1330,7 +1401,7 @@ pub const State = struct {
     /// addresses point at is put in rom once compiling is done, as it is then
     pub fn romValue(self: *State, bytes: []const u8, t: Type, at: ?SrcRef) Error!u64 {
         const top = try self.romOf(bytes);
-        if (self.holdsPtr(t)) try self.rom_pending.append(self.a, .{ .off = top, .t = t, .at = at });
+        if (self.holdsPtr(t)) try self.rom_pending.append(self.a, .{ .off = top, .t = t, .at = .init(at) });
         return top;
     }
     /// the t at top in rom: what its addresses point at is put in rom too,
@@ -1400,7 +1471,7 @@ pub const State = struct {
     /// runtime code reading compile-time memory through an address sees
     /// it as it is once compiling is done
     pub fn placeAddresses(self: *State) Error!void {
-        for (self.rom_pending.items) |x| try self.romPlace(x.off, x.t, x.at);
+        for (self.rom_pending.items) |x| try self.romPlace(x.off, x.t, x.at.get());
     }
     pub fn checkRuntime(self: *State, t: Type, at: ?SrcRef) Error!void {
         if (t.raw == .any) return self.fail(at, "@any() isn't a runtime type", .{});
@@ -1539,19 +1610,24 @@ pub const State = struct {
     /// what name is bound to from s. a name hidden by @unbind is hidden from
     /// functions made after the @unbind, not from the ones made before it
     pub fn findAt(s: *Scope, sym: Sym, seq: ?u64) ??Val {
-        if (s.visible.get(sym)) |b| if (b.val != null) return b.val;
-        // misses can be a binding added to an ancestor after this scope's
-        // visible table was copied, an @unbind, or a lookup that needs the
-        // historical binding for a function made before an @unbind
+        return findWithOwner(s, sym, seq, null);
+    }
+
+    fn findWithOwner(s: *Scope, sym: Sym, seq: ?u64, owner: ?**Scope) ??Val {
+        if (s.visible.get(sym)) |b| if (b.history == null) {
+            if (owner) |out| out.* = b.owner;
+            return b.val;
+        };
+        // Walk past function boundaries to find the applicable lexical time.
+        // A miss can also be a name added after the visible table was copied.
         var seen = seq;
         var it: ?*Scope = s;
         while (it) |sc| : (it = sc.parent) {
             if (sc.ownBinding(sym)) |b| {
-                if (b.val != null) return b.val;
-                if (seen) |t| if (sc.hidden.get(sym)) |h| if (h.seq > t) return h.val;
-                return @as(?Val, null);
+                if (owner) |out| out.* = sc;
+                return b.at(seen);
             }
-            if (seen == null) seen = sc.seen;
+            if (sc.seen) |t| seen = t;
         }
         return null;
     }
@@ -1573,13 +1649,6 @@ pub const State = struct {
             return self.fail(at, "{s} isn't a builtin", .{name}));
         const v = findAt(s, try self.symOf(name), null) orelse return self.fail(at, "`{s}` isn't bound", .{name});
         return v orelse self.fail(at, "`{s}` isn't bound", .{name});
-    }
-    pub fn lookupId(self: *State, s: *Scope, r: SrcRef) Error!Val {
-        const name = r.gets();
-        if (name.len > 1 and name[0] == '@') return self.builtinVal(builtinNamed(name[1..]) orelse
-            return self.fail(r, "{s} isn't a builtin", .{name}));
-        const v = findAt(s, try self.symOfRef(r), null) orelse return self.fail(r, "`{s}` isn't bound", .{name});
-        return v orelse self.fail(r, "`{s}` isn't bound", .{name});
     }
     pub fn bind(self: *State, s: *Scope, name: []const u8, v: Val, at: ?SrcRef) Error!void {
         return self.bindSym(s, try self.symOf(name), name, v, at);
@@ -1609,6 +1678,8 @@ pub const State = struct {
         if (ownBound(s, sym)) |b| {
             if (b.val != null)
                 return self.fail(at, "`{s}` is already bound in this scope", .{name});
+            self.seq += 1;
+            b.history.?.rebound = self.seq;
             b.val = v;
             if (v.loc == .mem and !self.isPtr(v.T) and v.T.raw == .Fn)
                 if (!self.fn_names.contains(rd(u32, v).*)) try self.fn_names.put(self.a, rd(u32, v).*, name);
@@ -1627,13 +1698,12 @@ pub const State = struct {
         const found = State.findAt(s, sym, null) orelse return self.fail(null, "`{s}` isn't bound", .{name});
         const val = found orelse return self.fail(null, "`{s}` isn't bound", .{name});
         self.seq += 1;
-        try s.hidden.put(self.a, sym, .{ .seq = self.seq, .val = val });
-        if (ownBound(s, sym)) |b| {
-            b.val = null;
-            return;
-        }
-        const b = try self.newBinding();
-        b.* = .{ .sym = sym, .name = name, .val = null, .owner = s };
+        const existing = ownBound(s, sym);
+        const b = existing orelse try self.newBinding();
+        if (existing == null) b.* = .{ .sym = sym, .name = name, .val = null, .owner = s };
+        b.history = try self.new(Binding.Hidden, .{ .val = val, .until = self.seq, .older = b.history });
+        b.val = null;
+        if (existing != null) return;
         try s.entries.append(self.a, b);
         try self.visOwn(s);
         try s.visible.put(self.a, b);
@@ -1653,11 +1723,15 @@ pub const State = struct {
         try self.frames.append(self.a, x);
     }
     pub fn pushEval(self: *State, node: Ast, scope: *Scope, cx: ?*Version) Error!void {
+        return self.pushSlot(node, scope, cx, null);
+    }
+
+    pub fn pushSlot(self: *State, node: Ast, scope: *Scope, cx: ?*Version, slot: ?*Ast) Error!void {
         // A compile-time atom finishes immediately. There is no register
         // to materialize and no frame to resume. Keep the frame for Seen.
         if (cx == null and node != .call and self.seen == null)
-            return self.vals.append(self.a, try self.atom(node, scope, self.frames.items.len));
-        try self.push(.{ .tag = .eval, .node = node, .scope = scope, .cx = cx, .base = 0 });
+            return self.vals.append(self.a, try self.atom(node, scope, self.frames.items.len, slot));
+        try self.push(.{ .tag = .eval, .node = node, .slot = slot, .scope = scope, .cx = cx, .base = 0 });
     }
     pub fn finish(self: *State, i: usize, v0: Val) Error!void {
         std.debug.assert(i == self.frames.items.len - 1);
@@ -1847,6 +1921,7 @@ pub const State = struct {
             .call => try call.stCall(self, i),
             .block => try self.stBlock(i),
             .ifs => try self.stIf(i),
+            .compiled => try branch.step(self, i),
             .loop => try self.stLoop(i),
             .quote => try quote.stQuote(self, i),
             .file => try self.stFile(i),
@@ -1864,18 +1939,45 @@ pub const State = struct {
         return x == .id and x.id.len == s.len and std.mem.eql(u8, x.id.gets(), s);
     }
 
-    fn atom(self: *State, node: Ast, scope: *Scope, i: usize) Error!Val {
-        return switch (node) {
+    // Bindings introduced since entering this function belong to the current
+    // invocation. Only bindings beyond its parameter scope can be captured.
+    fn canCapture(scope: *Scope, owner: *Scope) bool {
+        var it: ?*Scope = scope;
+        while (it) |sc| : (it = sc.parent) {
+            if (sc == owner) return false;
+            if (sc.kind == .func) return true;
+        }
+        return false;
+    }
+
+    fn atom(self: *State, node: Ast, scope: *Scope, i: usize, slot: ?*Ast) Error!Val {
+        return switch (if (slot) |ptr| ptr.* else node) {
             .nil => self.voidVal(),
-            .num => |r| self.intFromText(r.gets(), r),
-            .str => |r| self.strVal(try unescape(self.a, r.gets())),
+            .val => |v| blk: {
+                if (self.probe) |p| if (node == .id and !(node.id.len > 1 and node.id.gets()[0] == '@'))
+                    try p.read(self, scope, node.id, v.value());
+                break :blk v.value();
+            },
             .id => |r| blk: {
                 const name = r.gets();
-                const v = try self.lookupId(scope, r);
-                if (self.probe) |p| if (name.len < 2 or name[0] != '@') try p.read(self, scope, r, v);
+                if (name.len > 1 and name[0] == '@') {
+                    const v = try self.builtinVal(builtinNamed(name[1..]) orelse
+                        return self.fail(r, "{s} isn't a builtin", .{name}));
+                    if (slot) |ptr| ptr.* = try Ast.fromValue(self.a, v, r);
+                    break :blk v;
+                }
+                const sym = try self.symOfRef(r);
+                var owner: *Scope = undefined;
+                const found = findWithOwner(scope, sym, null, &owner);
+                const v = (found orelse null) orelse return self.fail(r, "`{s}` isn't bound", .{name});
+                if (self.probe) |p| try p.read(self, scope, r, v);
                 // Constructor bodies cannot capture another function's registers.
-                if (v.loc == .reg and outsideBlock(scope, try self.symOfRef(r), v) and !call.underTypeof(self, i))
+                if (v.loc == .reg and outsideBlock(scope, sym, v) and !call.underTypeof(self, i))
                     return self.fail(r, "can't use a runtime value from outside it: `{s}` is outside this struct's block", .{name});
+                if (slot) |ptr| {
+                    if (v.loc == .mem and canCapture(scope, owner))
+                        ptr.* = try Ast.fromValue(self.a, v, r);
+                }
                 break :blk v;
             },
             .call => unreachable,
@@ -1884,34 +1986,61 @@ pub const State = struct {
 
     pub fn stEval(self: *State, i: usize) Error!void {
         const f = self.fr(i);
+        if (f.step == 0 and f.node == .call) {
+            if (f.slot) |slot| if (slot.* != .call) {
+                return self.finish(i, try self.atom(slot.*, f.scope, i, slot));
+            };
+        }
         switch (f.step) {
             0 => switch (f.node) {
-                .nil, .num, .str, .id => return self.finish(i, try self.atom(f.node, f.scope, i)),
-                .call => |items| {
+                .nil, .id, .val => return self.finish(i, try self.atom(f.node, f.scope, i, f.slot)),
+                .call => |source| {
+                    if (f.slot) |slot| {
+                        if (slot.call.ptr == source.ptr) {
+                            try self.privateCall(slot, f.node);
+                        } else {
+                            // The slot may now contain an inlined expansion.
+                            const syntax = slot.call.ptr[slot.call.len];
+                            if (syntax.call.ptr != source.ptr and f.site == null)
+                                f.site = try Span.of(self.a, f.node);
+                            f.node = syntax;
+                        }
+                    }
+                    const items = f.node.call;
                     if (items.len == 0) return self.failN(f.node, "cannot evaluate an empty call", .{});
-                    const head = items[0];
+                    const head_slot = f.childSlot(0);
+                    const head = if (head_slot) |ptr| ptr.* else items[0];
                     if (head == .id) {
                         const name = head.id.gets();
                         if (name.len > 1 and name[0] == '@') {
                             const b = builtinNamed(name[1..]) orelse return self.failN(head, "{s} isn't a builtin", .{name});
+                            if (head_slot) |ptr| ptr.* = try Ast.fromValue(self.a, try self.builtinVal(b), head.id);
                             return self.startBuiltin(i, b, items[1..]);
                         }
                         if (name.len == 1 and name[0] == '\'') {
                             if (items.len != 2) return self.failN(f.node, "' takes one argument", .{});
-                            return quote.start(self, i, &items[1]);
+                            // A closure owns the plan for its unquoted expressions.
+                            return quote.start(self, i, f.childSlot(1) orelse &items[1]);
                         }
                         if (name.len == 1 and name[0] == '`') {
                             if (items.len != 2) return self.failN(f.node, "` takes one argument", .{});
                             self.probe = null;
                             f.step = 2;
-                            return self.pushEval(items[1], f.scope, f.cx);
+                            return self.pushSlot(items[1], f.scope, f.cx, f.childSlot(1));
                         }
-                        if ((name.len == 1 and name[0] == '\\') or std.mem.eql(u8, name, ".."))
+                        if ((name.len == 1 and (name[0] == '\\' or name[0] == '^')) or std.mem.eql(u8, name, ".."))
                             return self.failN(f.node, "{s} only means something inside a quote", .{name});
                         if (f.cx == null and self.seen == null)
-                            return self.evalCallee(i, try self.atom(head, f.scope, i + 1));
+                            return self.evalCallee(i, try self.atom(head, f.scope, i + 1, head_slot));
                     }
-                    if (head != .id) self.probe = null;
+                    if (items[0] != .id) self.probe = null;
+                    // An embedded function is already a compile-time callee. Keep
+                    // the evaluation frame when the editor needs the head's span.
+                    if (head == .val and self.seen == null) {
+                        const t = head.val.ty;
+                        if ((t.raw == .Fn or t.raw == .builtin) and !self.isPtr(t))
+                            return self.evalCallee(i, try self.atom(items[0], f.scope, i + 1, head_slot));
+                    }
                     if (head == .call and head.call.len == 3 and head.call[0] == .id) {
                         const hv = findAt(f.scope, try self.symOfRef(head.call[0].id), null);
                         if (hv != null and hv.? != null and deref(hv.?.?.T).raw == .builtin and rd(B, hv.?.?).* == .@":") {
@@ -1932,7 +2061,7 @@ pub const State = struct {
                         }
                     }
                     f.step = 1;
-                    return self.pushEval(head, f.scope, f.cx);
+                    return self.pushSlot(items[0], f.scope, f.cx, head_slot);
                 },
             },
             1 => return self.evalCallee(i, self.pop()),
@@ -1940,18 +2069,22 @@ pub const State = struct {
                 const v = self.pop();
                 const x = try self.astOf(v, srcOf(f.node));
                 f.step = 0;
+                f.slot = null;
                 f.node = x;
             },
             3 => {
                 const recv = self.pop();
-                const callee = self.pop();
-                const args = try self.a.alloc(Arg, 2);
-                args[0] = try self.recvArg(i, recv);
-                args[1] = .{ .ast = f.node.call[2] };
-                return self.callValue(i, callee, args);
+                return self.callReceiver(i, self.pop(), recv);
             },
             else => unreachable,
         }
+    }
+
+    pub fn callReceiver(self: *State, i: usize, callee: Val, recv: Val) Error!void {
+        const args = try self.a.alloc(Arg, 2);
+        args[0] = try self.recvArg(i, recv);
+        args[1] = .{ .ast = self.fr(i).node.call[2] };
+        return self.callValue(i, callee, args);
     }
 
     fn evalCallee(self: *State, i: usize, callee: Val) Error!void {
@@ -1968,21 +2101,43 @@ pub const State = struct {
                 self.probe = null;
                 try self.vals.append(self.a, callee);
                 f.step = 3;
-                return self.pushEval(items[1], f.scope, f.cx);
+                return self.pushSlot(items[1], f.scope, f.cx, f.childSlot(1));
             }
             const func = self.functions.items[rd(u32, callee).*];
-            if (try expansion.start(self, i, func, items)) return;
+            if (func.branch_code == null and try expansion.start(self, i, func, items)) return;
+            self.probe = null;
+            return call.startSyntaxCall(self, i, func, items[1..], false);
         }
         self.probe = null;
-        const args = try self.a.alloc(Arg, items.len - 1);
-        for (items[1..], 0..) |x, k| args[k] = .{ .ast = x };
-        return self.callValue(i, callee, args);
+        return self.callValue(i, callee, try self.syntaxArgs(items[1..]));
     }
 
-    pub fn expand(self: *State, i: usize, x: Ast) Error!void {
+    fn syntaxArgs(self: *State, items: []const Ast) Error![]const Arg {
+        const args = try self.a.alloc(Arg, items.len);
+        for (items, args) |x, *arg| arg.* = .{ .ast = x };
+        return args;
+    }
+
+    // A private call owns one extra cell after its operands. Keep the
+    // immutable syntax there for nested macros, including after inlining
+    // changes the shape of the call. Only the operands are visible as AST.
+    fn privateCall(self: *State, slot: *Ast, syntax: Ast) Error!void {
+        const n = syntax.call.len;
+        const cells = try self.a.alloc(Ast, n + 1);
+        @memcpy(cells[0..n], syntax.call);
+        cells[n] = syntax;
+        slot.* = .{ .call = cells[0..n] };
+    }
+
+    pub fn expand(self: *State, i: usize, x: Ast, stable: bool) Error!void {
         const f = self.fr(i);
         // The first call's location applies to the macro's own expansions.
         if (f.site == null) f.site = try Span.of(self.a, f.node);
+        if (stable and f.slot != null and self.seen == null and self.probe == null and
+            f.slot.?.call[0] == .val)
+        {
+            if (x == .call) try self.privateCall(f.slot.?, x) else f.slot.?.* = x;
+        } else f.slot = null;
         f.node = x;
         self.become(i, .eval, .none);
     }
@@ -2132,12 +2287,13 @@ pub const State = struct {
                 const func = try self.new(Function, .{
                     .id = @intCast(self.functions.items.len),
                     .coroutine = b == .coroutine,
+                    .is_macro = !constructor and args[1] == .call and args[1].call.len == 1 and isId(args[1].call[0], "@inlineast"),
                     .params = ps.call[1..],
                     .ret = if (constructor) null else args[1],
                     .body = args[args.len - 1],
                     .scope = f.scope,
-                    .loc = srcOf(f.node),
-                    .def_at = self.written(f.cx),
+                    .loc = .init(srcOf(f.node)),
+                    .def_at = .init(self.written(f.cx)),
                     .seq = self.seq + 1,
                 });
                 self.seq += 1;
@@ -2148,6 +2304,11 @@ pub const State = struct {
             .@"{}" => return self.startBlock(i, args, true),
             .@"if" => {
                 if (args.len < 2 or args.len > 3) return self.failN(f.node, "@if takes a condition and one or two branches", .{});
+                if (f.cx == null and self.probe == null and f.node == .call and f.node.call.len == args.len + 1 and
+                    args.ptr == f.node.call[1..].ptr)
+                {
+                    if (try branch.expanded(self, i)) return;
+                }
                 self.become(i, .ifs, .{ .ifs = try self.new(IfSt, .{ .args = args }) });
             },
             .loop => {
@@ -2178,7 +2339,7 @@ pub const State = struct {
             .@"defer" => {
                 if (args.len != 1) return self.failN(f.node, "@defer takes what to run", .{});
                 const blk = self.blockOf(i) orelse return self.failN(f.node, "@defer isn't in a block", .{});
-                try blk.defers.append(self.a, args[0]);
+                try blk.defers.append(self.a, .{ .node = args[0], .slot = f.argSlot(args, 0) });
                 return self.finish(i, try self.voidVal());
             },
             .yield => {
@@ -2261,10 +2422,10 @@ pub const State = struct {
                 continue;
             }
             if (f.cx == null and self.seen == null and st.args[k] != .call) {
-                try self.vals.append(self.a, try self.atom(st.args[k], f.scope, i + 1));
+                try self.vals.append(self.a, try self.atom(st.args[k], f.scope, i + 1, f.argSlot(st.args, k)));
                 continue;
             }
-            return self.pushEval(st.args[k], f.scope, f.cx);
+            return self.pushSlot(st.args[k], f.scope, f.cx, f.argSlot(st.args, k));
         }
         // Builtins consume the arguments before replacing the frame or
         // pushing more values. The stack already holds a contiguous slice.
@@ -2294,7 +2455,7 @@ pub const State = struct {
             FileItem.fromfileAlloc(self.a, self.io, name) catch
                 return self.fail(at, "can't read {s}", .{path});
         var d: parse.Diagnostic = .{};
-        const tree = parse.parse(self.a, file, &d) catch |e| switch (e) {
+        const tree = parse.parse(self, file, &d) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return self.fail(.{ .src = file, .off = d.off, .len = d.len }, "syntax error: {s}", .{d.msg}),
         };
@@ -2311,12 +2472,20 @@ pub const State = struct {
     }
     pub fn astText(self: *State, x: Ast) Error![]const u8 {
         return switch (x) {
-            .id, .num => |r| r.gets(),
-            .str => |r| try unescape(self.a, r.gets()),
+            .id => |r| r.gets(),
             .nil => "",
-            .call => blk: {
+            .call, .val => blk: {
+                // A standalone string yields its bytes, just like a source literal.
+                if (x == .val) {
+                    const t = deref(x.val.ty);
+                    if (self.isArrT(t)) {
+                        const a = self.entry(t).?.arr;
+                        if ((a.elem.raw == .uchar or a.elem.raw == .schar) and !self.isPtr(a.elem))
+                            break :blk x.val.data[0..a.len];
+                    }
+                }
                 var w: std.Io.Writer.Allocating = .init(self.a);
-                x.format(&w.writer) catch return error.OutOfMemory;
+                x.fmt(self).format(&w.writer) catch return error.OutOfMemory;
                 break :blk w.written();
             },
         };
@@ -2365,7 +2534,7 @@ pub const State = struct {
                     self.vals.items.len = f.base;
                     const k = st.i;
                     st.i += 1;
-                    return self.pushEval(st.items[k], f.scope, f.cx);
+                    return self.pushSlot(st.items[k], f.scope, f.cx, f.argSlot(st.items, k));
                 }
                 const v = if (self.vals.items.len > f.base) self.pop() else try self.voidVal();
                 if (st.defers.items.len == 0) return self.finish(i, v);
@@ -2379,7 +2548,8 @@ pub const State = struct {
                 self.vals.items.len = f.base;
                 if (st.di > 0) {
                     st.di -= 1;
-                    return self.pushEval(st.defers.items[st.di], f.scope, f.cx);
+                    const deferred = st.defers.items[st.di];
+                    return self.pushSlot(deferred.node, f.scope, f.cx, deferred.slot);
                 }
                 if (st.unwinding) {
                     st.defers.items.len = 0;
@@ -2402,7 +2572,7 @@ pub const State = struct {
         switch (f.step) {
             0 => {
                 f.step = 1;
-                return self.pushEval(st.args[0], f.scope, f.cx);
+                return self.pushSlot(st.args[0], f.scope, f.cx, f.argSlot(st.args, 0));
             },
             1 => {
                 const c = self.pop();
@@ -2412,9 +2582,11 @@ pub const State = struct {
                 if (f.cx == null or self.isCt(c.T)) {
                     const k = try self.boolOf(f.cx, c, at);
                     if (!k and st.args.len == 2) return self.finish(i, try self.voidVal());
-                    const branch = st.args[if (k) 1 else 2];
+                    const index: usize = if (k) 1 else 2;
+                    const selected = st.args[index];
+                    f.slot = f.argSlot(st.args, index);
                     f.tag = .eval;
-                    f.node = branch;
+                    f.node = selected;
                     f.step = 0;
                     f.p = .none;
                     return;
@@ -2473,7 +2645,7 @@ pub const State = struct {
                     ver.body().loops += 1;
                 }
                 f.step = 1;
-                return self.pushEval(body, f.scope, f.cx);
+                return self.pushSlot(body, f.scope, f.cx, f.childSlot(1));
             },
             1 => {
                 const v = self.pop();
@@ -2501,7 +2673,7 @@ pub const State = struct {
     // ------------------------------------------------------------ struct, file
 
     fn declareStructure(self: *State, i: usize, func: *Function) Error!void {
-        if (func.params.len > 255) return self.fail(func.loc, "too many constructor parameters", .{});
+        if (func.params.len > 255) return self.fail(func.loc.get(), "too many constructor parameters", .{});
         const idx = try self.types.add(self.a, .{ .@"struct" = .{} });
         const t = self.mk(idx);
         const ver = try self.newVersion(func, &.{}, t);
@@ -2516,7 +2688,7 @@ pub const State = struct {
         st.ver = ver;
         st.R = t;
         st.callee.ret = t;
-        if (func.loc) |loc| try self.struct_at.put(self.a, idx, loc);
+        if (func.loc.get()) |loc| try self.struct_at.put(self.a, idx, loc);
     }
 
     pub fn startFunctionBody(self: *State, i: usize, params: *Scope, cx: ?*Version) Error!void {
@@ -2524,7 +2696,27 @@ pub const State = struct {
         const st = f.p.call;
         f.step = 4;
         st.vscope = params;
-        if (st.func.constructor == null) return self.pushEval(st.func.body, params, cx);
+        if (st.func.constructor == null) {
+            const func = st.func;
+            if (st.prepared) |program| return program.start(self, st);
+            if (cx != null or self.building_ir)
+                return self.pushEval(func.body, params, cx);
+            // The first call has already checked the signature. Only cache an
+            // implementation if every instruction could be lowered.
+            if (func.resolved == null and func.branch_code == null and st.ccx == null and self.probe == null and self.seen == null and
+                (st.mode == .inl or st.mode == .interp or (st.mode == .ct and st.key.len == 0)) and func.body == .call)
+            {
+                if (branch.prepare(self, st)) |program| {
+                    func.branch_code = try self.new(branch.Program, program);
+                    return program.start(self, st);
+                } else |err| switch (err) {
+                    error.Dynamic => {},
+                    else => |e| return e,
+                }
+            }
+            if (func.resolved == null) func.resolved = try self.new(Ast, func.body);
+            return self.pushSlot(func.body, params, cx, func.resolved);
+        }
         // Keep the outermost block alive for the implicit return. Parameters
         // are in its parent and never become members.
         const sc = try self.child(params, .block);
@@ -2555,7 +2747,7 @@ pub const State = struct {
 
     pub fn constructorResult(self: *State, st: *CallSt) Error!?Val {
         const sc = st.vscope.?;
-        const at = st.func.loc;
+        const at = st.func.loc.get();
         if (!st.declaring) return try self.interpretedInstance(st.R, sc, at);
         const roots = try self.setMembers(st.R.raw, sc, at);
         self.constructors.getPtr(st.R.raw).?.ready = true;
@@ -2752,7 +2944,9 @@ pub const State = struct {
         switch (f.step) {
             0 => {
                 f.step = 1;
-                return self.pushEval(f.p.comp.arg, try self.child(f.scope, .block), f.cx);
+                // A failed @compiles probe must leave the executable body alone.
+                const slot = if (f.p.comp.typeof) f.childSlot(1) else null;
+                return self.pushSlot(f.p.comp.arg, try self.child(f.scope, .block), f.cx, slot);
             },
             else => {
                 const st = f.p.comp;
@@ -2806,9 +3000,7 @@ pub const State = struct {
         if (f.step == 10) {
             // @outlineast: the macro's expansion, unevaluated
             if (deref(recv.T).raw != .Fn) return self.fail(at, "@outlineast takes a macro call", .{});
-            const args = try self.a.alloc(Arg, st.args.len);
-            for (st.args, 0..) |x, k| args[k] = .{ .ast = x };
-            return call.startCall(self, i, self.functions.items[rd(u32, recv).*], args, true);
+            return call.startSyntaxCall(self, i, self.functions.items[rd(u32, recv).*], st.args, true);
         }
         // x:f(args) is sugar for (x.f)(x, args), with x worked out once: it's
         // bound to a fresh name, and both places use that. `.` is whatever
@@ -2829,7 +3021,7 @@ pub const State = struct {
         if (st.k < st.args.len) {
             const k = st.k;
             st.k += 1;
-            return self.pushEval(st.args[k], f.scope, f.cx);
+            return self.pushSlot(st.args[k], f.scope, f.cx, f.argSlot(st.args, k));
         }
         return self.callFnptr(i, st.fp, self.vals.items[f.base..], at);
     }
@@ -2940,8 +3132,9 @@ test "reuse syntax with fresh caller values and preserve editor observations" {
         var seen: Seen = .{ .path = path };
         if (record) s.seen = &seen;
         try s.runRoot(path);
-        try std.testing.expectEqual(2, prof.modes[0]);
-        try std.testing.expectEqual(@as(u64, @intFromBool(!record)), prof.macro_hits);
+        try std.testing.expectEqual(@as(u64, if (record) 2 else 1), prof.modes[0]);
+        try std.testing.expectEqual(0, prof.macro_hits);
+        if (!record) try std.testing.expect(State.isId(s.functions.items[1].resolved.?.*, "a"));
         if (record) {
             const pos: u64 = std.mem.indexOf(u8, source, "x]];").?;
             const body = seen.recs.get((pos << 32) | (pos + 1)).?;
@@ -3007,11 +3200,61 @@ test "constructor method suffix respects macro dependencies and local captures" 
         \\@if[observed != 1, @compileerror("unexpected side effect")];
         \\`'@bind[`@id("=="), @fn[[a as @int(), b as @int()], @comptime(@bool()), 0 != 0]];
         \\Rebound();
-        \\@if[observed != 2, @compileerror("missed a rebound operator")];
+        \\@if[observed != 1, @compileerror("resolved macro changed its operator")];
     ;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const s = try State.create(arena.allocator(), std.testing.io);
     try s.sources.put(s.a, path, source);
     try s.runRoot(path);
+}
+
+test "a closure resolves the assignment, addition and both uses of its variable" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const s = try State.create(arena.allocator(), std.testing.io);
+    const path = "capture.cshl";
+    try s.sources.put(s.a, path,
+        \\@bind[x, @at(@where(0))];
+        \\@bind[y, @fn[[], @any(), x = x + 1]];
+        \\y(); y();
+        \\@if[x != 2, @compileerror("wrong count")];
+    );
+    try s.runRoot(path);
+    const func = s.functions.items[0];
+    const body = func.resolved.?.call;
+    try std.testing.expect(body.ptr != func.body.call.ptr);
+    const add = body[2].call;
+    try std.testing.expectEqual(B.@"=", State.rd(B, body[0].val.value()).*);
+    try std.testing.expectEqual(B.@"+", State.rd(B, add[0].val.value()).*);
+    try std.testing.expect(body[1].val.ty.decorators.@"&");
+    try std.testing.expectEqual(body[1].val.data, add[1].val.data);
+    try std.testing.expectEqual(@as(i128, 2), State.smallIntVal(body[1].val.value()).?);
+    try std.testing.expect(func.body.call[1] == .id);
+    try std.testing.expectEqual(State.srcOf(func.body.call[1]), State.srcOf(body[1]));
+}
+
+test "invariant guards leave invalid syntax untouched" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const s = try State.create(arena.allocator(), std.testing.io);
+    s.engine.mode = .ast;
+    const path = "lazy.cshl";
+    try s.sources.put(s.a, path,
+        \\@bind[n, 5];
+        \\@bind[id, @fn[[arg as @int()], @any(), arg]];
+        \\@bind[flag, 1 != 0];
+        \\@bind[select, @fn[[], @any(), @if[flag, id(n), unknown(n)]]];
+        \\select();
+    );
+    try s.runRoot(path);
+    const identity = s.functions.items[0];
+    const select = s.functions.items[1];
+    const body = select.resolved.?.call;
+    try std.testing.expect(identity.resolved.?.* == .id);
+    try std.testing.expect(body[1] == .val);
+    try std.testing.expect(body[2].call[0] == .val);
+    try std.testing.expect(body[2].call[1] == .val);
+    try std.testing.expect(select.body.call[2].call[1] == .id);
+    try std.testing.expect(body[3].call.ptr == select.body.call[3].call.ptr);
 }

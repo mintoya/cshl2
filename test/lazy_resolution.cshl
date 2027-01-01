@@ -1,0 +1,37 @@
+// A varying condition lowers both arms before either operator can change.
+@bind[choose, @fn[[first as @bool()], @volatile(@bool()),
+  @if[first, 1 == 1, 1 == 1]]];
+@bind[observed, @at(@where(0))];
+@bind[deferred, @fn[[], @void(), { @defer @if[1 == 1, observed = observed + 1]; }]];
+@bind[embed, @fn[[], @volatile(@ast()), '(^(1 == 1))]];
+@bind[yes, 1 != 0];
+@bind[no, 1 != 1];
+// Resolve both calls before rebinding the unselected callee.
+@bind[left, @fn[[n as @int()], @volatile(@int()), n + 1]];
+@bind[right, @fn[[n as @int()], @volatile(@int()), n + 2]];
+@bind[route, @fn[[flag as @bool(), n as @int()], @volatile(@int()),
+  @if[flag, left(n), right(n)]]];
+@if[route(yes, 4) != 5, @compileerror("wrong left call")];
+@unbind[right];
+@bind[right, @fn[[n as @int()], @volatile(@int()), 99]];
+@if[route(no, 6) != 8, @compileerror("unresolved right call")];
+@if[choose(yes) != yes, @compileerror("wrong first branch")];
+deferred();
+@if[`embed() != yes, @compileerror("wrong first unquote")];
+`'@bind[`@id("=="), @fn[[a as @int(), b as @int()], @comptime(@bool()), no]];
+@if[choose(no) != yes, @compileerror("the second branch was left unresolved")];
+@if[choose(yes) != yes, @compileerror("resolved the first branch twice")];
+
+deferred();
+@if[observed != 2, @compileerror("defer lost its binding")];
+@if[`embed() != yes, @compileerror("unquote lost its binding")];
+
+// A local and a parameter get fresh storage on each invocation.
+@bind[plus, @fn[[n as @int()], @volatile(@int()), {
+  @bind[local, @at(@where(n))];
+  local = local + 1;
+  local
+}]];
+@if[plus(3) != 4, @compileerror("wrong initial local")];
+@if[plus(8) != 9, @compileerror("reused an earlier local")];
+@fn[[], @sint(), 0]

@@ -26,11 +26,15 @@ run();
 @if[`@get[tree, 0, 2] != 7, @compileerror("short slice")];
 @if[@compiles(`tree), @compileerror("lost the arity check")];
 
-// Even an operator can change between executions of a single call site.
+// A resolved macro retains its operator, even on a fresh expansion.
 @bind[choose, @fn[[x as @ast()], @inlineast(), @if[1 == 1, x, '0]]];
 @bind[again, @fn[[], @volatile(@int()), choose(7)]];
 @if[again() != 7, @compileerror("expected the original operator")];
 `'@bind[`@id("=="), @fn[[a as @int(), b as @int()], @comptime(@bool()), 0 != 0]];
-@if[again() != 0, @compileerror("missed a new operator")];
+@if[again() != 7, @compileerror("lost the resolved operator")];
+
+@if[choose(8) != 8, @compileerror("fresh expansion lost the resolved operator")];
+@bind[later, @fn[[x as @ast()], @inlineast(), @if[1 == 1, x, '0]]];
+@if[later(8) != 0, @compileerror("new macro missed its operator")];
 
 @fn[[], @sint(), 0]

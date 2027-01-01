@@ -9,7 +9,7 @@ let u = (structure [] {
 
 fn [] ii {
   let x = u();
-  ifas(ii) sizeof(x) == sizeof(ull) (
+  ifas(ii) sizeof(@unqualified(@typeof(x))) == sizeof(ull) (
     ifas(ii) ((@where x.j) as ull) == ((@where x.i) as ull) (
       0, 1), 1)
 }

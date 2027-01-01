@@ -1,69 +1,11 @@
-@using @import @path "test/lib/coroutine.cshl";
 @using @import @path "test/lib/arrays.cshl";
 @using @import @path "test/lib/alloc.cshl";
-@using @import @path "fmt.cshl";
 @using @import @path "test/lib/meta.cshl";
-@using @import @path "test/lib/list.cshl";
 @using @import @path "test/lib/dot.cshl";
+@using @import @path "test/lib/assign.cshl";
 @using @import @path "test/lib/iter.cshl";
 
 
-def flatmap2 =~ co [first as @refT(any), succ as @refT(any)] any {
-  first 
-    |> each~ succ(_) 
-      |> each~ yield _;
-};
-def range2 =~ co [first as ull, last as ull] ull {
-  let i = first;
-  loop if i < last {
-    yield i;
-    i = i + 1;
-    repeat();
-  };
-};
-
-def nibbles =~ structure [] {
-  def encode =~ fn [a as any] any {
-    if typeof(a) != @comptime@arr[@len a,uc] 
-      @compileerror "not an array of uc";
-    let res =~ (@comptime@arr[@len(a)*2,uc])();
-    range(ull(),@len a) |> each {
-      @get[res,_*2   ] =~ @get[a,_] shr 4    |> _ + ch"a";
-      @get[res,_*2 +1] =~ @get[a,_] band 0xf |> _ + ch"a";
-    };
-    res
-  };
-  def decode =~ fn [a as any] any {
-    if typeof(a) != @comptime@arr[@len a,uc] 
-      @compileerror "not an array of uc";
-    if @len(a)%2==1
-      @compileerror "not even";
-    let res =~ (@comptime@arr[@len(a)/2,uc])();
-    range(ull(),@len(a)/2) |> each {
-      @get[res,_] =
-            ((@get[a,_ * 2   ] - ch"a" |> _ shl 4)) 
-        bor (@get[a,_ * 2 + 1] - ch"a");
-    };
-    res
-  };
-  def cast   =~ fn [a as comptime(any)] any 
-    bitcast(@comptime@arr[sizeof typeof a,uc])
-      a;
-};
-
-def idfromany =~ fn [a as any] ast {
-  @id nibbles.encode concat(
-    nibbles.cast typeof a,
-    nibbles.cast a,
-  )
-};
-def anyfromid =~ fn [a as astval] comptime(any) {
-  def sp = split(nibbles.decode @ast_string(a),sizeof(type));
-  bitcast(bitcast(type) sp.first) sp.rest
-};
-@log anyfromid idfromany 1;
-
-def quote =~ fn [a as @var(ast)] ast a;
 def usingruntime =~ fn [t as type] inline {
   def Ast =~ @import @path "test/lib/ast.cshl";
   Ast.splat(@len(t),'')
@@ -72,14 +14,36 @@ def usingruntime =~ fn [t as type] inline {
   :apply(fn [a as astval] ast {
     let val = t();
     def val2 =~ `'(val.`a);
-    def encoded = '(anyfromid '`idfromany(val2 as any));
       if (@isreferance typeof val2) ('let, 'def)
-      |> ('(`_ `a = `encoded))
+      |> ('(`_ `a = ^(val2 as any)))
   })
   :push('@unfold)
 };
-usingruntime structure [] { def i = 2;};
+usingruntime structure [] {
+  def i = 1;
+  let j = 2;
+  def k = 3;
+};
+
 @log i;
+@log j;
+@log k;
+
+@using @import @path "test/lib/coroutine.cshl";
+def flatmap2 =~ co [first as @refT(any), succ as @refT(any)] any {
+  first 
+    |> each~ succ(_) 
+      |> each~ yield _;
+};
+@using @import @path "fmt.cshl";
+def range2 =~ co [first as ull, last as ull] ull {
+  let i = first;
+  loop if i < last {
+    yield i;
+    i = i + 1;
+    repeat();
+  };
+};
 fn [nargs as ii, args as @ptr(@ptr(uc))] ii {
   let out = file.Writer.init(file.stdout()):writer();
   out:write("hello world");

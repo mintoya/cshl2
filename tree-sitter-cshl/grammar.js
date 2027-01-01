@@ -1,6 +1,6 @@
 
 const IDENTIFIER = /[a-zA-Z_@][a-zA-Z_0-9]*[?#!$]?/;
-const SYMBOL = /['`\\?#!$]|\.\./;
+const SYMBOL = /['`\\?#!$^]|\.\./;
 const NUMBER = /0b[01]+|0x[0-9a-f]+|[0-9]+/;
 
 const LEVELS = [

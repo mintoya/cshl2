@@ -10,9 +10,12 @@ def P = @structure[[], {
 }];
 Dot[P] = @structure[[], {
   def dot =~ fn [self as ast, name as ast] inline
-    @if[@ast_stringeq(name, "twice"), '((`self).x + (`self).x),
-    @if[@ast_stringeq(name, "plus"), '((`self).add),
-      @compileerror("P has no such member")]];
+    if @ast_stringeq(name, "twice") (
+     '((`self).x + (`self).x),
+      if @ast_stringeq(name, "plus") (
+        '((`^@id"builtin.")(`self,add)),
+        '((`^@id"builtin.")(`self,`name))))
+  ;
 }];
 let calls = 0;
 def make =~ fn [] P { calls = calls + 1; P() };

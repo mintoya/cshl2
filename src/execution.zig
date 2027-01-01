@@ -65,9 +65,7 @@ pub const Engine = struct {
     }
 };
 
-const Guard = struct { func: *Function, sym: lower.Sym, val: lower.Val };
 const Program = struct {
-    guards: []const Guard,
     args: []const Type,
     result: Type,
     code: vm.Program,
@@ -75,10 +73,6 @@ const Program = struct {
     fn matches(p: *Program, st: *lower.CallSt) bool {
         if (!State.teq(p.result, st.R) or p.args.len != st.pvals.items.len) return false;
         for (p.args, st.pvals.items) |t, v| if (v.loc != .mem or !State.teq(t, v.T)) return false;
-        for (p.guards) |g| {
-            const v = (State.findAt(g.func.scope, g.sym, g.func.seq) orelse return false) orelse return false;
-            if (v.loc != .mem or v.loc.mem != g.val.loc.mem or !State.teq(v.T, g.val.T)) return false;
-        }
         return true;
     }
 };
@@ -127,7 +121,6 @@ fn compile(s: *State, st: *lower.CallSt) Error!*Program {
     p.* = .{
         .args = try s.a.dupe(Type, st.ptypes.items),
         .result = st.R,
-        .guards = try s.a.dupe(Guard, env.guards.items),
         .code = try vm.prepare(child, ver, s.a),
     };
     return p;
@@ -138,7 +131,6 @@ fn compile(s: *State, st: *lower.CallSt) Error!*Program {
 const Environment = struct {
     src: *State,
     dst: *State,
-    guards: std.ArrayList(Guard) = .empty,
     active: std.ArrayList(*Function) = .empty,
     scan_depth: usize = 0,
     copied: std.AutoHashMapUnmanaged(*Function, *Function) = .empty,
@@ -181,8 +173,8 @@ const Environment = struct {
                 if (items.len == 0 or items[0] != .id) return error.Unsupported;
                 for (items) |item| try e.scan(f, scope, item, signature);
             },
-            .nil, .num => {},
-            else => return error.Unsupported,
+            .nil => {},
+            .val => |v| if (!e.src.plainIs(v.ty, .int)) return error.Unsupported,
         }
     }
 
@@ -204,7 +196,6 @@ const Environment = struct {
             const target = e.src.functions.items[State.rd(u32, v).*];
             break :blk try s.fnVal((try e.copyFunction(target, false)).id);
         } else return error.Unsupported;
-        try e.guards.append(s.a, .{ .func = f, .sym = sym, .val = v });
         try s.bind(scope, name, imported, null);
     }
 
@@ -285,7 +276,7 @@ test "mutable captures and compile-time local writes stay on the evaluator" {
     for ([_]Mode{ .ast, .ir }) |mode| try check(source, mode, 0, 0, 0);
 }
 
-test "operator rebinding invalidates prepared code and wide shifts preserve semantics" {
+test "resolved operators survive shadowing and wide shifts preserve semantics" {
     const source =
         \\@bind[eq, @fn[[a as @sint()], @bool(), a == 1]];
         \\@if[eq(1) != (1 == 1), @compileerror("wrong equality")];
@@ -296,7 +287,17 @@ test "operator rebinding invalidates prepared code and wide shifts preserve sema
         \\}]];
         \\@if[wide(64) != 2, @compileerror("shift masked or stale frame")];
         \\`'@bind[`@id("=="), @fn[[a as @sint(), b as @int()], @comptime(@bool()), 0 != 0]];
-        \\@if[eq(1), @compileerror("stale operator")];
+        \\@if[eq(1) != (1 != 0), @compileerror("existing function lost its operator")];
+        \\@bind[later, @fn[[a as @sint()], @bool(), a == 1]];
+        \\@if[later(1), @compileerror("new function missed the local operator")];
     ;
-    for ([_]Mode{ .ast, .ir }) |mode| try check(source, mode, 2, 2, 0);
+    for ([_]Mode{ .ast, .ir }) |mode| try check(source, mode, 2, 3, 0);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const s = try State.create(arena.allocator(), std.testing.io);
+    var seen: lower.Seen = .{ .path = "operators.cshl" };
+    s.seen = &seen;
+    try s.sources.put(s.a, seen.path, source);
+    try s.runRoot(seen.path);
 }

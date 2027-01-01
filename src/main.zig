@@ -55,22 +55,22 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     };
 
+    const s = try lower.State.create(arena, init.io);
     if (res.args.ast != 0) {
         const file = try arena.create(Ast.FileItem);
         file.* = try .fromfileAlloc(arena, init.io, try arena.dupeSentinel(u8, path, 0));
         var diag: parse.Diagnostic = .{};
-        const tree = parse.parse(arena, file, &diag) catch |err| switch (err) {
+        const tree = parse.parse(s, file, &diag) catch |err| switch (err) {
             error.SyntaxError => {
                 report(path, file.bytes(), diag.off, diag.msg);
                 std.process.exit(1);
             },
             else => return err,
         };
-        std.debug.print("{f}\n", .{tree});
+        std.debug.print("{f}\n", .{tree.fmt(s)});
         return;
     }
 
-    const s = try lower.State.create(arena, init.io);
     s.zig = zig;
     s.engine.mode = execution_mode;
     var prof: lower.Prof = .{};
@@ -173,7 +173,7 @@ fn build(init: std.process.Init, a: std.mem.Allocator, code: []const u8, name: [
 }
 
 fn reportDiag(s: *lower.State, path: []const u8) void {
-    if (s.diag.at) |at| switch (at.src.*) {
+    if (s.diag.at.get()) |at| switch (at.src.*) {
         .disk => |d| report(d.filename, d.content, at.off, s.diag.msg),
         .memory => std.debug.print("<macro>: error: {s}\n", .{s.diag.msg}),
     } else std.debug.print("{s}: error: {s}\n", .{ path, s.diag.msg });

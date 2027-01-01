@@ -1,0 +1,22 @@
+@bind[count, @at(@where(0))];
+@bind[next, @fn[[], @volatile(@int()), {
+  count = count + 1;
+  count
+}]];
+@bind[choose, @fn[[n as @int()], @volatile(@int()), {
+  @bind[base, @at(@where(n))];
+  @bind[result, @if[n > 0, {
+    @bind[step, next()];
+    base = base + step + step;
+    base
+  }, {
+    @bind[step, 10];
+    base + step
+  }]];
+  result
+}]];
+@if[choose(2) != 4, @compileerror("wrong initial local")];
+@if[choose(0) != 10, @compileerror("wrong shadowed local")];
+@if[choose(4) != 8, @compileerror("wrong next local")];
+@if[count != 2, @compileerror("initializer ran more than once")];
+@fn[[], @sint(), 0]

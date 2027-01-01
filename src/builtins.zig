@@ -190,7 +190,7 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
                     j -= 1;
                     const lb = left.items[j];
                     const n = if (lb.st.in_defers) lb.st.di else lb.st.defers.items.len;
-                    var defers: List(Ast) = .empty;
+                    var defers: List(lower.Deferred) = .empty;
                     try defers.appendSlice(self.a, lb.st.defers.items[0..n]);
                     const st = try self.new(lower.BlockSt, .{
                         .items = &.{},
@@ -319,13 +319,13 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
                 if (k != 0) text.writer.writeByte('\n') catch return error.OutOfMemory;
                 text.writer.print("{f}", .{fmt.fmtV(self, v)}) catch return error.OutOfMemory;
             }
-            try self.logs.append(self.a, .{ .msg = text.written(), .at = at, .trace = self.trace(at) });
+            try self.logs.append(self.a, .{ .msg = text.written(), .at = .init(at), .trace = self.trace(at) });
             if (self.print_logs) std.debug.print("{s}\n", .{text.written()});
             return self.finish(i, try self.voidVal());
         },
         .sizeof, .alignof => {
             try want(self, vs, 1, b, at);
-            const t = if (deref(vs[0].T).raw == .type) try self.typeOf(vs[0], at) else vs[0].T;
+            const t = try self.typeOf(vs[0], at);
             const l: types.Layout = if (b == .sizeof and t.decorators.@"&") .of(*anyopaque) else try self.layout(t);
             return self.finish(i, try self.intOf(if (b == .sizeof) l.size else l.alignment));
         },
@@ -333,7 +333,7 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
             try want(self, vs, 2, b, at);
             const t = try self.typeOf(vs[0], at);
             const x = try self.astOf(vs[1], at);
-            const m = (try self.member(t, if (x == .id) x.id.gets() else "")) orelse return self.fail(at, "{f} has no member {f}", .{ fmt.fmtT(self, t), x });
+            const m = (try self.member(t, if (x == .id) x.id.gets() else "")) orelse return self.fail(at, "{f} has no member {f}", .{ fmt.fmtT(self, t), x.fmt(self) });
             const off = m.m.offset orelse return self.fail(at, "`{s}` is a namespace binding and has no offset", .{m.m.name});
             return self.finish(i, try self.intOf(off));
         },
@@ -431,7 +431,7 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
         .bind => {
             try want(self, vs, 2, b, at);
             const x = try self.astOf(vs[0], at);
-            if (x != .id) return self.fail(at, "@bind's name is a name, not {f}", .{x});
+            if (x != .id) return self.fail(at, "@bind's name is a name, not {f}", .{x.fmt(self)});
             try self.bindId(f.scope, x.id, vs[1], at);
             // a declaration is the value it names: @if[@bind[a, c], a, ...]
             return self.finish(i, vs[1]);
@@ -566,13 +566,13 @@ pub fn apply(self: *State, i: usize, b: B, vs: []const Val) Error!void {
         .@"." => {
             try want(self, vs, 2, b, at);
             const x = memberName(try self.astOf(vs[1], at));
-            if (x != .id) return self.fail(at, "expected a member name, got {f}", .{x});
+            if (x != .id) return self.fail(at, "expected a member name, got {f}", .{x.fmt(self)});
             return self.finish(i, try ops.dot(self, cx, vs[0], x.id.gets(), at));
         },
         .@":" => {
             try want(self, vs, 2, b, at);
             const x = memberName(try self.astOf(vs[1], at));
-            if (x != .id) return self.fail(at, "expected a member name, got {f}", .{x});
+            if (x != .id) return self.fail(at, "expected a member name, got {f}", .{x.fmt(self)});
             const t = deref(vs[0].T);
             const m = (try self.member(t, x.id.gets())) orelse return self.fail(at, "{f} has no member {s}", .{ fmt.fmtT(self, t), x.id.gets() });
             return self.finish(i, try ops.memberOf(self, cx, null, m, at));

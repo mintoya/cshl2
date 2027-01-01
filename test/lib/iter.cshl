@@ -12,7 +12,6 @@ trait Iterable =~ fn [T as type] type (structure [] {
   def provides =~ structure [] {};
 });
 def range =~ fn [start as any, end as @typeof(start)] any { 
-  // its block can't see start and end: they're runtime. they go in after
   def result =~ structure [] {
     def item = @unqualified(@typeof(start));
     let place = item();

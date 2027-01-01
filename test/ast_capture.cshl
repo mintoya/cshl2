@@ -1,0 +1,17 @@
+@using @import @path "lib/meta.cshl";
+
+def increment =~ fn [n as int] int n + 1;
+def captured =~ fn [] inline '((`increment)(41));
+def check =~ fn [] void {
+  def increment =~ fn [n as int] int n;
+  comptime_assert(captured() == 42);
+};
+check();
+let counter = 1;
+def bump =~ fn [] inline '(`counter = `counter + 1);
+bump();
+bump();
+comptime_assert(counter == 3);
+def text = "hello";
+comptime_assert(@ast_stringeq('(`text), text));
+fn [] @sint() 0

@@ -32,7 +32,7 @@ def trait =~ fn [a as ast] inline '@bind[`@get[a, 1], {
       @loop @if[@compiles(@fieldname(P, k)), {
         @bind[n, @fieldname(P, k)];
         @if[@compiles(\`('(I.(`@id(n))))), {},
-          defs = \'([..`@get[defs,1,@len(defs)], @bind[`@id(n), @fieldval(P, `k)]])];
+          defs = \'([..`@get[defs,1,@len(defs)], @bind[`@id(n), @fieldval(P, `(k as int))]])];
         k = k + 1;
         @repeat()
       }];

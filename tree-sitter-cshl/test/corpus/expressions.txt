@@ -486,3 +486,16 @@ f(a, b,);
     (id)
     (id)
     (id)))
+
+==================
+Embed a value inside a quote
+==================
+'^state;
+---
+
+(program
+  (call
+    (id)
+    (call
+      (id)
+      (id))))

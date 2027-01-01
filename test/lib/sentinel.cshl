@@ -49,7 +49,7 @@ def sentinel =~ fn (v as comptime(any)) type {
     def eq =~ fn [self as r, other as r] bool
       self.p == other.p;
   }];
-  comptime_assert (@sizeof r) == (@sizeof r.p);
+  comptime_assert @sizeof(r) == @sizeof(@fieldtype[r, 0]);
   r
 };
 

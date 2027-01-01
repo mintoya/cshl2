@@ -512,6 +512,43 @@ pub fn cMath(b: B, t: Type, x: i128, y: i128) ?i128 {
     };
 }
 
+fn scalarResult(self: *State, b: B, tx: Type, ty: Type, now_both: bool, at: ?SrcRef) Error!Type {
+    const floats = self.isFloat(tx) and self.isFloat(ty);
+    const isBool = tx.raw == .bool and !self.isPtr(tx) and ty.raw == .bool and !self.isPtr(ty);
+    const logic = b == .@"and" or b == .@"or" or b == .xor;
+    if (logic and !isBool) return self.fail(at, "{s} takes bools, not a {f} and a {f}", .{ @tagName(b), fmt.fmtT(self, tx), fmt.fmtT(self, ty) });
+    if (isBool and !logic and b != .@"==" and b != .@"!=") return self.fail(at, "bools don't {s}", .{@tagName(b)});
+    var rt: Type = tx;
+    if (self.isPtr(tx) and self.isCInt(ty) and (b == .@"+" or b == .@"-")) {
+        rt = tx;
+    } else if (self.isCInt(tx) or self.isFloat(tx) or self.isPtr(tx) or isBool) {
+        if (!teq(tx, ty)) return self.fail(at, "a {f} and a {f} don't mix: convert one", .{ fmt.fmtT(self, tx), fmt.fmtT(self, ty) });
+        if (floats) switch (b) {
+            .@"%", .band, .bor, .bxor, .shl, .shr => return self.fail(at, "{s} doesn't apply to a {f}", .{ @tagName(b), fmt.fmtT(self, tx) }),
+            else => {},
+        };
+    } else return self.fail(at, "{s} doesn't apply to a {f}{s}", .{ @tagName(b), fmt.fmtT(self, tx), if (now_both) "" else ": only scalars compare there" });
+    if (isCmp(b) or logic) rt = self.mk(.bool);
+    if (b == .@"<=>") rt = self.mk(.sint);
+    return rt;
+}
+
+// Check a lowered operator without reading either operand or performing
+// value-dependent checks such as division by zero.
+pub fn binaryType(self: *State, b: B, left: Type, right: Type, at: ?SrcRef) Error!Type {
+    var tx = try self.unq(left);
+    var ty = try self.unq(right);
+    const xint = tx.raw == .int and !self.isPtr(tx);
+    const yint = ty.raw == .int and !self.isPtr(ty);
+    if (xint and yint) return if (isCmp(b)) self.mk(.bool) else tx;
+    if (b == .@"==" or b == .@"!=") return self.mk(.bool);
+    if (xint and (self.isCInt(ty) or self.isFloat(ty) or self.isPtr(ty) or ty.raw == .bool))
+        tx = if (self.isPtr(ty)) self.mk(.slonglong) else ty;
+    if (yint and (self.isCInt(tx) or self.isFloat(tx) or self.isPtr(tx) or tx.raw == .bool))
+        ty = if (self.isPtr(tx)) self.mk(.slonglong) else tx;
+    return scalarResult(self, b, tx, ty, true, at);
+}
+
 pub fn binop(self: *State, cx: ?*Version, b: B, a0: Val, b0: Val, at: ?SrcRef) Error!Val {
     var x = a0;
     var y = b0;
@@ -554,22 +591,7 @@ pub fn binop(self: *State, cx: ?*Version, b: B, a0: Val, b0: Val, at: ?SrcRef) E
         const eq = try eqlVal(self, x, y, tx);
         return ctIf(self, try self.boolVal(if (b == .@"==") eq else !eq), ct);
     }
-    const isBool = tx.raw == .bool and !self.isPtr(tx) and ty.raw == .bool and !self.isPtr(ty);
-    const logic = b == .@"and" or b == .@"or" or b == .xor;
-    if (logic and !isBool) return self.fail(at, "{s} takes bools, not a {f} and a {f}", .{ @tagName(b), fmt.fmtT(self, tx), fmt.fmtT(self, ty) });
-    if (isBool and !logic and b != .@"==" and b != .@"!=") return self.fail(at, "bools don't {s}", .{@tagName(b)});
-    var rt: Type = tx;
-    if (self.isPtr(tx) and self.isCInt(ty) and (b == .@"+" or b == .@"-")) {
-        rt = tx;
-    } else if (self.isCInt(tx) or self.isFloat(tx) or self.isPtr(tx) or isBool) {
-        if (!teq(tx, ty)) return self.fail(at, "a {f} and a {f} don't mix: convert one", .{ fmt.fmtT(self, tx), fmt.fmtT(self, ty) });
-        if (floats) switch (b) {
-            .@"%", .band, .bor, .bxor, .shl, .shr => return self.fail(at, "{s} doesn't apply to a {f}", .{ @tagName(b), fmt.fmtT(self, tx) }),
-            else => {},
-        };
-    } else return self.fail(at, "{s} doesn't apply to a {f}{s}", .{ @tagName(b), fmt.fmtT(self, tx), if (now_both) "" else ": only scalars compare there" });
-    if (isCmp(b) or logic) rt = self.mk(.bool);
-    if (b == .@"<=>") rt = self.mk(.sint);
+    var rt = try scalarResult(self, b, tx, ty, now_both, at);
     if (ct) rt = try self.withComptime(rt, true);
     if (now_both) {
         const r = try self.newMem(rt);
@@ -655,12 +677,13 @@ fn ctIf(self: *State, v: Val, ct: bool) Error!Val {
 }
 
 pub fn eqlVal(self: *State, x: Val, y: Val, t: Type) Error!bool {
+    if (self.isPtr(t)) return readPtr(x) == readPtr(y);
     return switch (t.raw) {
         .int => blk: {
             if (State.smallIntVal(x)) |xi| if (State.smallIntVal(y)) |yi| break :blk xi == yi;
             break :blk State.rdInt(x).eql(State.rdInt(y));
         },
-        .ast, .inlineast => eqlAst(rd(Ast, x).*, rd(Ast, y).*),
+        .ast, .inlineast => eqlAst(self, rd(Ast, x).*, rd(Ast, y).*),
         .type => teq(rd(Type, x).*, rd(Type, y).*),
         .builtin => rd(B, x).* == rd(B, y).*,
         .Fn => rd(u32, x).* == rd(u32, y).*,
@@ -681,16 +704,15 @@ pub fn eqlVal(self: *State, x: Val, y: Val, t: Type) Error!bool {
     };
 }
 
-pub fn eqlAst(x: Ast, y: Ast) bool {
+pub fn eqlAst(self: *State, x: Ast, y: Ast) Error!bool {
     if (std.meta.activeTag(x) != std.meta.activeTag(y)) return false;
     return switch (x) {
+        .val => |v| State.teq(v.ty, y.val.ty) and
+            (v.data == y.val.data or (!v.ty.decorators.@"&" and try eqlVal(self, v.value(), y.val.value(), v.ty))),
         .nil => true,
-        .str, .num, .id => |r| std.mem.eql(u8, r.gets(), switch (y) {
-            .str, .num, .id => |q| q.gets(),
-            else => unreachable,
-        }),
+        .id => |r| std.mem.eql(u8, r.gets(), y.id.gets()),
         .call => |items| items.len == y.call.len and for (items, y.call) |p, q| {
-            if (!eqlAst(p, q)) break false;
+            if (!try eqlAst(self, p, q)) break false;
         } else true,
     };
 }

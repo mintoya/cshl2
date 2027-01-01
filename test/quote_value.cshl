@@ -1,0 +1,19 @@
+@using @import @path "lib/meta.cshl";
+
+// The recipient only knows the envelope. Its contents are a reference to an AST.
+def replace =~ fn [slot as astval, next as astval] void {
+  `slot = next;
+};
+let state = 'initial;
+def spliced = '(`state);
+def escaped = '(\^state);
+comptime_assert(@ast_stringeq(escaped, "(^ state)"));
+def envelope = '(^state);
+comptime_assert(@ast_stringeq(`envelope, "initial"));
+replace(envelope, 'updated);
+comptime_assert(@ast_stringeq(state, "updated"));
+comptime_assert(@ast_stringeq(`envelope, "updated"));
+comptime_assert(@ast_stringeq(spliced, "initial"));
+replace(envelope, '(1 + 2));
+comptime_assert(``envelope == 3);
+fn [] @sint() 0

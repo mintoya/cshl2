@@ -15,17 +15,17 @@ def type  = @type();
   def ii    = @sint()      as type;
   def is    = @sshort()    as type;
   def ic    = @schar()     as type;
-  def float    = @float()     as type;
-  def lfloat    = @lfloat()     as type;
-  def Fn    = @Fn() as type;
+  def float    = @float()  as type;
+  def lfloat    = @lfloat() as type;
 
 
-  def int   = @int()      as type;
+  def int   = @int()       as type;
   def void  = @void()      as type;
   def any   = @any()       as type;
   def anyref= @refT@any()  as type;
   def ast   = @ast()       as type;
   def inline= @inlineast() as type;
   def astval= @volatile@ast() as type;
+  def Fn    = @Fn() as type;
   def bool  = @bool()      as type;
 }]

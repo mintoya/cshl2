@@ -1,6 +1,8 @@
 const std = @import("std");
 const ast = @import("ast.zig");
 const Ast = ast.Ast;
+const lower = @import("lower.zig");
+const State = lower.State;
 const FileItem = ast.FileItem;
 const SrcRef = ast.SrcRef;
 
@@ -15,12 +17,12 @@ pub const Diagnostic = struct {
 };
 
 pub const Error = error{ OutOfMemory, SyntaxError, SourceTooLong };
-pub fn parse(gpa: std.mem.Allocator, file: *const FileItem, diag: ?*Diagnostic) Error!Ast {
+pub fn parse(state: *State, file: *const FileItem, diag: ?*Diagnostic) Error!Ast {
     const src = file.bytes();
     if (src.len > std.math.maxInt(u32)) return Error.SourceTooLong;
-    var p: Parser = .{ .gpa = gpa, .file = file, .src = src, .diag = diag };
+    var p: Parser = .{ .state = state, .file = file, .src = src, .diag = diag };
     const t = try p.peek(.prefix);
-    if (t.tag == .eof) return .{ .call = try gpa.dupe(Ast, &.{block_head}) };
+    if (t.tag == .eof) return .{ .call = try state.a.dupe(Ast, &.{block_head}) };
     const body = try p.statements(block_head, null);
     const end = try p.peek(.infix);
     if (end.tag != .eof) return p.fail(end, "expected `;` between statements");
@@ -59,7 +61,7 @@ fn isKeyword(s: []const u8) bool {
 }
 
 const Parser = struct {
-    gpa: std.mem.Allocator,
+    state: *State,
     file: *const FileItem,
     src: []const u8,
     diag: ?*Diagnostic,
@@ -82,7 +84,7 @@ const Parser = struct {
         return .{ .id = self.ref(t.start, t.end) };
     }
     fn call(self: *Parser, items: []const Ast) Error!Ast {
-        return .{ .call = try self.gpa.dupe(Ast, items) };
+        return .{ .call = try self.state.a.dupe(Ast, items) };
     }
 
     // ------------------------------------------------------------- tokens
@@ -140,7 +142,7 @@ const Parser = struct {
                 } else while (i < s.len and std.ascii.isDigit(s[i])) i += 1;
                 t.end = i;
             },
-            '\'', '`', '\\', '?', '#', '$' => t.tag = .symbol,
+            '\'', '`', '\\', '?', '#', '$', '^' => t.tag = .symbol,
             '!' => if (mode == .infix and next == '=') {
                 t.end = start + 2;
             } else {
@@ -258,9 +260,9 @@ const Parser = struct {
                 self.pos = t.end;
                 const close: []const u8 = if (self.src[t.start + 1] == '(') ")" else "]";
                 var items: std.ArrayList(Ast) = .empty;
-                try items.append(self.gpa, l);
+                try items.append(self.state.a, l);
                 try self.sequenceOf(&items, close, t);
-                l = .{ .call = try items.toOwnedSlice(self.gpa) };
+                l = .{ .call = try items.toOwnedSlice(self.state.a) };
             } else return l;
         }
     }
@@ -336,17 +338,27 @@ const Parser = struct {
     fn wordRest(self: *Parser) Error!Ast {
         const w = (try self.adjacentWord()).?;
         self.pos = w.end;
-        const p = try self.postfix(self.leaf(w));
+        const p = try self.postfix(try self.leaf(w));
         if (try self.adjacentWord() == null) return p;
         return self.call(&.{ p, try self.wordRest() });
     }
-    fn leaf(self: *Parser, t: Token) Ast {
+    fn leaf(self: *Parser, t: Token) Error!Ast {
         const r = self.ref(t.start, t.end);
-        return switch (t.tag) {
-            .number => .{ .num = r },
-            .string => .{ .str = self.ref(t.start + 1, t.end - 1) },
-            else => .{ .id = r },
+        const result = switch (t.tag) {
+            .number => self.state.intFromText(r.gets(), r),
+            .string => self.stringValue(t),
+            else => return .{ .id = r },
         };
+        const v = result catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.CompileError => return self.fail(t, self.state.diag.msg),
+        };
+        return Ast.fromValue(self.state.a, v, r);
+    }
+
+    fn stringValue(self: *Parser, t: Token) lower.Error!lower.Val {
+        const raw = self.src[t.start + 1 .. t.end - 1];
+        return self.state.strVal(if (std.mem.indexOfScalar(u8, raw, '\\') == null) raw else try State.unescape(self.state.a, raw));
     }
 
     /// x followed by calls f(a) f[a] f{..} f"s" (right after it) and members
@@ -357,13 +369,13 @@ const Parser = struct {
             const t = try self.peek(.infix);
             if (t.tag == .string and !t.spaced) {
                 self.pos = t.end;
-                x = try self.call(&.{ x, self.leaf(t) });
+                x = try self.call(&.{ x, try self.leaf(t) });
             } else if (t.tag == .op and !t.spaced and (self.isOp(t, "(") or self.isOp(t, "["))) {
                 self.pos = t.end;
                 var items: std.ArrayList(Ast) = .empty;
-                try items.append(self.gpa, x);
+                try items.append(self.state.a, x);
                 try self.sequenceOf(&items, if (self.isOp(t, "(")) ")" else "]", t);
-                x = .{ .call = try items.toOwnedSlice(self.gpa) };
+                x = .{ .call = try items.toOwnedSlice(self.state.a) };
             } else if (t.tag == .op and !t.spaced and self.isOp(t, "{")) {
                 self.pos = t.end;
                 x = try self.call(&.{ x, try self.block(t) });
@@ -383,7 +395,7 @@ const Parser = struct {
         const w = (try self.adjacentWord()).?;
         self.pos = w.end;
         if (try self.adjacentWord() == null) return self.leaf(w);
-        return self.call(&.{ self.leaf(w), try self.memberRest() });
+        return self.call(&.{ try self.leaf(w), try self.memberRest() });
     }
 
     fn atom(self: *Parser) Error!Ast {
@@ -395,9 +407,9 @@ const Parser = struct {
         }
         if (self.isOp(t, "(") or self.isOp(t, "[")) {
             var items: std.ArrayList(Ast) = .empty;
-            try items.append(self.gpa, list_head);
+            try items.append(self.state.a, list_head);
             try self.sequenceOf(&items, if (self.isOp(t, "(")) ")" else "]", t);
-            return .{ .call = try items.toOwnedSlice(self.gpa) };
+            return .{ .call = try items.toOwnedSlice(self.state.a) };
         }
         if (self.isOp(t, "{")) return self.block(t);
         return self.fail(t, "expected a name, a number, a string or a bracket here");
@@ -410,7 +422,7 @@ const Parser = struct {
             const n = try self.peek(.prefix);
             if (self.isOp(n, close)) break;
             if (n.tag == .eof) return self.fail(open, msg);
-            try items.append(self.gpa, try self.expression());
+            try items.append(self.state.a, try self.expression());
             const t = try self.peek(.infix);
             if (self.isOp(t, ",")) {
                 self.pos = t.end;
@@ -435,22 +447,22 @@ const Parser = struct {
     /// or the end
     fn statements(self: *Parser, head: Ast, open: ?Token) Error!Ast {
         var items: std.ArrayList(Ast) = .empty;
-        try items.append(self.gpa, head);
+        try items.append(self.state.a, head);
         while (true) {
-            try items.append(self.gpa, try self.expression());
+            try items.append(self.state.a, try self.expression());
             const t = try self.peek(.infix);
             if (!self.isOp(t, ";")) break;
             self.pos = t.end;
             const n = try self.peek(.prefix);
             if (n.tag == .eof or self.isOp(n, "}")) {
-                try items.append(self.gpa, .{ .nil = self.ref(t.start, t.end) });
+                try items.append(self.state.a, .{ .nil = self.ref(t.start, t.end) });
                 break;
             }
         }
         const t = try self.peek(.infix);
         if (open != null and t.tag != .eof and !self.isOp(t, "}"))
             return self.fail(t, "expected `;` between statements");
-        return .{ .call = try items.toOwnedSlice(self.gpa) };
+        return .{ .call = try items.toOwnedSlice(self.state.a) };
     }
 };
 
@@ -460,9 +472,10 @@ fn expectParse(source: []const u8, expected: []const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const file: FileItem = .{ .disk = .{ .filename = "<test>", .content = source } };
-    const tree = try parse(arena.allocator(), &file, null);
+    const state = try State.create(arena.allocator(), std.testing.io);
+    const tree = try parse(state, &file, null);
     var out: std.Io.Writer.Allocating = .init(arena.allocator());
-    try tree.format(&out.writer);
+    try tree.fmt(state).format(&out.writer);
     try std.testing.expectEqualStrings(expected, out.written());
 }
 fn expectError(source: []const u8, off: u32) !void {
@@ -470,7 +483,7 @@ fn expectError(source: []const u8, off: u32) !void {
     defer arena.deinit();
     const file: FileItem = .{ .disk = .{ .filename = "<test>", .content = source } };
     var diag: Diagnostic = .{};
-    try std.testing.expectError(error.SyntaxError, parse(arena.allocator(), &file, &diag));
+    try std.testing.expectError(error.SyntaxError, parse(try State.create(arena.allocator(), std.testing.io), &file, &diag));
     try std.testing.expectEqual(off, diag.off);
 }
 
@@ -504,7 +517,7 @@ test "spacing decides" {
     try expectParse("?slice(uc); !(t).ok(v)", "({} (? (slice uc)) ((. (! t) ok) v))");
     try expectParse("def x = f y", "({} (def ((= x f) y)))");
     try expectParse("a |> b <| c d", "({} (<| (|> a b) (c d)))");
-    try expectParse("0x1f 0b102", "({} (0x1f (0b10 2)))");
+    try expectParse("0x1f 0b102", "({} (31 (2 2)))");
 }
 
 test "errors say where" {
@@ -513,4 +526,58 @@ test "errors say where" {
     try expectError("a == b == c", 7);
     try expectError("\"abc", 0);
     try expectError("{ a b; c d e } }", 15);
+}
+
+test "literal values retain their token spans and decoded data" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const state = try State.create(arena.allocator(), std.testing.io);
+    const file: FileItem = .{ .disk = .{ .filename = "<test>", .content = "  0x2a; \"a\\n\"" } };
+    const tree = try parse(state, &file, null);
+    const number = tree.call[1];
+    const string = tree.call[2];
+    const n = State.srcOf(number).?;
+    const s = State.srcOf(string).?;
+    try std.testing.expect(n.src == &file and n.off == 2);
+    try std.testing.expect(s.src == &file and s.off == 8);
+    try std.testing.expectEqualStrings("0x2a", n.gets());
+    try std.testing.expectEqualStrings("\"a\\n\"", s.gets());
+    try std.testing.expectEqual(@as(i128, 42), State.smallIntVal(number.val.value()).?);
+    try std.testing.expectEqualStrings("a\n", try state.strOf(null, string.val.value(), s));
+
+    const captured = try @import("quote.zig").toAst(state, null, number.val.value(), s);
+    try std.testing.expectEqual(s, State.srcOf(captured).?);
+    try std.testing.expectFmt("42", "{f}", .{captured.fmt(state)});
+}
+
+test "AST equality and specialization ignore spelling and source location" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const state = try State.create(arena.allocator(), std.testing.io);
+    const file: FileItem = .{ .disk = .{ .filename = "<test>", .content = "0x2a; 42" } };
+    const tree = try parse(state, &file, null);
+    const first = tree.call[1];
+    const second = tree.call[2];
+    const spliced = try @import("quote.zig").toAst(state, null, try state.smallInt(42, true), null);
+    try std.testing.expect(first.val.data != spliced.val.data);
+    for ([_]Ast{ second, spliced }) |other| {
+        try std.testing.expect(try @import("ops.zig").eqlAst(state, first, other));
+        try std.testing.expectFmt("42", "{f}", .{other.fmt(state)});
+        try std.testing.expectEqualSlices(u8, try astKey(state, first), try astKey(state, other));
+    }
+
+    var a = first.val.value();
+    var b = second.val.value();
+    a.T.decorators.@"&" = true;
+    b.T.decorators.@"&" = true;
+    const left = try Ast.fromValue(state.a, a, null);
+    const right = try Ast.fromValue(state.a, b, null);
+    try std.testing.expect(!try @import("ops.zig").eqlAst(state, left, right));
+    try std.testing.expect(!std.mem.eql(u8, try astKey(state, left), try astKey(state, right)));
+}
+
+fn astKey(state: *State, node: Ast) ![]const u8 {
+    var key: std.ArrayList(u8) = .empty;
+    try @import("call.zig").keyVal(state, &key, try state.astVal(node));
+    return key.items;
 }

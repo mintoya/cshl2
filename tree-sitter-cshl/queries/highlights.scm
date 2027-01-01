@@ -21,7 +21,7 @@
 
 ; Quote ' unquote ` escape \ splice .., and ? # ! $ on their own
 ((id) @punctuation.special
-  (#any-of? @punctuation.special "'" "`" "\\" ".." "?" "#" "!" "$"))
+  (#any-of? @punctuation.special "'" "`" "\\" "^" ".." "?" "#" "!" "$"))
 
 [
   "|>" "<|" "=" "and" "or" "xor"

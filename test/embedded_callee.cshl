@@ -1,0 +1,12 @@
+@using @import @path "lib/meta.cshl";
+
+def plus_one =~ fn [n as @sint()] @sint() n + 1;
+def invoke =~ fn [arg as ast] inline '((^plus_one)(`arg));
+def identity =~ fn [arg as ast] inline arg;
+def via_macro =~ fn [arg as ast] inline '((^identity)(`arg));
+
+fn [] @sint() {
+  def plus_one =~ fn [n as @sint()] @sint() n;
+  let n = 41 as @sint();
+  via_macro(invoke(n)) - 42
+}

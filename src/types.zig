@@ -124,8 +124,8 @@ pub const BuiltinTypes = enum(u8) {
     compiles, // (B) check if what's passed in
     log,
     typeof, // exact expression type, including qualifiers; use unqualified to strip them
-    sizeof,
-    alignof,
+    sizeof, // (T) size of type T in bytes
+    alignof, // (T) alignment of type T in bytes
     offsetof,
     membertype,
     fieldname,

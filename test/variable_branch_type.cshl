@@ -1,0 +1,4 @@
+// error: bools don't +
+@bind[flag, @at(@where(1 == 1))];
+@bind[guard, @fn[[], @volatile(@int()), @if[flag, 42, flag + 1]]];
+guard()
